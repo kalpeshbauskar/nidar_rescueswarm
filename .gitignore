@@ -51,3 +51,4 @@ detections_*.txt
 *.bak
 .yolo/
 scratch/
+training/yolo26s.pt

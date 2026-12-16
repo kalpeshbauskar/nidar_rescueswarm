@@ -1,0 +1,55 @@
+# AI4ROS/yolo_ros (v5 C++/ONNX) multi-camera pipeline for NIDAR RescueSwarm dual drones.
+# Launch via:
+#   ros2 launch yolo_bringup yolo.launch.py params_file:=/home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/src/nidar_vision/config/yolo_ros_fleet.yaml
+# or:
+#   ros2 launch nidar_vision yolo_ros_fleet.launch.py
+/yolo/yolo_node:
+  ros__parameters:
+    plugins: ["detection", "tracking", "debug"]
+    cameras: ["rescue_0", "rescue_1"]
+    rescue_0:
+      rgb:
+        topic: /rescue_0/camera/image_raw
+        reliability: 2
+    rescue_1:
+      rgb:
+        topic: /rescue_1/camera/image_raw
+        reliability: 2
+    detection:
+      plugin: yolo_ros/DetectionPlugin
+      cameras: ["rescue_0", "rescue_1"]
+      model:
+        type: yolo
+        path: /home/kalpeshbauskar/nidar_rescueswarm/models/yolo_ros/nidar_person_yolo26s_dyn.onnx
+      inference:
+        threshold: 0.35
+        iou: 0.45
+        max_det: 100
+      batch:
+        max_size: 8
+        pad_to: 0
+      cpu:
+        n_threads: -1
+      input:
+        width: 640
+        height: 640
+      provider: auto
+      device: cpu:0
+    tracking:
+      plugin: yolo_ros/TrackingPlugin
+      cameras: ["rescue_0", "rescue_1"]
+      tracker_type: bytetrack
+      track:
+        high_thresh: 0.25
+        low_thresh: 0.1
+        new_thresh: 0.25
+        buffer: 30
+        match_thresh: 0.8
+        fuse_score: true
+    debug:
+      plugin: yolo_ros/DebugPlugin
+      cameras: ["rescue_0", "rescue_1"]
+      marker_lifetime: 0.5
+      compressed:
+        enable: false
+        quality: 80
