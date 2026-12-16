@@ -191,9 +191,9 @@ class DroneTelemetry:
         self.voltage = 25.2
         self.current = 0.0
         self.power = 0.0
-        self.est_flight_time_min = 18.0
-        self.auw_kg = 6.28  # Competition AUW with 5 relief canisters
-        self.tw_ratio = 2.15
+        self.est_flight_time_min = 30.7
+        self.auw_kg = 8.15  # Final Ordered BOM loaded AUW with 5 relief canisters
+        self.tw_ratio = 2.95
 
         # Deliveries & Detections (5 Canisters per drone, 10 Fleet Total)
         self.packages_remaining = 5
@@ -1485,11 +1485,11 @@ class ControlCentreWindow(QMainWindow):
             u[f"slot_{s}"] = lbl_s
         card_cargo.vbox.addLayout(h_slots)
 
-        u["lbl_mass"] = QLabel("Current AUW: 6.28 kg  (Dry: 5.28 kg, Loaded: 6.28 kg)")
+        u["lbl_mass"] = QLabel("Current AUW: 8.15 kg  (Dry: 7.15 kg, Loaded: 8.15 kg)")
         u["lbl_mass"].setStyleSheet("color: #94a3b8; font-size: 11px;")
         card_cargo.vbox.addWidget(u["lbl_mass"])
 
-        u["lbl_tw"] = QLabel("Thrust-to-Weight Ratio: 2.15:1  (Hover Throttle: ~46%)")
+        u["lbl_tw"] = QLabel("Thrust-to-Weight Ratio: 2.95:1  (Hover Throttle: ~58%)")
         u["lbl_tw"].setStyleSheet("color: #94a3b8; font-size: 10px;")
         card_cargo.vbox.addWidget(u["lbl_tw"])
 
@@ -1500,7 +1500,7 @@ class ControlCentreWindow(QMainWindow):
         vbox.addWidget(card_cargo)
 
         # CARD 5: BATTERY & PROPULSION HEALTH
-        card_hw = TelemetryCard("5. PROPULSION & BATTERY (6S LiPo)", container)
+        card_hw = TelemetryCard("5. PROPULSION & BATTERY (Tattu 22Ah 6S LiPo)", container)
         
         h_bat = QHBoxLayout()
         lbl_bat_title = QLabel("BATTERY SOC:")
@@ -1517,7 +1517,7 @@ class ControlCentreWindow(QMainWindow):
         u["prog_bat"].setFixedHeight(8)
         card_hw.vbox.addWidget(u["prog_bat"])
 
-        u["lbl_bat_metrics"] = QLabel("25.2 V  |  0.0 A  |  0 W  |  Flight Time: ~18m")
+        u["lbl_bat_metrics"] = QLabel("25.2 V  |  0.0 A  |  0 W  |  Flight Time: ~30m")
         u["lbl_bat_metrics"].setStyleSheet("color: #94a3b8; font-size: 10px;")
         card_hw.vbox.addWidget(u["lbl_bat_metrics"])
 
@@ -1911,8 +1911,8 @@ class ControlCentreWindow(QMainWindow):
                     slot_lbl.setText(f"[{s}: ● LOADED]")
                     slot_lbl.setStyleSheet("background-color: #0c4a6e; color: #38bdf8; border: 1px solid #0284c7; border-radius: 3px; padding: 2px 4px; font-weight: bold; font-size: 10px; font-family: monospace;")
 
-        u["lbl_mass"].setText(f"Current AUW: {auw:.2f} kg  (Dry: 5.28 kg, Loaded: 6.28 kg)")
-        u["lbl_tw"].setText(f"Thrust-to-Weight Ratio: {tw_ratio:.2f}:1  (Hover Throttle: ~46%)")
+        u["lbl_mass"].setText(f"Current AUW: {auw:.2f} kg  (Dry: 7.15 kg, Loaded: 8.15 kg)")
+        u["lbl_tw"].setText(f"Thrust-to-Weight Ratio: {tw_ratio:.2f}:1  (Hover Throttle: {d.hover_throttle*100:.0f}%)")
         if last_err is not None:
             u["lbl_drop_acc"].setText(f"Latest Radial Drop Error: {last_err:.2f} m to survivor")
             u["lbl_drop_acc"].setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")

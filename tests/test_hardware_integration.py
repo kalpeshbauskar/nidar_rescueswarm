@@ -8,14 +8,14 @@ Validates:
 5. fleet AUW (<= 25 kg)
 6. thrust-to-weight ratio (T/W >= 1.5 at all stages)
 7. motor and ESC current limits (interpolated vs 40A ESC and 17A motor max)
-8. battery energy & hard reserve separation (501.6 Wh nominal, 401.28 Wh usable, 100.32 Wh reserve)
+8. battery energy & hard reserve separation (488.4 Wh nominal, 390.72 Wh usable, 97.68 Wh reserve)
 9. dynamic SOC tracking across flight phases
 10. 30-minute maximum duration rule logic (duration <= 30 min AND duration <= battery capacity)
 11. Wi-Fi failure case (video degraded, telemetry on RFD868x-IN)
 12. RFD failure case (primary link failure logged, backup on Wi-Fi)
 13. total link loss navigation-aware failsafe (RTL if nav valid; safe hold/land if nav invalid)
 14. connection recovery behavior (restore normal operation, buffer flush)
-15. removal of lidar and presence of RTK GNSS & Revogreen solid-state battery
+15. presence of TFmini Plus LiDAR, RTK GNSS & Tattu 22Ah 6S LiPo battery
 """
 
 import pytest
@@ -190,7 +190,7 @@ class TestHardwareIntegration:
         """
         integrator = BatterySOCIntegrator(drone_id=0)
 
-        # Case A: 15-minute mission, 180 Wh consumed (within 401.28 Wh usable) -> VALID
+        # Case A: 15-minute mission, 180 Wh consumed (within 390.72 Wh usable) -> VALID
         integrator.energy_consumed_wh = 180.0
         valid, msg = integrator.validate_mission_energy(total_mission_time_sec=15 * 60.0)
         assert valid is True
@@ -201,7 +201,7 @@ class TestHardwareIntegration:
         assert valid is False
         assert "30 minute maximum" in msg
 
-        # Case C: 20-minute mission, but consumed 420 Wh (> 401.28 Wh usable, breached reserve) -> INVALID
+        # Case C: 20-minute mission, but consumed 420 Wh (> 390.72 Wh usable, breached reserve) -> INVALID
         integrator.energy_consumed_wh = 420.0
         valid, msg = integrator.validate_mission_energy(total_mission_time_sec=20 * 60.0)
         assert valid is False

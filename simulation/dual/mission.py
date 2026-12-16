@@ -329,6 +329,11 @@ class Drone(RosNode):
                     "reserve_wh": BATTERY_SPECS.reserve_energy_wh,
                     "consumed_wh": round(self.battery_integrator.energy_consumed_wh, 2),
                     "soc_pct": round(self.battery_integrator.soc * 100, 2),
+                    "voltage_v": round(
+                        BATTERY_SPECS.cutoff_voltage_v
+                        + (BATTERY_SPECS.max_voltage_v - BATTERY_SPECS.cutoff_voltage_v) * self.battery_integrator.soc,
+                        2,
+                    ),
                     "usable_soc_remaining_pct": round(self.battery_integrator.usable_soc_remaining * 100, 2),
                     "is_reserve_intact": self.battery_integrator.is_reserve_intact,
                 },
@@ -668,6 +673,11 @@ class Drone(RosNode):
                     'reserve_wh': BATTERY_SPECS.reserve_energy_wh,
                     'consumed_wh': round(self.battery_integrator.energy_consumed_wh, 2),
                     'soc_pct': round(self.battery_integrator.soc * 100, 2),
+                    'voltage_v': round(
+                        BATTERY_SPECS.cutoff_voltage_v
+                        + (BATTERY_SPECS.max_voltage_v - BATTERY_SPECS.cutoff_voltage_v) * self.battery_integrator.soc,
+                        2,
+                    ),
                     'is_reserve_intact': self.battery_integrator.is_reserve_intact,
                 },
                 'electrical': {

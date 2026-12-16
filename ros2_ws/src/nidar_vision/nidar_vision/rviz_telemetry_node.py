@@ -473,7 +473,10 @@ class RvizTelemetryNode(Node):
             bat = hw.get('battery', {})
             if bat:
                 drone.battery_soc = float(bat.get('soc_pct', drone.battery_soc))
-                drone.voltage = float(bat.get('voltage_v', drone.voltage))
+                if 'voltage_v' in bat:
+                    drone.voltage = float(bat['voltage_v'])
+                else:
+                    drone.voltage = round(19.8 + (25.2 - 19.8) * (drone.battery_soc / 100.0), 2)
                 drone.consumed_wh = float(bat.get('consumed_wh', drone.consumed_wh))
                 drone.usable_wh = float(bat.get('usable_wh', drone.usable_wh))
                 drone.nominal_wh = float(bat.get('nominal_wh', drone.nominal_wh))
@@ -608,7 +611,7 @@ class RvizTelemetryNode(Node):
             t_base.transform.rotation = euler_to_quaternion(roll_enu, pitch_enu, yaw_enu)
             self.tf_broadcaster.sendTransform(t_base)
 
-            # 2. Publish dynamic TF: drone{d_id}_base_link -> LiDAR frames
+            # 2. Publish dynamic TF: drone{d_id}_base_link -> LiDAR frames (Benewake TFmini Plus)
             for l_frame in self.known_sensor_frames[d_id]:
                 if 'cam' in l_frame.lower():
                     continue
@@ -616,10 +619,10 @@ class RvizTelemetryNode(Node):
                 t_lidar.header.stamp = lookahead_stamp
                 t_lidar.header.frame_id = base_frame
                 t_lidar.child_frame_id = l_frame
-                t_lidar.transform.translation.x = 0.0
+                t_lidar.transform.translation.x = 0.12
                 t_lidar.transform.translation.y = 0.0
-                t_lidar.transform.translation.z = 0.115
-                t_lidar.transform.rotation.w = 1.0
+                t_lidar.transform.translation.z = -0.075
+                t_lidar.transform.rotation = euler_to_quaternion(0.0, math.radians(90.0), 0.0)
                 self.tf_broadcaster.sendTransform(t_lidar)
 
             # 3. Publish dynamic TF: drone{d_id}_base_link -> Camera frames
@@ -670,8 +673,8 @@ class RvizTelemetryNode(Node):
             m_canopy.color = ColorRGBA(r=drone.color[0], g=drone.color[1], b=drone.color[2], a=1.0)
             markers.markers.append(m_canopy)
 
-            # 6. Rotor Arms & Motor Discs (4 Rotors)
-            arm_radius = 0.30
+            # 6. Rotor Arms & Motor Discs (4 Rotors, 980 mm wheelbase / 22-inch props)
+            arm_radius = 0.49
             rotor_angles = [math.pi / 4, 3 * math.pi / 4, 5 * math.pi / 4, 7 * math.pi / 4]
             for r_idx, theta in enumerate(rotor_angles):
                 rx = arm_radius * math.cos(theta)
@@ -688,8 +691,8 @@ class RvizTelemetryNode(Node):
                 m_disc.pose.position.y = ry
                 m_disc.pose.position.z = 0.08
                 m_disc.pose.orientation.w = 1.0
-                m_disc.scale.x = 0.26
-                m_disc.scale.y = 0.26
+                m_disc.scale.x = 0.56
+                m_disc.scale.y = 0.56
                 m_disc.scale.z = 0.008
                 m_disc.color = ColorRGBA(r=0.2, g=0.8, b=0.3 if drone.armed else 0.4, a=0.55)
                 markers.markers.append(m_disc)
@@ -779,10 +782,10 @@ class RvizTelemetryNode(Node):
                 f"Ground Speed: {drone.speed_3d:.2f} m/s (H:{drone.speed_h:.2f} | V:{drone.speed_v:+.2f})\n"
                 f"Altitude AGL: {drone.alt_agl:.2f}m | Yaw: {drone.yaw:.1f}° (R:{drone.roll:+.1f}°, P:{drone.pitch:+.1f}°)\n"
                 f"Dynamics: AUW {drone.auw_kg:.2f} kg | T/W {drone.tw_ratio:.2f}:1 (Hobbywing X6-SE) | Power: {drone.hover_power_w:.0f}W ({drone.current_a:.1f}A)\n"
-                f"Battery: {drone.battery_soc:.1f}% Revogreen Solid-State ({drone.voltage:.1f}V | {drone.consumed_wh:.1f} Wh used | ~{drone.flight_time_min:.1f} min)\n"
+                f"Battery: {drone.battery_soc:.1f}% Tattu 22Ah 6S LiPo ({drone.voltage:.1f}V | {drone.consumed_wh:.1f} Wh used | ~{drone.flight_time_min:.1f} min)\n"
                 f"Payload Rack: {drone.packages_remaining}/{drone.packages_total} Canisters Available ({drone.packages_remaining*0.2:.1f} kg cargo)\n"
                 f"RTK GNSS: {lat:.6f}°N, {lon:.6f}°E [RTK FIX: 1cm CEP] | Grid: N={drone.pos_n:+.1f}m, E={drone.pos_e:+.1f}m\n"
-                f"Mesh Link: {drone.static_ip} ({drone.wifi_status}) | VTX: SpeedyBee 5.8GHz"
+                f"Mesh Link: {drone.static_ip} ({drone.wifi_status}) | Altimeter: TFmini Plus LiDAR"
             )
             markers.markers.append(m_hud)
 
@@ -1059,7 +1062,7 @@ class RvizTelemetryNode(Node):
             "║                      NIDAR RESCUESWARM // TACTICAL MISSION COMMAND GROUND STATION                                ║\n"
             "╚══════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝\n"
             f" STATUS: AUTONOMOUS SEARCH & RESCUE  |  MISSION TIME: {el_min:02d}:{el_sec:02d}  |  FLEET SEPARATION: {sep_dist:.1f} m (SAFE > 4m)\n"
-            f" MESH LINK: 5.8 GHz + RFD900x (SYNCED)  |  SURVIVORS IDENTIFIED: {total_detected}/{total_survivors}  |  CANISTERS DELIVERED: {total_delivered}/10\n"
+            f" COMMS: 5 GHz Mesh + 433 MHz Telem (OFFLINE) | SURVIVORS IDENTIFIED: {total_detected}/{total_survivors} | CANISTERS DELIVERED: {total_delivered}/10\n"
             "────────────────────────────────────────────────────────────────────────────────────────────────────────────\n"
             f" [ DRONE 1 // ALPHA (rescue_0) ]                             [ DRONE 2 // BRAVO (rescue_1) ]\n"
             f" • Phase:     {d1.phase:<10} [Waypoints: {d1.route_index:02d}/{d1.route_total:02d} ({d1.route_percent:3.0f}%)]        • Phase:     {d2.phase:<10} [Waypoints: {d2.route_index:02d}/{d2.route_total:02d} ({d2.route_percent:3.0f}%)]\n"

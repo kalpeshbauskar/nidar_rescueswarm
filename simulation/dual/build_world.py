@@ -277,8 +277,8 @@ for d_spec in drone_specs:
     sub(m_b, "diffuse", "0.18 0.24 0.42 1")
     sub(m_b, "specular", "0.6 0.6 0.6 1")
 
-    # 4c. SpeedyBee TX800 5.8GHz Video Transmitter & MMCX Antenna
-    vtx_box = E.SubElement(base_link, "visual", name="speedybee_tx800")
+    # 4c. Digital FPV / Telemetry Video Link Module & Antenna (SIYI HM30 / Skydroid)
+    vtx_box = E.SubElement(base_link, "visual", name="fpv_video_tx")
     sub(vtx_box, "pose", "0.08 0 0.092 0 0 0")
     g_vtx = E.SubElement(vtx_box, "geometry")
     sub(E.SubElement(g_vtx, "box"), "size", "0.028 0.028 0.012")
@@ -286,7 +286,7 @@ for d_spec in drone_specs:
     sub(m_vtx, "ambient", "0.90 0.75 0.10 1")
     sub(m_vtx, "diffuse", "0.95 0.80 0.15 1")
 
-    vtx_ant = E.SubElement(base_link, "visual", name="speedybee_antenna")
+    vtx_ant = E.SubElement(base_link, "visual", name="fpv_tx_antenna")
     sub(vtx_ant, "pose", "0.08 0 0.115 0 0 0")
     g_va = E.SubElement(vtx_ant, "geometry")
     cyl_va = E.SubElement(g_va, "cylinder")
@@ -332,7 +332,7 @@ for d_spec in drone_specs:
     sub(mat_helix, "diffuse", "0.22 0.22 0.26 1")
     sub(mat_helix, "specular", "0.8 0.8 0.8 1")
 
-    # 6. Heavy-Duty Zenith 22-Inch Carbon-Fiber Arms (25mm structural carbon tubes)
+    # 6. Heavy-Duty Custom 3K Carbon-Fiber Folding Arms (25mm structural carbon tubes)
     a = ROTOR_XY / 2
     for arm_idx, (ax, ay, yaw) in enumerate([
         (a, -a, -0.7854),
@@ -576,7 +576,7 @@ for d_spec in drone_specs:
             if el is not None:
                 el.text = val
 
-    # Set 980mm Zenith wheelbase (ROTOR_XY in X/Y) for 134mm tip clearance with 22in props
+    # Set 980mm Custom CF Folding wheelbase (ROTOR_XY in X/Y) for 134mm tip clearance with 22in props
     for i_rotor in range(4):
         rl = m.find(f"link[@name='rotor_{i_rotor}']")
         if rl is not None:
@@ -1017,7 +1017,7 @@ for d_spec in drone_specs:
         "param set MPC_LAND_ALT2 1.0\n"
         "param set-default MPC_LAND_SPEED 1.2\n"
         "param set MPC_LAND_SPEED 1.2\n"
-        "\n# Control allocation geometry for the 980mm Zenith wheelbase (FRD body frame)\n"
+        "\n# Control allocation geometry for the 980mm Custom CF Folding wheelbase (FRD body frame)\n"
         f"param set-default CA_ROTOR0_PX {ROTOR_XY}\n"
         f"param set-default CA_ROTOR0_PY {ROTOR_XY}\n"
         f"param set-default CA_ROTOR1_PX {-ROTOR_XY}\n"
