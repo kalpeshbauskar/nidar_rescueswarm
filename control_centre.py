@@ -1615,8 +1615,8 @@ class ControlCentreWindow(QMainWindow):
         vbox.addWidget(card_mesh)
 
         # CARD 3: BACKUP TELEMETRY LINK
-        card_rfd = TelemetryCard("3. REDUNDANT BACKUP TELEMETRY (RFD900x Dual-Band)", container)
-        lbl_rfd_desc = QLabel("Hardware: RFD900x Dual-Band 915 MHz FHSS (1000mW Transceiver)\nStatus: STANDBY SYNCED (Loss of mesh > 3.0s triggers automatic handover)")
+        card_rfd = TelemetryCard("3. REDUNDANT BACKUP TELEMETRY (V6 433 MHz MAVLink)", container)
+        lbl_rfd_desc = QLabel("Hardware: Pixhawk 6C Pro Kit V6 433 MHz 100 mW Radio\nStatus: STANDBY SYNCED (Loss of mesh > 3.0s triggers automatic handover)")
         lbl_rfd_desc.setStyleSheet("color: #94a3b8; font-size: 11px;")
         card_rfd.vbox.addWidget(lbl_rfd_desc)
 
