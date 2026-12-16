@@ -113,21 +113,21 @@ class DroneVisualState:
         self.nav_state = "INIT"
         self.phase = "WAIT"
 
-        # Hardware & Propulsion Specs (Authoritative Final Ordered BOM: Zenith 22" / Hobbywing X6-SE)
-        self.auw_kg = 6.58
-        self.dry_mass_kg = 5.58
-        self.tw_ratio = 3.65
-        self.hover_throttle = 0.440
-        self.hover_power_w = 675.0
-        self.current_a = 29.6
-        self.thrust_reserve_pct = 72.6
+        # Hardware & Propulsion Specs (Authoritative Final Ordered BOM: Custom CF 22" / Hobbywing X6-SE / Tattu 22Ah 6S)
+        self.auw_kg = 8.15
+        self.dry_mass_kg = 7.15
+        self.tw_ratio = 2.95
+        self.hover_throttle = 0.583
+        self.hover_power_w = 763.0
+        self.current_a = 33.0
+        self.thrust_reserve_pct = 66.0
 
-        # Battery Specs (Revogreen 22.8V 22,000 mAh Solid-State 6S Li-Ion)
+        # Battery Specs (Tattu 22.2V 22,000 mAh 6S 25C LiPo)
         self.battery_soc = 100.0
         self.voltage = 25.2
         self.consumed_wh = 0.0
-        self.usable_wh = 401.3
-        self.nominal_wh = 501.6
+        self.usable_wh = 390.7
+        self.nominal_wh = 488.4
         self.is_reserve_intact = True
         self.flight_time_min = 35.7
         self.rtk_status = "RTK FIX (1cm CEP)"

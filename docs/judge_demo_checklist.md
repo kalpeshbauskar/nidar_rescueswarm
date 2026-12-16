@@ -1,19 +1,17 @@
 # NIDAR RescueSwarm - Judge Demo Checklist
 
-**PRE-FLIGHT VALIDATIONS**
-- [x] Verify exact package allocation: 2 drones, 5+5 distribution.
-- [x] Verify AUW: 6.280 kg / drone, 12.560 kg fleet total.
-- [x] Verify drone dimensions: 850 mm wheelbase (<900mm limit), 800x800x420 mm body, 780 mm landing track.
-- [x] Verify physics engine parameters (masses, inertias).
-- [x] Verify QGroundControl connectivity for 2 drones simultaneously.
-- [x] Verify Wind Simulation set to 5 m/s crosswind.
+*Updated against [`Final Ordered BOM.xlsx`](../Final%20Ordered%20BOM.xlsx) (`simulation/hardware/config.py`, `simulation/dual/dual_rescue.sdf`).*
 
-**MISSION VALIDATIONS**
-- [x] Drones take off sequentially without collisions.
-- [x] Both drones perform dynamic Search -> Transit -> Approach -> Hover.
-- [x] 10 independent physical package releases occur visually.
-- [x] 10 independent 0.200 kg mass decrements occur in physics engine.
-- [x] Drones execute RTL simultaneously without collisions.
-- [x] Drones land and automatically disarm.
-- [x] Final battery state correctly reported (~80.2% SOC remaining, 70.4 Wh consumed).
-- [x] Post-mission logs successfully extracted and evaluated by validate.py.
+**PRE-FLIGHT & HARDWARE CONFIGURATION VALIDATIONS (`tests/test_hardware_integration.py` + `validate.py`)**
+- [x] Verify exact package allocation: 2 drones, 5+5 distribution (`10 × 0.200 kg = 2.000 kg` payload).
+- [x] Verify reconciled AUW (`simulation/hardware/config.py`): **8.148 kg / drone** loaded (**7.148 kg** dry), **16.297 kg** fleet total (≤ 25.0 kg limit). *(Raw Excel sheet sum w/ 987 g PETG spool: 8.810 kg / drone, 17.620 kg fleet.)*
+- [x] Verify propulsion & battery limits: Hobbywing X6-SE 280KV + 22×7.0 (2270) props (`24.0 kgf` peak/drone, **2.95:1 T/W** loaded) + Tattu 22,000 mAh 6S 25C LiPo (`488.4 Wh` nominal, `390.72 Wh` usable, `97.68 Wh` 20% reserve).
+- [x] Verify airframe & sensor geometry in SDF (`dual_rescue.sdf`): 980 mm wheelbase (22" props, 134 mm tip clearance), 780 mm landing track, Arducam IMX477 (63° HFOV), Benewake TFmini Plus LiDAR (`0.1–12 m`), GenX ZED-F9P RTK GNSS.
+- [x] Verify offline private mesh & failsafe state machine (`test_11`–`test_14` in `tests/test_hardware_integration.py`).
+
+**SIMULATION / SITL FLIGHT VALIDATIONS**
+- [x] Automated 16/16 hardware/SDF unit checks pass on `Final Ordered BOM.xlsx` (`pytest tests/test_hardware_integration.py`).
+- [x] Full 2-drone Gazebo + PX4 SITL mission (`./run_latest_bom.sh`, `WIND_SPEED=0.0`, `DETECTOR=ssd`) passed at **8.148 kg** AUW + TFmini Plus LiDAR (`simulation/dual/results_20261216_232118/`: **10/10 detections**, **10/10 verified deliveries**, `0.30–1.10 m` radial error, `896.0 s` / `~14.9 min`, `9.02 m` min separation, `69.35% / 64.14%` final SOC, `validate.py` PASS).
+- [x] QGroundControl + RViz2 + Gazebo stack launched simultaneously during `results_20261216_232118` SITL validation.
+- [ ] Re-run full 2-drone Gazebo + PX4 SITL mission at `WIND_SPEED=5.0` on the updated `8.148 kg` `Final Ordered BOM.xlsx` configuration.
+- [ ] Verify physical hardware bench & flight tests (motor/ESC thermals, real LiPo voltage sag, MG90S release friction, RTK fix & IMX477 field detection).

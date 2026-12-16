@@ -23,14 +23,14 @@
                          |                                               |
              +-----------v-----------+                       +-----------v-----------+
              |    Drone 0 (Scout)    |                       |    Drone 1 (Relief)   |
-             | Rev-B 850mm Quadcopter|                       | Rev-B 850mm Quadcopter|
+             | Custom 980mm CF Quad  |                       | Custom 980mm CF Quad  |
              +-----------+-----------+                       +-----------+-----------+
                          |                                               |
      +-------------------+-------------------+       +-------------------+-------------------+
      |                   |                   |       |                   |                   |
 +----v-----+       +-----v----+       +------v---+ +----v-----+       +-----v----+       +------v---+
-| PX4 Auto |       | OAK-D /  |       | ROS 2    | | PX4 Auto |       | OAK-D /  |       | ROS 2    |
-| -pilot   |       | Gazebo   |       | YOLO     | | -pilot   |       | Gazebo   |       | YOLO     |
+| PX4 Auto |       | IMX477 / |       | ROS 2    | | PX4 Auto |       | IMX477 / |       | ROS 2    |
+| -pilot   |       | Gazebo   |       | YOLO/SSD | | -pilot   |       | Gazebo   |       | YOLO/SSD |
 | (uORB)   |       | Camera   |       | Person   | | (uORB)   |       | Camera   |       | Person   |
 +----+-----+       +-----+----+       +----+-----+ +----+-----+       +-----+----+       +----+-----+
      |                   |                 |            |                   |                 |
@@ -64,9 +64,10 @@
    - Strict safety logic requiring continuous multi-frame human detections and altitude/velocity bounds before unlocking payload servo release.
    - Prevents false-positive drops over debris or moving vehicles.
 
-4. **Complete CAD & Hardware Specs**:
-   - Custom 850mm wheelbase carbon-fiber quadcopter CAD models (`cad/nidar_revb_850_full_assembly.stl`).
-   - Detailed Bill of Materials (`BOM.csv`, `NIDAR_BOM_and_Mission_Report.xlsx`).
+4. **Complete Hardware Specs & CAD**:
+   - **Final Ordered Hardware (`Final Ordered BOM.xlsx`)**: Custom CNC-cut 3K carbon-fiber folding frame (980 mm wheelbase, 22×7.0" props), Hobbywing X6-SE 280KV propulsion, Tattu 22,000 mAh 6S 25C LiPo, NVIDIA Jetson Orin Nano Super, **Arducam IMX477 HQ (6 mm CS lens, 63° HFOV)**, Benewake TFmini Plus LiDAR, GenX ZED-F9P RTK GNSS, and 5-slot MG90S drop rack (**7.148 kg dry / 8.148 kg loaded per drone**, **16.297 kg fleet AUW**, **₹608,077**).
+   - Detailed Bill of Materials ([`Final Ordered BOM.xlsx`](Final%20Ordered%20BOM.xlsx), [`BOM.csv`](BOM.csv), [`NIDAR_BOM_AND_SYSTEM_SPECIFICATION.md`](NIDAR_BOM_AND_SYSTEM_SPECIFICATION.md)).
+   - Legacy Rev-B 850 mm CAD reference models remain archived in `cad/`.
 
 ---
 
@@ -126,8 +127,8 @@
 git clone https://github.com/kalpeshbauskar/nidar_rescueswarm.git
 cd nidar_rescueswarm
 
-# Install Python requirements
-python3 -m pip install -r requirements.txt
+# Install minimal Python requirements (avoid full system freeze in requirements.txt)
+python3 -m pip install -r requirements-minimal.txt
 
 # Build ROS 2 workspace
 cd ros2_ws

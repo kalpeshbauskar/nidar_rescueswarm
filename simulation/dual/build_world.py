@@ -39,14 +39,14 @@ drone_specs = profile.get("drones", [
 
 PKG_MASS = cfg.get("package_mass_kg", PACKAGE_MASS_KG)
 
-# Zenith Unmanned Systems Heavy-Lift Airframe for 22-Inch (558.8 mm) Folding Props:
-# Wheelbase: 980 mm motor-to-motor diagonal, giving 134 mm adjacent tip clearance
-# and keeping the inner prop tip comfortably clear of the central avionics canopy.
+# Custom 3K Carbon Fiber Folding Frame for 22-Inch (558.8 mm) Folding Props:
+# 3mm CF cross-beam (480x480 w/ 110mm arms) + 2mm CF octagons (240x240) + 25x21x500mm CF tubes + Z25 CNC folding joints.
+# Wheelbase: 980 mm motor-to-motor diagonal, giving 134 mm adjacent tip clearance.
 WHEELBASE_M = 0.980
 ROTOR_XY = round(WHEELBASE_M / 2 / math.sqrt(2), 4)   # 0.3465 m in X and Y
 ARM_RADIUS_M = WHEELBASE_M / 2                          # 0.490 m centre to motor
 PROP_DIAMETER_M = 0.5588                                # 22.0 inches (Hobbywing 2270)
-ARM_MASS_KG = 0.360                                     # 4x 25mm CF arm tubes
+ARM_MASS_KG = 0.7228                                    # 4x 25mm CF arm tubes (0.3828) + 4x Z25 folding joints (0.340)
 
 # MulticopterMotorModel: thrust = motorConstant * omega^2, calibrated so 1000 rad/s gives
 # the Hobbywing X6-SE 6.0 kgf peak (24 kgf total).
@@ -180,10 +180,10 @@ for d_spec in drone_specs:
         else HARDWARE_BOM["payload_drop_rack_2slot"].mass_kg
     )
     cam_mass = HARDWARE_BOM["camera"].mass_kg
+    lidar_mass = HARDWARE_BOM["lidar"].mass_kg
     rotor_mass = HARDWARE_BOM["propellers"].mass_kg / 4.0
     # Every link's mass comes out of dry_mass so the SDF total equals the hardware config.
-    # Note: LiDAR is removed from the ordered BOM; base_mass absorbs frame, avionics, battery, RTK.
-    base_mass = round(dry_mass - (rack_mass + cam_mass + 4 * rotor_mass), 4)
+    base_mass = round(dry_mass - (rack_mass + cam_mass + lidar_mass + 4 * rotor_mass), 4)
 
     # base_link inertia: motors+ESCs as point masses at the arm tips, arms as rods
     # from 0.10 m to the motor, everything else as the 0.38 x 0.34 x 0.12 m core box
@@ -267,14 +267,14 @@ for d_spec in drone_specs:
     sub(mat, "ambient", "1.0 1.0 1.0 1")
     sub(mat, "diffuse", "1.0 1.0 1.0 1")
 
-    # 4b. Revogreen 22.8V 22000mAh Solid-State 6S Battery Pack (170 x 70 x 70 mm)
-    batt_vis = E.SubElement(base_link, "visual", name="revogreen_solid_state_battery")
+    # 4b. Tattu 22000 mAh 6S 25C LiPo Battery Pack (200 x 91 x 64 mm)
+    batt_vis = E.SubElement(base_link, "visual", name="tattu_22000mah_lipo")
     sub(batt_vis, "pose", "-0.01 0 0.020 0 0 0")
     g_b = E.SubElement(batt_vis, "geometry")
-    sub(E.SubElement(g_b, "box"), "size", "0.170 0.070 0.070")
+    sub(E.SubElement(g_b, "box"), "size", "0.200 0.091 0.064")
     m_b = E.SubElement(batt_vis, "material")
-    sub(m_b, "ambient", "0.10 0.45 0.20 1")  # Revogreen Green
-    sub(m_b, "diffuse", "0.15 0.60 0.25 1")
+    sub(m_b, "ambient", "0.12 0.16 0.28 1")  # Tattu dark slate-blue
+    sub(m_b, "diffuse", "0.18 0.24 0.42 1")
     sub(m_b, "specular", "0.6 0.6 0.6 1")
 
     # 4c. SpeedyBee TX800 5.8GHz Video Transmitter & MMCX Antenna
@@ -764,11 +764,59 @@ for d_spec in drone_specs:
             sub(v_noise, "mean", "0.0")
             sub(v_noise, "stddev", "0.02")
 
-    # Remove any residual LiDAR links or joints (LiDAR is removed from final ordered BOM)
+    # 13c. Benewake TFmini Plus Downward LiDAR Altimeter (0.1-12 m, 100 Hz, IP65)
     for lidar_tag, lidar_item in [("link", "lidar_link"), ("joint", "lidar_joint")]:
         old_lidar = m.find(f"{lidar_tag}[@name='{lidar_item}']")
         if old_lidar is not None:
             m.remove(old_lidar)
+
+    lidar_link = E.SubElement(m, "link", name="lidar_link")
+    sub(lidar_link, "pose", "0.12 0 -0.075 0 1.5708 0")
+    l_inert = E.SubElement(lidar_link, "inertial")
+    sub(l_inert, "mass", lidar_mass)
+    l_iner = E.SubElement(l_inert, "inertia")
+    for ax in ["ixx", "iyy", "izz"]:
+        sub(l_iner, ax, "0.00002")
+    for ax in ["ixy", "ixz", "iyz"]:
+        sub(l_iner, ax, "0.0")
+
+    l_vis = E.SubElement(lidar_link, "visual", name="tfmini_plus_body")
+    sub(l_vis, "pose", "0 0 0 0 0 0")
+    lg = E.SubElement(l_vis, "geometry")
+    sub(E.SubElement(lg, "box"), "size", "0.021 0.035 0.0185")
+    lmat = E.SubElement(l_vis, "material")
+    sub(lmat, "ambient", "0.15 0.15 0.18 1")
+    sub(lmat, "diffuse", "0.22 0.22 0.28 1")
+    sub(lmat, "specular", "0.8 0.8 0.8 1")
+
+    l_sensor = E.SubElement(lidar_link, "sensor", name=f"tfmini_plus_{i}", type="gpu_lidar")
+    sub(l_sensor, "pose", "0 0 0 0 0 0")
+    sub(l_sensor, "topic", f"/rescue_{i}/scan")
+    sub(l_sensor, "update_rate", "50")
+    sub(l_sensor, "gz_frame_id", f"rescue_{i}/lidar_link")
+    sub(l_sensor, "frame_id", f"rescue_{i}/lidar_link")
+    l_ray = E.SubElement(l_sensor, "ray")
+    l_scan = E.SubElement(l_ray, "scan")
+    l_horiz = E.SubElement(l_scan, "horizontal")
+    sub(l_horiz, "samples", "1")
+    sub(l_horiz, "resolution", "1")
+    sub(l_horiz, "min_angle", "0.0")
+    sub(l_horiz, "max_angle", "0.0")
+    l_vert = E.SubElement(l_scan, "vertical")
+    sub(l_vert, "samples", "1")
+    sub(l_vert, "resolution", "1")
+    sub(l_vert, "min_angle", "0.0")
+    sub(l_vert, "max_angle", "0.0")
+    l_rng = E.SubElement(l_ray, "range")
+    sub(l_rng, "min", "0.10")
+    sub(l_rng, "max", "12.0")
+    sub(l_rng, "resolution", "0.01")
+    sub(l_sensor, "always_on", "1")
+    sub(l_sensor, "visualize", "false")
+
+    lidar_joint = E.SubElement(m, "joint", name="lidar_joint", type="fixed")
+    sub(lidar_joint, "parent", "base_link")
+    sub(lidar_joint, "child", "lidar_link")
 
     # 14. Emergency Medical / Humanitarian Survival Canisters (High-Visibility 5-Canister Array)
     if pkg_count == 5:

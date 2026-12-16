@@ -35,7 +35,7 @@ if (( $(echo "$WIND_SPEED > 0.001" | bc -l) )); then
 else
     echo "Calm weather mode: 0.0 m/s wind (stable, level flight)."
 fi
-echo "Configuration Validated: Final Ordered BOM (Zenith 22-Inch / Hobbywing X6-SE / Revogreen Solid-State)."
+echo "Configuration Validated: Final Ordered BOM (Custom CF Folding / Hobbywing X6-SE / Tattu 22Ah 6S / TFmini Plus)."
 
 echo "Launching Gazebo GUI..."
 gz sim -r --render-engine ogre dual_rescue.sdf &

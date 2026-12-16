@@ -109,8 +109,72 @@ class WindowManager:
         return False
 
 
+def is_wayland_session() -> bool:
+    return (
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+
+
+class WaylandScreencastRecorder:
+    """Records the Wayland desktop via GNOME Shell's Screencast D-Bus service."""
+
+    def __init__(self, template_path: Path):
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        self._Gio = Gio
+        self._GLib = GLib
+        self.template_path = template_path
+        self.actual_file = None
+        self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._proxy = Gio.DBusProxy.new_sync(
+            self._bus,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            "org.gnome.Shell.Screencast",
+            "/org/gnome/Shell/Screencast",
+            "org.gnome.Shell.Screencast",
+            None,
+        )
+
+    def start(self) -> Path:
+        opts = {
+            "framerate": self._GLib.Variant("i", 30),
+            "draw-cursor": self._GLib.Variant("b", True),
+        }
+        res = self._proxy.call_sync(
+            "Screencast",
+            self._GLib.Variant("(sa{sv})", (str(self.template_path), opts)),
+            self._Gio.DBusCallFlags.NONE,
+            15000,
+            None,
+        )
+        ok, filename_used = res.unpack()
+        if not ok or not filename_used:
+            raise RuntimeError("org.gnome.Shell.Screencast.Screencast returned False")
+        self.actual_file = Path(filename_used)
+        return self.actual_file
+
+    def stop(self):
+        print("[RECORDER] Finalizing Wayland screencast recording...", flush=True)
+        try:
+            res = self._proxy.call_sync(
+                "StopScreencast",
+                None,
+                self._Gio.DBusCallFlags.NONE,
+                15000,
+                None,
+            )
+            ok = res.unpack()[0]
+            print(f"[RECORDER] Wayland screencast stopped (ok={ok}).", flush=True)
+        except Exception as e:
+            print(f"[RECORDER] Warning stopping Wayland screencast: {e}", flush=True)
+
+
 def start_screen_recorder(output_file: Path) -> subprocess.Popen:
-    """Launches high-quality 1080p 30fps GStreamer screen capture pipeline."""
+    """Launches high-quality 1080p 30fps GStreamer screen capture pipeline (X11)."""
     cmd = [
         "gst-launch-1.0", "-e",
         "ximagesrc", "use-damage=0",
@@ -201,26 +265,48 @@ def window_director_loop(stop_event: threading.Event):
 
 
 def main():
+    def _handle_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_video = RECORDINGS_DIR / f"nidar_mission_judges_{timestamp}.mp4"
-    symlink_video = RECORDINGS_DIR / "latest_mission_recording.mp4"
+    wayland = is_wayland_session()
+    output_video = RECORDINGS_DIR / (
+        f"nidar_mission_judges_{timestamp}" if wayland else f"nidar_mission_judges_{timestamp}.mp4"
+    )
+    symlink_video = RECORDINGS_DIR / (
+        "latest_mission_recording.webm" if wayland else "latest_mission_recording.mp4"
+    )
 
     print("====================================================================")
     print("      🛰 NIDAR RESCUESWARM // FULL MISSION RECORDER & DIRECTOR")
     print("====================================================================")
-    print(f"Output Video File : {output_video}")
-    print("Recording Specs   : 1080p HD @ 30 FPS (H.264 High-Bitrate MP4)")
+    print(f"Session Type      : {'Wayland (GNOME Screencast)' if wayland else 'X11 (GStreamer ximagesrc)'}")
+    print(f"Output Video File : {output_video}{'.webm' if wayland else ''}")
+    print(f"Recording Specs   : 30 FPS ({'WebM via GNOME Screencast' if wayland else '1080p HD H.264 / MP4'})")
     print("Focus Strategy    : ~75% Mission Control Centre (Core Tactical View)")
     print("                    + Periodic Inspection Tours of Gazebo, RViz, QGC & CMD")
     print("====================================================================")
 
     # 1. Start Screen Recorder
     print("\n[RECORDER] Initializing screen capture pipeline...", flush=True)
-    rec_proc = start_screen_recorder(output_video)
-    time.sleep(2)
-    if rec_proc.poll() is not None:
-        print("[ERROR] Failed to start GStreamer recording pipeline! Check recorder.log", file=sys.stderr)
-        sys.exit(1)
+    rec_proc = None
+    wayland_rec = None
+    if wayland:
+        try:
+            wayland_rec = WaylandScreencastRecorder(output_video)
+            output_video = wayland_rec.start()
+            print(f"[RECORDER] Wayland recording target: {output_video}", flush=True)
+        except Exception as e:
+            print(f"[ERROR] Failed to start Wayland Screencast: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        rec_proc = start_screen_recorder(output_video)
+        time.sleep(2)
+        if rec_proc.poll() is not None:
+            print("[ERROR] Failed to start GStreamer recording pipeline! Check recorder.log", file=sys.stderr)
+            sys.exit(1)
     print("[RECORDER] Screen recording is LIVE.", flush=True)
 
     # 2. Start Director in background thread
@@ -237,6 +323,7 @@ def main():
         DETECTOR=os.environ.get("DETECTOR", "ssd"),
     )
 
+    demo_proc = None
     try:
         # Run demo script directly with terminal I/O (no pipe buffering)
         demo_proc = subprocess.Popen(
@@ -248,18 +335,24 @@ def main():
 
     except KeyboardInterrupt:
         print("\n[MAIN] User interrupted mission recording. Stopping cleanly...", flush=True)
+        if demo_proc is not None and demo_proc.poll() is None:
+            demo_proc.terminate()
     finally:
         # Stop director
         stop_event.set()
 
         # Stop screen recorder cleanly
-        stop_screen_recorder(rec_proc)
+        if wayland_rec is not None:
+            wayland_rec.stop()
+        elif rec_proc is not None:
+            stop_screen_recorder(rec_proc)
 
         # Update symlink
         try:
             if symlink_video.is_symlink() or symlink_video.exists():
                 symlink_video.unlink()
-            symlink_video.symlink_to(output_video.name)
+            if output_video.exists():
+                symlink_video.symlink_to(output_video.name)
         except Exception:
             pass
 
@@ -275,7 +368,7 @@ def main():
         print(f"Recorded Video  : {output_video}")
         print(f"Latest Link     : {symlink_video}")
         print(f"File Size       : {size_mb:.2f} MB")
-        print("Format          : 1080p HD, 30 FPS, H.264 / MP4 (Universal Playback)")
+        print(f"Format          : {'30 FPS WebM (GNOME Screencast)' if wayland else '1080p HD, 30 FPS, H.264 / MP4'}")
         print("\nYou can submit this video file directly to the competition judges!")
         print(f"To play: vlc {output_video}")
         print("====================================================================")

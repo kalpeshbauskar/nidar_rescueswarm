@@ -42,7 +42,8 @@ runs/
 simulation_original/
 *.lock
 simulation/dual/latest-run.txt
-simulation/px4-runtime/
+simulation/px4-runtime/*
+!simulation/px4-runtime/etc/
 ziD3aBgD
 pid*.txt
 detections_*.txt

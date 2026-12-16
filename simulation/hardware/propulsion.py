@@ -230,8 +230,8 @@ class BatterySOCIntegrator:
     """Integrates dynamic power consumption and tracks battery state of charge (SOC).
 
     Maintains hard separation between:
-    - 80% usable energy (401.28 Wh)
-    - 20% emergency reserve (100.32 Wh)
+    - 80% usable energy (390.72 Wh for Tattu 22Ah 6S 22.2V)
+    - 20% emergency reserve (97.68 Wh)
     """
 
     # Multipliers for flight phase power relative to steady hover

@@ -1,46 +1,82 @@
-NIDAR 2-drone BOM — GRAND TOTAL (Final Ordered BOM),,,,,,,,Total cost,542180,,Drone 1 AUW (g),6582,Drone 2 AUW (g),6582,,,
-Core (buy now) / Buy later (extra spares),,,,,,,,Core,512000,,Buy later,30180,,,,,
-,,,,,,,,,,,,,,,,,
-#,Priority,Item,Model / spec,Use (why it is needed),Qty Drone 1,Qty Drone 2,Qty Ground / spares,Total qty,Unit weight (g),Weight source,Weight on Drone 1 (g),Weight on Drone 2 (g),Unit price (₹),Line total (₹),Supplier,Purchase link,Price status,Notes
-A. Airframe,,,,,,,,,,,,,,,,,,
-1,Core,Zenith 22-Inch Heavy-Lift Frame,"Carbon fiber quadcopter frame for 22 in props, 25 mm arms",Main structural airframe with folding arms and central deck,1,1,0,2,936,Datasheet,936,936,24500,49000,Zenith Unmanned Systems,—,Verified,Zenith 22-inch heavy-lift quadcopter frame
-2,Core,Carbon fiber landing gear,16x14 mm CF tubes (780 mm track width),Landing gear legs and skids (~220 mm ground clearance),2,2,0,4,73,Datasheet,146,146,1259,5036,Robu,https://robu.in/product/3k-roll-wrapped-carbon-fibre-tube-hollow-16mmod-14mmid-1000mml/,Verified,Wide 780mm track width prevents rollover
-3,Core,PETG 3D-Printed Parts,Anycubic PETG 1.75 mm black,"Aerodynamic canopy, RTK antenna mount, and drop rack ribs",1,1,0,2,160,Estimate,160,160,949,1898,Robocraze,https://robocraze.com/products/anycubic-petg-black-1kg-1-75mm-petg-3d-printer-filament,Verified,In-house printed
-4,Core,Anti-vibration damper balls set,Glass-fibre damper plate with silicone balls,Isolates Pixhawk and Jetson from motor vibration,1,1,0,2,10,Estimate,10,10,153,306,Robu,https://robu.in/product/glass-fiber-flight-controller-anti-vibration-set-shock-absorber-apmkkmwc/,Verified,
-5,Core,Fastener & Hardware Kit,"M3 stainless steel bolt, nut, washer & standoff set","Assembles plates, arms, mounts, and payload rack",4,4,0,8,22.5,Estimate,90,90,100,800,Robu,https://robu.in/product/easymech-m3-x-15mm-chhd-bolt-nut-and-washer-set-20-pcs/,Verified,
-6,Core,Battery straps 30 cm,30 cm reusable high-grip straps (2 per drone),Secures Revogreen 22Ah solid-state battery to tray,2,2,0,4,15,Estimate,30,30,61,244,Robu,https://robu.in/product/30cm-lipo-battery-strap-belt-reusable-cable-tie-wrap/,Verified,
-B. Propulsion,,,,,,,,,,,,,,,,,,
-7,Core,Hobbywing X6-SE 280KV Motor & 2270 Prop Combo-CW,280KV motor + 30A/60A FOC ESC + 22x7.0 CW prop,Lift motor combo for clockwise rotating arms,2,2,1,5,373,Datasheet,746,746,11999,59995,Aerokart,https://aerokartindia.in/product/hobbywing-x6-se-280kv-motor-and-2270-propeller-combo-kits-cw/,Verified,"Integrated FOC ESC & 2270 folding prop, 6.0kgf max"
-8,Core,Hobbywing X6-SE 280KV Motor & 2270 Prop Combo-CCW,280KV motor + 30A/60A FOC ESC + 22x7.0 CCW prop,Lift motor combo for counter-clockwise rotating arms,2,2,1,5,373,Datasheet,746,746,11999,59995,Aerokart,https://aerokartindia.in/product/hobbywing-x6-se-280kv-motor-and-2270-propeller-combo-kits-ccw/,Verified,"Integrated FOC ESC & 2270 folding prop, 6.0kgf max"
-C. Flight control & RTK navigation,,,,,,,,,,,,,,,,,,
-9,Core,Think Robotics Pixhawk Pro 6C Kit,STM32H7 FMUv6C autopilot with PM02 & telemetry,Main flight controller running PX4 Autopilot,1,1,0,2,77,Datasheet,77,77,37699,75398,Think Robotics,https://thinkrobotics.com/products/pixhawk-kit-online,Verified,"Full kit includes PM02, 433MHz telemetry, cables"
-10,Core,Holybro CAN Hub,CAN bus splitter for UAVCAN / Cyphal devices,Distributes CAN telemetry and sensor interconnects,1,1,0,2,18,Datasheet,18,18,1850,3700,Zbotic,https://zbotic.in/product/holybro-can-hub/,Verified,High reliability CAN bus distribution
-11,Core,Jetson-FC MAVLink Cable,1.25 mm 6-pin female GH connector with 300 mm wire,High-speed serial telemetry bridge between Jetson and FC,1,1,0,2,5,Datasheet,5,5,159,318,Robu,https://robu.in/product/a1254-06y-1-25mm-6-pin-female-gh-housing-connector-with-300mm-wire30-awg/,Verified,30 AWG silicone shielded lead
-12,Core,GenX Ublox ZED-F9P RTK GNSS Receiver Rover Module,u-blox ZED-F9P multi-band RTK receiver + QMC5883P compass,Centimeter-level precision RTK navigation (1 cm + 1 ppm),1,1,0,2,24,Datasheet,24,24,15688,31376,RoboKits India,https://robokits.co.in/multirotor-spare-parts/genx-uav-product/genx-ublox-zed-f9p-rtk-gnss-receiver-rover-base-module,Verified,"Make in India, tough aluminum casing, 1cm RTK Fix"
-13,Core,GENX RTK GPS Rover Helix Antenna,LH-105A2-B Multi-Band L1+L2+L5 active helix antenna (36 dB),Active high-gain GNSS antenna mounted on drone mast,1,1,0,2,17,Datasheet,17,17,2139,4278,RoboKits India,https://robokits.co.in/multirotor-spare-parts/gps-sensors/rtk-gps-rover-gnss-multi-band-l1-l2-l5-helix-antenna,Verified,"Active LNA, IP67 waterproof, 58.5mm x 28mm"
-14,Core,RTK GPS Base Station Survey Grade CORS Antenna,LS-125-A High Precision L1+L2+L5 Survey Choke-Ring Antenna,Ground CORS RTK reference station for RTCM3 corrections,0,0,1,1,450,Datasheet,0,0,7194,7194,RoboKits India,https://robokits.co.in/multirotor-spare-parts/gps-sensors/rtk-gps-base-station-survey-grade-cors-high-precision-industrial-l1-l2-l5-antenna,Verified,Ground station CORS antenna for centimeter RTK solution
-15,Core,Radio Telemetry V6 433 MHz 100 mW,SiK-class 433 MHz MAVLink telemetry air unit,Private long-range telemetry link to GCS (in Pixhawk kit),1,1,0,2,25,Datasheet,25,25,0,0,Think Robotics,https://thinkrobotics.com/products/pixhawk-kit-online,Verified,Included in Think Robotics Pixhawk 6C Pro Kit
-16,Core,RadioMaster RP3 V2 ELRS 2.4 GHz Receiver,ExpressLRS nano receiver with dual antennas,Safety pilot manual override link,1,1,0,2,3,Datasheet,3,3,3109,6218,Robu,https://robu.in/product/radiomaster-rp3-v2-expresslrs-2-4ghz-nano-receiver/,Verified,2.4 GHz licence-free in India
-D. Power system,,,,,,,,,,,,,,,,,,
-17,Core,Revogreen 22.8V 22000mAh Solid State 6S Battery,"Semi-solid-state pouch cells, 501.6 Wh, 110A cont, XT90",Main flight power supply with ultra-high energy density,1,1,0,2,1430,Datasheet,1430,1430,20500,41000,Revogreen,https://revogreenbatteries.com/products/22-8v-22000mah-solid-state-6s-lithium-ion-battery-xt90,Verified,"1430g lightweight solid-state, 502Wh, 170x70x70mm"
-18,Core,Heavy-Duty Power Distribution Board 300A,High-current PDB with filtered logic rails,Distributes power from battery to ESCs and DC-DC modules,1,1,0,2,120,Datasheet,120,120,3500,7000,Robu,https://robu.in/product/swiftwing-pdb-6s-power-distribution-board/,Verified,Handles full motor burst currents with zero voltage sag
-19,Core,Dual XL4016 8A DC-DC Buck Converters,"Synchronous step-down regulators (19V Jetson, 6V Servos)",Provides isolated regulated power to companion electronics,2,2,0,4,27.5,Estimate,55,55,399,1596,Robu,https://robu.in/product/48v36v24v-to-19v12v9v5v3v-adjustable-synchronous-stepdown-module-car-charging-power-supply/,Verified,Independent power rails prevent voltage fluctuation
-20,Core,Amass XT90-S Anti-Spark Connector Pair,XT90S female/male with internal spark resistor,Heavy-duty battery disconnect and inrush spark suppressor,1,1,0,2,10,Estimate,10,10,159,318,Robu,https://robu.in/product/xt90-s-anti-spark-connector-with-housing-female/,Verified,Prevents connector pitting and surge spikes
-21,Core,Silicone Power & Motor Wiring Harness,10 AWG battery leads + 12 AWG motor leads,Chassis wiring for high-current power distribution,1,1,0,2,175,Estimate,175,175,600,1200,Robu,https://robu.in/product/10awg-high-voltage-silicone-wire-3000v-red/,Verified,High-flex 200 deg C silicone leads
-"E. AI search, video & storage",,,,,,,,,,,,,,,,,,
-22,Core,NVIDIA Jetson Orin Nano Super Developer Kit,"8 GB LPDDR5, 67 TOPS AI inference, Wi-Fi module","Runs ROS 2 Jazzy, YOLO/SSD person detection & telemetry",1,1,0,2,230,Datasheet,230,230,54999,109998,Variety Infotech,https://varietyinfotech.com/product/nvidia-jetson-orin-nano-super-developer-kit/,Verified,"Real-time AI search, multi-threading, ROS 2"
-23,Core,HIKVISION E3000 Internal NVMe M.2 SSD 256GB,256GB PCIe Gen3 x4 M.2 NVMe SSD (up to 3500 MB/s),"Fast OS boot, model checkpoints, and flight bag logging",1,1,0,2,8,Datasheet,8,8,2499,4998,Amazon,https://www.amazon.in/VISION-E3000-Internal-Memory-3500MB/dp/B09ML2YBRF/ref=sr_1_7,Verified,"Ultra-fast read/write, high vibration tolerance"
-24,Core,Arducam IMX477 HQ IR-Cut Camera 12.3MP 6mm Lens,12.3 MP 1/2.3-inch Sony IMX477 with 6mm CS lens,Nadir search camera for victim detection and geotagging,1,1,0,2,83,Datasheet,83,83,6499,12998,Robu,https://robu.in/product/arducam-high-quality-ir-cut-camera-for-jetson-nano-xavier-nx-12-3mp-1-2-3-inch-imx477-hq-camera-module-with-6mm-cs-lens/,Verified,"63 deg horizontal FOV, optimal search resolution"
-25,Core,SpeedyBee TX800 5.8GHz 800mW Video Transmitter,SpeedyBee TX800 48CH 800mW VTX + MMCX antenna,Real-time live video downlink to base station operators,1,1,0,2,6,Datasheet,6,6,1899,3798,Robu,https://robu.in/product/speedybee-tx800/,Verified,800mW high output for penetrating rubble & foliage
-26,Core,ALFA AWUS036ACM Dual-Band USB Wi-Fi Adapter,MT7612U AC1200 802.11s tactical mesh adapter,Private swarm inter-drone and GCS ad-hoc mesh network,1,1,0,2,70,Datasheet,70,70,5000,10000,Amazon,https://www.amazon.in/dp/B073X6RL9D,Verified,Offline 5 GHz swarm mesh link
-F. Payload release system,,,,,,,,,,,,,,,,,,
-27,Core,5-Slot Underslung Relief Package Drop Rack,Carbon fiber spine with PETG retention bays,Holds five 200g humanitarian survival canisters,1,1,0,2,180,Estimate,180,180,0,0,In-house print,—,Verified,3D printed PETG with carbon reinforcement
-28,Core,Robu MG90S 9g Metal Gear Servo Motors,MG90S metal-gear micro servos (2.2 kg-cm torque),Precision release pin actuators (5 servos per drone),5,5,0,10,13.4,Datasheet,67,67,189,1890,Robu,https://robu.in/product/mg90s-9g-servo-metal-gear/,Verified,Metal gear construction prevents gear stripping
-29,Core,PCA9685 16-Channel PWM Servo Controller,I2C 12-bit PWM servo expansion driver,Controls the 5x MG90S release servos via Jetson I2C,1,1,0,2,9,Datasheet,9,9,249,498,Robu,https://robu.in/product/pca9685-16-channel-12-bit-pwm-servo-driver-i2c-interface/,Verified,I2C communication bus directly from Jetson
-30,Core,Carbon Fiber Release Latches & Horns,3mm solid pultruded carbon pins with metal horns,Individual quick-release pins for the 5 payload bays,1,1,0,2,40,Estimate,40,40,369,738,Robu,https://robu.in/product/carbon-fiber-rod-3mm/,Verified,Lightweight carbon retention latch
-31,Core,Humanitarian Emergency Relief Canisters (Payload),5x 200g cylindrical emergency medical/survival kits,Delivered payloads dropped to detected survivor locations,5,5,0,10,200,Requirement,1000,1000,0,0,Organizers,—,Supplied,5 kits per drone = 1.000 kg payload per drone
-G. Ground control station & equipment,,,,,,,,,,,,,,,,,,
-32,Core,Ground Control Station Laptop,Ruggedized laptop running Ubuntu 24.04 LTS & ROS 2,Single unified GCS displaying RViz2 tactical HUD & telemetry,0,0,1,1,0,Team-owned,0,0,0,0,Team-owned,—,Verified,"Hosts QGC, ROS 2 Jazzy, and tactical bridge"
-33,Core,Ground ALFA AWUS036ACM Mesh Node,MT7612U Wi-Fi adapter with high-gain directional antenna,Ground gateway node connected to GCS laptop for swarm mesh,0,0,1,1,0,Amazon,0,0,5000,5000,Amazon,https://www.amazon.in/dp/B073X6RL9D,Verified,Joins private 10.42.0.0/24 swarm network
-34,Core,RadioMaster Pocket ELRS 2.4 GHz Transmitter,Safety pilot manual override transmitter with EdgeTX,Emergency safety pilot RC command transmitter (1 per drone),0,0,2,2,0,Robu,0,0,8999,17998,Robu,https://robu.in/product/radiomaster-pocket-radio-controller-m2-elrs/,Verified,100mW ExpressLRS transmitter
-35,Spares,Spare MG90S Servos & Props,1x MG90S servo + 1x CW prop + 1x CCW prop,Field emergency spares for rapid turnaround,0,0,1,1,0,Robu,0,0,3500,3500,Robu,https://robu.in/product/mg90s-9g-servo-metal-gear/,Verified,Field maintenance kit
+NIDAR 2-Drone BOM — Final Ordered BOM (Synced from Final Ordered BOM.xlsx),,,,Total Price (INR),608077,Reconciled Dry/Loaded (kg),7.148 / 8.148,Raw Sheet Dry/Loaded (kg),7.810 / 8.810
+Item #,Equipment Name,Description,Link / Status,Cost per unit,Quantity,Total Cost,Weight (Gram),Total Weight (For Drone)
+A. Frame & structure,,,,,,,,
+1.0, ,3K twill CF sheet 3 mm - payload deck / cross-beam 480x480 (110 mm arms) + sensor boom 52x165 (one sheet per drone),https://thinkrobotics.com/products/high-quality-3k-twill-roll-wrapped-carbon-fibre-plate-sheet?variant=44430259093821,15000.0,2.0,30000.0,498.0,498.0
+,Carbon fibre sheet 500x500x2 mm,3K CF sheet 2 mm - top plate 240x240 octagon + middle plate 240x240 octagon + battery tray 220x110 (one sheet per drone),,11119.0,2.0,22238.0,335.0,335.0
+2.0,Carbon fibre tube 25x21x500 mm,Pro-Range glossy 3K roll-wrapped CF tube,https://robu.in/product/prorange-25mmod21mmid500mml-glossy-carbon-fiber-hollow-tube-3k-roll-wrapped/,1517.0,8.0,12136.0,95.7,382.8
+3.0,Z25 CNC folding arm joint,Aluminium tube joint for 25 mm tube,https://robu.in/product/z25-aluminum-folding-arm-tube-joint/,1539.0,8.0,12312.0,85.0,340.0
+4.0,Carbon fibre tube 16x14x1000 mm,"3K roll-wrapped CF tube 4 struts 318 mm + 2 skids 620 mm, 780 mm",https://robu.in/product/3k-roll-wrapped-carbon-fibre-tube-hollow-16mmod-14mmid-1000mml/,1259.0,6.0,7554.0,59.2,177.6
+5.0,PETG filament 1 kg,"Anycubic PETG 1.75 mm, black",https://robocraze.com/products/anycubic-petg-black-1kg-1-75mm-petg-3d-printer-filament,949.0,2.0,1898.0,987.0,987.0
+6.0,Anti-vibration damper balls set,Glass-fibre anti-vibration plate with damper balls,https://robu.in/product/glass-fiber-flight-controller-anti-vibration-set-shock-absorber-apmkkmwc/,153.0,2.0,306.0,24.0,24.0
+7.0,Fastener kit,"EasyMech M3 x 15 mm bolt + nut + washer set, 20 pcs (buy 4 sets per drone; add M3x10/M3x25 as needed)",https://robu.in/product/easymech-m3-x-15mm-chhd-bolt-nut-and-washer-set-20-pcs/,78.0,8.0,624.0,28.0,112.0
+8.0,Battery strap 40 cm (pack of 8),"EFT 20 x 400 mm hook-and-loop strap, 8 pcs (2 per drone + 4 spare)",https://zbotic.in/product/eft-battery-strap-240-8pcs-compatible-with-all-drone-frames/,474.0,1.0,474.0,,
+,Subtotal — A. Frame & structure,,,,,87542,,2856.4
+B. Propulsion,,,,,,,,
+9.0,HobBywing X6-SE Integrated Propulsion System,"280KV, MFP 22x7.0 props",https://zbotic.in/product/hobbywing-x6-se-280kv-motor-and-2270-propeller-combo-kits-ccw/,10727.0,8.0,85816.0,373.0,1492.0
+,Subtotal — B. Propulsion,,,,,85816.0,,1492.0
+C. Flight control & navigation,,,,,,,,
+10.0,Think Robotics Pixhawk Pro 6C Kit,"Telementary package m9n gps , V6 433 mHz, 100m",https://thinkrobotics.com/products/pixhawk-kit-online,37700.0,2.0,75400.0,108.5,108.5
+11.0,Benewake TFmini Plus LiDAR,"0.1-12 m, 100 Hz, IP65",https://robu.in/product/tfmini-plus-lidar-distance-sensor-for-drones-uav-uas-robots-12m/,5326.0,2.0,10652.0,20.0,20.0
+12.0,GenX Ublox ZED-F9P RTK GNSS receiver Rover/Base module,"best drop accuracy, also have the drone centre itself over the detected person",https://robokits.co.in/multirotor-spare-parts/genx-uav-product/genx-ublox-zed-f9p-rtk-gnss-receiver-rover-base-module,15688.0,3.0,47064.0,24.0,24.0
+13.0,RTK GPS Base Station Survey Grade CORS High Precision Industrial L1+L2+L5 Antenna,RTK GPS Base Station Survey Grade CORS High Precision Industrial L1+L2+L5 Antenna,https://robokits.co.in/multirotor-spare-parts/gps-sensors/rtk-gps-base-station-survey-grade-cors-high-precision-industrial-l1-l2-l5-antenna,7194.0,1.0,7194.0,,
+14.0,GENX RTK GPS Rover GNSS High Gain Multi band L1+L2+L5 Helix Antenna,mounted on the GPS mast above the canopy. It’s light and receives well when the drone tilts,https://robokits.co.in/multirotor-spare-parts/gps-sensors/rtk-gps-rover-gnss-multi-band-l1-l2-l5-helix-antenna,2139.0,2.0,4278.0,50.0,50.0
+,Subtotal — C. Flight control & navigation,,,,,144588.0,,202.5
+D. Power system,,,,,,,,
+15.0,Tattu 22000 mAh 6S 25C LiPo,"22.2 V, 488 Wh, XT90-S, 200 x 91 x 64 mm, ~2.49 kg",https://zbotic.in/product/tattu-22000mah-25c-22-2v-6s1p-xt90-s/,21206.0,2.0,42412.0,2650.0,2650.0
+16.0,SwiftWing PDB-6S,Power Distribution Board with 12V &amp; 5V Buck,https://zbotic.in/product/swiftwing-pdb-6s-power-distribution-board-with-12v-5v-buck/,1900.0,2.0,3800.0,16.0,16.0
+17.0,Hobbywing UBEC- 10A HV,"6.0 V, for the 5 MG90S",https://www.technobotix.in/products/hobbywing-ubec-10a-hv/1781252000014129141,3409.0,2.0,6818.0,35.0,35.0
+18.0,Matek BEC12S-PRO,"5 A continuous, set to 15 V",https://robu.in/product/rts-mateksys-12s-pro-bec-9-55v-to-5v-8v-12v-5a/,3431.0,2.0,6862.0,5.0,5.0
+19.0,Amass XT90-S anti-spark connector,XT90S female/male,https://robu.in/product/xt90-s-anti-spark-connector-with-housing-female/,159.0,2.0,318.0,10.0,10.0
+20.0,10 AWG silicone wire (red / black),High-flex silicone wire,https://robu.in/product/10awg-high-voltage-silicone-wire-3000v-red/,116.0,4.0,464.0,75.0,150.0
+,Subtotal — D. Power system,,,,,60674.0,,2866.0
+E. AI search & video (both drones),,,,,,,,
+21.0,NVIDIA Jetson Orin Nano Super Developer Kit,"8 GB, 67 TOPS, Wi-Fi card included",https://varietyinfotech.com/product/nvidia-jetson-orin-nano-super-developer-kit/,54999.0,2.0,109998.0,176.0,176.0
+22.0,NVMe SSD 256 GB M.2 2280,Hikvision E3000 256 GB NVMe M.2 2280 (PCIe Gen3 x4),https://www.amazon.in/dp/B09ML2YBRF,4829.0,2.0,9658.0,7.0,7.0
+23.0,"Arducam High Quality IR-CUT Camera for Jetson, 12.3MP 1/2.3"" IMX477, with 6mm CS lens",Survivor search camera feeding /nidar/camera/image_raw,https://robu.in/product/arducam-high-quality-ir-cut-camera-for-jetson-nano-xavier-nx-12-3mp-1-2-3-inch-imx477-hq-camera-module-with-6mm-cs-lens/,8359.0,2.0,16718.0,53.0,53.0
+,Subtotal — E. AI search & video (both drones),,,,,136374.0,,236.0
+G. Payload release (kit drop),,,,,,,,
+24.0,MG90S metal gear,2.2 kg-cm at 6 V,https://robu.in/product/mg90s-9g-servo-metal-gear/,269.0,10.0,2690.0,13.4,67.0
+,Subtotal — G. Payload release (kit drop),,,,,2690.0,,67.0
+H. Ground control station,,,,,,,,
+25.0,9 ft (2.7 m) heavy-duty light stand mast,Boosty heavy-duty 9 ft light stand,https://www.amazon.in/Boosty-Light-Stans-Stand/dp/B08G1JYDZ6,762.0,1.0,762.0,,
+,Subtotal — H. Ground control station,,,,,762.0,,
+H2. Private mesh network (drone-to-drone + GCS),,,,,,,,
+26.0,SKYDROID T12 2.4GHz 12CH Remote Control With Camera,Safety-pilot controller for Drone 1 during testing  with camera feed,https://robocraze.com/products/skydroid-t12-2-4ghz-12ch-remote-control-with-camera?_pos=1&_psq=skydroid+t&_psid=239720dbb&_ss=e,21330.0,1.0,21330.0,14.0,14.0
+27.0,FlySky FS-i6 2.4GHz 6 Channel RC Transmitter With FS-iA6B receiver,Safety-pilot controller for Drone 2 during two-drone tests.,https://robocraze.com/products/flysky-fsi6-2-4ghz-6-channel-rc-transmitter,5694.0,1.0,5694.0,14.9,14.9
+28.0,ALFA AWUS036ACM (ground mesh node),Same adapter as the drones,https://www.amazon.in/Long-Range-Dual-Band-Adapter-External-Antennas/dp/B08BJS8FXD,10341.0,1.0,10341.0,,
+29.0,Storite 5 m active USB 3.0 extension,USB 3.0 repeater cable,https://www.amazon.in/Storite-Active-USB-Extension-Cable/dp/B0BVBJVVF6,1609.0,1.0,1609.0,,
+30.0,Spare ALFA AWUS036ACM,Mesh spare (drop or failure on a drone),https://www.amazon.in/Long-Range-Dual-Band-Adapter-External-Antennas/dp/B08BJS8FXD,10341.0,1.0,10341.0,,
+,Subtotal — H2. Private mesh network (drone-to-drone + GCS),,,,,49315.0,,28.9
+I. Charging & battery safety,,,,,,,,
+31.0,SkyRC PC1080 Neo dual-channel charger (AC mains),"1080 W, 2 x 540 W, 1-20 A per channel, 6S LiPo/LiHV, 100-240 V AC built-in supply",https://zbotic.in/product/skyrc-pc1080-neo-1080w-dual-channel-balance-battery-charger/,19399.0,1.0,19399.0,,
+32.0,LiPo fire-resistant bag (large),26x18x13 cm,https://robu.in/product/large-space-fire-and-water-resistant-lipo-battery-bag/,859.0,3.0,2577.0,,
+33.0,BX100 LiPo voltage checker,1-8S with alarm,https://robu.in/product/bx100-1-8s-lipo-battery-voltage-tester-low-voltage-buzzer-alarm-battery-voltage-checker-with-dual-speakers/,209.0,2.0,418.0,,
+,Subtotal — I. Charging & battery safety,,,,,22394.0,,
+K. Spares,,,,,,,,
+34.0,Spare Tattu Plus 22000 mAh 6S,Same as D1,https://zbotic.in/product/tattu-22000mah-25c-22-2v-6s1p-xt90-s/,21206.0,1.0,21206.0,,
+35.0,Spare Propulsion kit,HobBywing X6-SE Integrated Propulsion System,https://zbotic.in/product/hobbywing-x6-se-280kv-motor-and-2270-propeller-combo-kits-cw/,9646.0,1.0,9646.0,,
+,Subtotal — K. Spares,,,,,30852.0,,
+L. Tools & services,,,,,,,,
+36.0,CNC / waterjet cutting of CF plates,"Per drone set, from project DXF/STL",—,2500.0,2.0,5000.0,,
+37.0,Hex driver set + JST/XT crimp tool,"Taparia KM9V Allen key set 1.5-10 mm 239 rupees + 1800-pc crimp terminal kit with pliers 1,559 rupees",https://robu.in/product/taparia-km9v-allen-key-set-1-5-10mm/,1798.0,1.0,1798.0,,
+38.0,Heat gun,Stanley SXH1800-IN 1800 W 2-speed,https://robu.in/product/stanley-sxh1800-in-1800w-2-speed-corded-heat-gun-with-dual-adjustable-temperature-modes-ergonomic-handle/,1999.0,1.0,1999.0,,
+39.0,"Nylon hex spacer M3 x 20 mm, male-female, 10 pcs",M3 x 20 mm nylon standoffs,https://robu.in/product/m320mm-male-to-female-nylon-hex-spacer-10pcs/,79.0,2.0,158.0,18.0,18.0
+40.0,"M3 x 30 mm socket bolt + nut set, 12 pcs",EasyMech M3 x 30 mm,https://robu.in/product/easymech-set-m3-x-30mm-socket-head-cap-allen-bolt-nut-12-pcs/,179.0,2.0,358.0,26.0,26.0
+41.0,"M3 x 16 mm SS socket bolt, 25 pcs",EasyMech SS304 M3 x 16 mm,https://robu.in/product/easymech-ss304-m3-x-16-mm-socket-head-cap-allen-bolt-25-pcs/,70.0,2.0,140.0,,
+42.0,"M3 nylon-insert (nyloc) nut, 25 pcs",EasyMech M3 MS nyloc nut,https://robu.in/product/easymech-set-m3-ms-nyloc-nut-25pcs/,78.0,2.0,156.0,12.0,12.0
+43.0,"Dupont jumper wires female-female 20 cm, 40 pcs",ACEBOTT 40-pin F-F,https://robu.in/product/acebott-20cm-dupont-wire-40pin-female-to-female/,175.0,2.0,350.0,,
+44.0,"Nylon cable ties 200 mm, 100 pcs",White nylon zip ties,https://robu.in/product/nylon-cable-zip-ties-200-mm-white-100pcs/,72.0,1.0,72.0,,
+45.0,Reusable reverse-velcro ties 20 x 220 mm,Silicone reusable ties,https://robu.in/product/20220mm-reverse-velcro-zip-ties-with-silicone/,99.0,2.0,198.0,5.0,5.0
+46.0,Double-sided heavy-duty tape 20 mm x 3 m,AmiciTools weatherproof tape,https://robu.in/product/amicitools-double-sided-transparent-adhesive-tape-heavy-duty-glue-weatherproof-20mm-x-3mtr/,499.0,1.0,499.0,,
+47.0,"Solder wire 0.8 mm, 50 g",Lead-based 0.8 mm,https://robu.in/product/solder-wire-0-8mm50g/,289.0,1.0,289.0,,
+48.0,USB Type-C cable 1 m,ACEBOTT-style white Type-C cable,https://robu.in/product/white-type-c-cable-1m-for-arduino-nano-v3-0/,51.0,1.0,51.0,,
+49.0,Measuring tape 5 m,Stanley STHT36127-812,https://robu.in/product/stanley-5m-measuring-tape/,179.0,1.0,179.0,,
+50.0,Jetson 19 V DC barrel plug lead,Cut the plug off the AC adapter that comes in the Jetson kit,—,0.0,2.0,0.0,,
+51.0,Wire stripper + cutter 130 mm,Stanley 130 mm wire stripper / cutter,https://robu.in/product/stanley-wire-stripper-cutter-130mm/,369.0,1.0,369.0,,
+52.0,"Needle-nose pliers, long mini",Taparia 1408 long needle-nose mini plier,https://robu.in/product/taparia-1408-long-needle-nose-mini-plier-silver-brown/,190.0,1.0,190.0,,
+53.0,Soldering flux paste 10 g,Noel flux paste,https://robu.in/product/noel-flux-soldering-paste-10g/,20.0,1.0,20.0,,
+,Subtotal — L. Tools & services,,,,,11826.0,,61.0
+,Total price ,,,,,608077.0,,
+,Total weight per drone (without payload),,,,,,,7809.8
+,Total weight per drone with 5 x 200 g kits,,,,,,,8905.6
+,"Total weight, 2 drones (without payload)",,,,,,,15811.2
