@@ -29,6 +29,19 @@ MODELS_V2 = REPO_ROOT / "models" / "nidar_person_v2"
 MODELS_ROOT = REPO_ROOT / "models"
 
 
+def ensure_person_class_name(pt_path: Path) -> None:
+    """Ensure single-class checkpoints carry class 0 = 'person' instead of 'item'."""
+    ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+    changed = False
+    for key in ("model", "ema"):
+        mod = ckpt.get(key)
+        if mod is not None and getattr(mod, "names", None) != {0: "person"}:
+            mod.names = {0: "person"}
+            changed = True
+    if changed:
+        torch.save(ckpt, str(pt_path))
+
+
 def pin_dynamic_batch_hw(onnx_path: Path, imgsz: int = 640) -> None:
     """Pin H and W input axes to fixed imgsz while keeping batch axis symbolic."""
     model = onnx.load(str(onnx_path))
@@ -58,6 +71,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=60, help="Training epochs for full convergence")
     parser.add_argument("--patience", type=int, default=15, help="Early-stopping patience")
     parser.add_argument("--batch", type=int, default=8, help="Batch size (8 fits safely on 4GB VRAM with AMP)")
+    parser.add_argument("--workers", type=int, default=8, help="DataLoader worker processes")
+    parser.add_argument("--cache", default="ram", choices=["ram", "disk", "false"], help="Dataset cache mode (ram uses system memory for faster epochs)")
     parser.add_argument("--imgsz", type=int, default=640, help="Square training and ONNX export size")
     parser.add_argument("--save-period", type=int, default=5, help="Save numbered checkpoints every N epochs")
     parser.add_argument("--name", default="nidar_person_yolo26s_ros", help="Run name under runs/detect")
@@ -90,7 +105,11 @@ def main() -> None:
             raw_weights = str(args.continue_weights) if args.continue_weights else args.weights
             local_candidate = Path(__file__).resolve().parent / raw_weights
             start_weights = str(local_candidate) if not Path(raw_weights).exists() and local_candidate.exists() else raw_weights
-            print(f"Training {start_weights} on device={device} ({gpu_name}), imgsz={args.imgsz}, batch={args.batch}, epochs={args.epochs}")
+            cache_val: str | bool = False if args.cache == "false" else args.cache
+            print(
+                f"Training {start_weights} on device={device} ({gpu_name}), imgsz={args.imgsz}, "
+                f"batch={args.batch}, workers={args.workers}, cache={cache_val}, epochs={args.epochs}"
+            )
             model = YOLO(start_weights)
             model.train(
                 data=str(args.data),
@@ -99,11 +118,11 @@ def main() -> None:
                 imgsz=args.imgsz,
                 batch=args.batch,
                 device=device,
-                workers=4,
+                workers=args.workers,
                 single_cls=True,
                 cos_lr=True,
                 amp=True,
-                cache=False,
+                cache=cache_val,
                 save_period=args.save_period,
                 degrees=25.0,
                 translate=0.10,
@@ -122,6 +141,7 @@ def main() -> None:
     if not best_pt.exists():
         raise FileNotFoundError(f"Expected trained checkpoint not found: {best_pt}")
 
+    ensure_person_class_name(best_pt)
     best_model = YOLO(str(best_pt))
     val_metrics = extract_metrics(
         best_model.val(data=str(args.data), split="val", imgsz=args.imgsz, device=device, verbose=False)
