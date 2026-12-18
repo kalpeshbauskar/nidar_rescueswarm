@@ -14,7 +14,7 @@ def start(name,args):
     children.append((name,proc,log));print(f'{name}: started; log {logdir/(name+".log")}',flush=True)
     return proc
 try:
-    start('agent',['/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent','udp4','-p','8899'])
+    start('agent',['/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent','udp4','-p','8899'])
     start('world',['bash',str(root/'launch_world.sh')]+(['-s'] if a.headless else []))
     start('px4',['bash',str(root/'launch_px4.sh'),'-d'])
     start('camera_bridge',['ros2','run','ros_gz_bridge','parameter_bridge','/x500_claw/camera@sensor_msgs/msg/Image[gz.msgs.Image'])

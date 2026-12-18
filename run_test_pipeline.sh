@@ -3,7 +3,7 @@
 DEMO_PID=$!
 sleep 20
 source venv/bin/activate
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/humble/setup.bash
 source ros2_ws/install/setup.bash
 ros2 launch nidar_vision vision_gazebo.launch.py > yolo_output.log 2>&1 &
 YOLO_PID=$!

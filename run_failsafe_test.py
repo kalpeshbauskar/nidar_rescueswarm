@@ -4,8 +4,8 @@ import os
 import json
 import re
 
-FAULTS_FILE = "/home/kalpeshbauskar/nidar_rescueswarm/faults.json"
-LOG_FILE = "/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/demo.log"
+FAULTS_FILE = "/home/aastha/nidar_rescueswarm/faults.json"
+LOG_FILE = "/home/aastha/nidar_rescueswarm/simulation/dual/demo.log"
 
 def inject_fault(drone_id, wifi=True, rfd=True, nav=True):
     faults = {}
@@ -26,7 +26,7 @@ reset_faults()
 
 # Start demo
 print("Starting simulator...")
-os.chdir("/home/kalpeshbauskar/nidar_rescueswarm")
+os.chdir("/home/aastha/nidar_rescueswarm")
 subprocess.run(["./stop_nidar_demo.sh"], capture_output=True)
 p = subprocess.Popen(["./run_nidar_demo.sh"], stdout=open(LOG_FILE, "w"), stderr=subprocess.STDOUT)
 

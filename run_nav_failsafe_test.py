@@ -3,8 +3,8 @@ import time
 import os
 import json
 
-FAULTS_FILE = "/home/kalpeshbauskar/nidar_rescueswarm/faults.json"
-LOG_FILE = "/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/demo_nav.log"
+FAULTS_FILE = "/home/aastha/nidar_rescueswarm/faults.json"
+LOG_FILE = "/home/aastha/nidar_rescueswarm/simulation/dual/demo_nav.log"
 
 def inject_nav_fault(drone_id, nav_global=True, nav_local=True, gps_jump=False, wifi=True, rfd=True):
     faults = {}
@@ -31,7 +31,7 @@ def reset_faults():
 reset_faults()
 
 print("Starting simulator for GNSS/Navigation Validation...")
-os.chdir("/home/kalpeshbauskar/nidar_rescueswarm")
+os.chdir("/home/aastha/nidar_rescueswarm")
 subprocess.run(["./stop_nidar_demo.sh"], capture_output=True)
 p = subprocess.Popen(["./run_nidar_demo.sh"], stdout=open(LOG_FILE, "w"), stderr=subprocess.STDOUT)
 

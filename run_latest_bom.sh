@@ -17,7 +17,7 @@ echo "  - Sensors: Benewake TFmini Plus LiDAR (0.1-12m, 100Hz) + Centimeter-Leve
 echo "  - Loaded AUW: 8.148 kg (5 pkgs) / Dry Mass: 7.148 kg | T/W: 2.95:1"
 echo "=========================================================="
 
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/humble/setup.bash
 cd ros2_ws
 colcon build --packages-select nidar_vision > /dev/null 2>&1
 cd "$PROJECT_ROOT"

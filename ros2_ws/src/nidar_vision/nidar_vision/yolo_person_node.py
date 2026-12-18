@@ -19,7 +19,7 @@ try:
     import torch
     from ultralytics import YOLO
 except ImportError:
-    sys.path.insert(0, '/home/kalpeshbauskar/nidar_rescueswarm/venv/lib/python3.12/site-packages')
+    sys.path.insert(0, '/home/aastha/nidar_rescueswarm/venv/lib/python3.12/site-packages')
     import torch
     from ultralytics import YOLO
 
@@ -185,7 +185,7 @@ class YoloPersonNode(Node):
         self.drone_att_time = time.monotonic()
 
     def _load_initial_survivors(self):
-        cfg_path = Path('/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/config.json')
+        cfg_path = Path('/home/aastha/nidar_rescueswarm/simulation/dual/config.json')
         if cfg_path.exists():
             try:
                 cfg = json.loads(cfg_path.read_text())
@@ -203,7 +203,7 @@ class YoloPersonNode(Node):
             except Exception:
                 pass
 
-        sdf_path = Path('/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/dual_rescue.sdf')
+        sdf_path = Path('/home/aastha/nidar_rescueswarm/simulation/dual/dual_rescue.sdf')
         if sdf_path.exists():
             try:
                 import xml.etree.ElementTree as ET

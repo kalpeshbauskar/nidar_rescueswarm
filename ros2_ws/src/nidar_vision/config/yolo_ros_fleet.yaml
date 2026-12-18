@@ -1,6 +1,6 @@
 # AI4ROS/yolo_ros (v5 C++/ONNX) multi-camera pipeline for NIDAR RescueSwarm dual drones.
 # Launch via:
-#   ros2 launch yolo_bringup yolo.launch.py params_file:=/home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/src/nidar_vision/config/yolo_ros_fleet.yaml
+#   ros2 launch yolo_bringup yolo.launch.py params_file:=/home/aastha/nidar_rescueswarm/ros2_ws/src/nidar_vision/config/yolo_ros_fleet.yaml
 # or:
 #   ros2 launch nidar_vision yolo_ros_fleet.launch.py
 /yolo/yolo_node:
@@ -20,7 +20,7 @@
       cameras: ["rescue_0", "rescue_1"]
       model:
         type: yolo
-        path: /home/kalpeshbauskar/nidar_rescueswarm/models/yolo_ros/nidar_person_yolo26s_dyn.onnx
+        path: /home/aastha/nidar_rescueswarm/models/yolo_ros/nidar_person_yolo26s_dyn.onnx
       inference:
         threshold: 0.35
         iou: 0.45

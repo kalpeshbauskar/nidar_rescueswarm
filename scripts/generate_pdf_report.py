@@ -886,7 +886,7 @@ def build_pdf(output_path: str):
 
     # Camera Detection Visual Snapshots
     story.append(Paragraph("<b>Figure 8.1: Real-Time Spatial AI Survivor Detections (OAK-D Lite Live Visual Feeds):</b>", h2_style))
-    img_dir = Path("/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/results_20261006_155447")
+    img_dir = Path("/home/aastha/nidar_rescueswarm/simulation/dual/results_20261006_155447")
     img_list = ["drone1-target1.png", "drone1-target3.png", "drone2-target1.png", "drone2-target4.png"]
     img_cells = []
     for img_name in img_list:
@@ -986,7 +986,7 @@ def build_pdf(output_path: str):
 
 
 if __name__ == "__main__":
-    out_dir = Path("/home/kalpeshbauskar/nidar_rescueswarm")
+    out_dir = Path("/home/aastha/nidar_rescueswarm")
     primary_pdf = out_dir / "NIDAR_RescueSwarm_Master_Mission_Report.pdf"
     build_pdf(str(primary_pdf))
 

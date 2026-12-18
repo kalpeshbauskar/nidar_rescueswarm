@@ -14,7 +14,7 @@ echo "  - AUW: ~6.4 kg loaded / 5.4 kg dry"
 echo "=========================================================="
 
 git checkout original-simulation
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/humble/setup.bash
 cd ros2_ws
 colcon build --packages-select nidar_vision > /dev/null 2>&1
 cd "$PROJECT_ROOT"

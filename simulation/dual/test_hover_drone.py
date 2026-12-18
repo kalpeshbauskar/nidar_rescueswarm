@@ -79,11 +79,11 @@ env.update(
     GZ_CONFIG_PATH=os.environ.get("GZ_CONFIG_PATH", "/usr/share/gz"),
     GZ_SIM_RESOURCE_PATH=os.environ.get(
         "GZ_SIM_RESOURCE_PATH",
-        f"{BASE}/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/kalpeshbauskar/PX4-Autopilot/Tools/simulation/gz/models",
+        f"{BASE}/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/aastha/PX4-Autopilot/Tools/simulation/gz/models",
     ),
     GZ_SIM_SYSTEM_PLUGIN_PATH=os.environ.get(
         "GZ_SIM_SYSTEM_PLUGIN_PATH",
-        "/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins",
+        "/home/aastha/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins",
     ),
     LIBGL_ALWAYS_SOFTWARE="1",
     QT_QPA_PLATFORM="xcb",
@@ -346,7 +346,7 @@ def run_single_drone_hover(d_num: int, h_dur: float = 60.0):
 
     # Start MicroXRCEAgent
     print("2. Launching MicroXRCEAgent (port 8898)...")
-    start_proc("agent", ["/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent", "udp4", "-p", "8898"])
+    start_proc("agent", ["/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent", "udp4", "-p", "8898"])
     time.sleep(3)
 
     # Start ONLY the drone under test
@@ -362,11 +362,11 @@ def run_single_drone_hover(d_num: int, h_dur: float = 60.0):
         "PX4_UXRCE_DDS_PORT": "8898",
         "PX4_UXRCE_DDS_NS": f"drone{d_num}",
         "PX4_GZ_SIM_RENDER_ENGINE": "ogre",
-        "PATH": "/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:" + env.get("PATH", ""),
+        "PATH": "/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:" + env.get("PATH", ""),
     }
     start_proc(
         f"px4-{d_num}",
-        ["/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin/px4", "-i", str(d_idx), "-s", "etc/init.d-posix/rcS", ".", "-d"],
+        ["/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin/px4", "-i", str(d_idx), "-s", "etc/init.d-posix/rcS", ".", "-d"],
         runtime_dir,
         extra,
     )

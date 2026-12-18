@@ -1,4 +1,4 @@
-path: /home/kalpeshbauskar/nidar_rescueswarm/datasets/nidar_person
+path: /home/aastha/nidar_rescueswarm/datasets/nidar_person
 train: images/train
 val: images/val
 test: images/test

@@ -8,8 +8,8 @@ set -e
 PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # 1. Environment configuration
-source /opt/ros/jazzy/setup.bash 2>/dev/null || true
-source /home/kalpeshbauskar/px4_ros2_ws/install/setup.bash 2>/dev/null || true
+source /opt/ros/humble/setup.bash 2>/dev/null || true
+source /home/aastha/ros2_ws/install/setup.bash 2>/dev/null || true
 source "$PROJECT_ROOT/ros2_ws/install/setup.bash" 2>/dev/null || true
 source "$PROJECT_ROOT/venv/bin/activate" 2>/dev/null || true
 

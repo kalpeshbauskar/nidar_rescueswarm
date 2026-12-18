@@ -1147,14 +1147,14 @@ def create_workbook():
         ws_rep.column_dimensions[get_column_letter(c_idx)].width = w
 
     # Save Excel Workbook
-    xlsx_path = "/home/kalpeshbauskar/nidar_rescueswarm/NIDAR_BOM_and_Mission_Report.xlsx"
+    xlsx_path = "/home/aastha/nidar_rescueswarm/NIDAR_BOM_and_Mission_Report.xlsx"
     wb.save(xlsx_path)
     print(f"Generated Excel Workbook: {xlsx_path}")
 
     # =============================================================
     # EXPORT STANDALONE CSV FILES (For Direct Google Sheets Import)
     # =============================================================
-    csv_bom_path = "/home/kalpeshbauskar/nidar_rescueswarm/BOM_detailed_sheets_export.csv"
+    csv_bom_path = "/home/aastha/nidar_rescueswarm/BOM_detailed_sheets_export.csv"
     with open(csv_bom_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(headers_bom)
@@ -1180,7 +1180,7 @@ def create_workbook():
         writer.writerow(["—", "GRAND TOTAL", "TOTAL PROJECT PROCUREMENT BUDGET (2 DRONES + CLAW + PRIVATE NETWORK)", "Turnkey Swarm Fleet + Motorized Grippers + Standalone Off-Grid Tactical Ground Network", "All Hardware & Infrastructure", "—", "—", "—", "—", "—", "—", "—", 625100, "—", "—", "—", "PASS: Turnkey Project Budget = ₹625,100 ($7,559.00 USD). 100% Rule-Compliant."])
     print(f"Generated CSV: {csv_bom_path}")
 
-    csv_rep_path = "/home/kalpeshbauskar/nidar_rescueswarm/detailed_report_of_mission.csv"
+    csv_rep_path = "/home/aastha/nidar_rescueswarm/detailed_report_of_mission.csv"
     with open(csv_rep_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["=== SECTION 1: EXECUTIVE MISSION SUMMARY ==="])

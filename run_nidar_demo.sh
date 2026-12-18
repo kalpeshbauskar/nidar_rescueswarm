@@ -8,14 +8,14 @@ echo "Cleaning stale processes..."
 "$PROJECT_ROOT/stop_nidar_demo.sh" || true
 sleep 2
 
-source /opt/ros/jazzy/setup.bash
-source /home/kalpeshbauskar/px4_ros2_ws/install/setup.bash
-source /home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/install/setup.bash
-source /home/kalpeshbauskar/nidar_rescueswarm/venv/bin/activate
+source /opt/ros/humble/setup.bash
+source /home/aastha/ros2_ws/install/setup.bash
+source /home/aastha/nidar_rescueswarm/ros2_ws/install/setup.bash
+source /home/aastha/nidar_rescueswarm/venv/bin/activate
 export YOLO_CONFIG_DIR=$PROJECT_ROOT/.yolo
 export GZ_CONFIG_PATH=/usr/share/gz${GZ_CONFIG_PATH:+:$GZ_CONFIG_PATH}
-export GZ_SIM_RESOURCE_PATH=$PROJECT_ROOT/simulation/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/kalpeshbauskar/PX4-Autopilot/Tools/simulation/gz/models:$PROJECT_ROOT/simulation/imported/humans
-export GZ_SIM_SYSTEM_PLUGIN_PATH=/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins
+export GZ_SIM_RESOURCE_PATH=$PROJECT_ROOT/simulation/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/aastha/PX4-Autopilot/Tools/simulation/gz/models:$PROJECT_ROOT/simulation/imported/humans
+export GZ_SIM_SYSTEM_PLUGIN_PATH=/home/aastha/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins
 export LIBGL_ALWAYS_SOFTWARE=1
 export QT_QPA_PLATFORM=xcb
 export LIBGL_DRI3_DISABLE=1
@@ -48,7 +48,7 @@ AGENT_PID=$!
 echo "Launching PX4 instances..."
 mkdir -p runtime_0 runtime_1
 
-export PATH="/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:$PATH"
+export PATH="/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:$PATH"
 
 (
     cd runtime_0
@@ -60,7 +60,7 @@ export PATH="/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/
     export PX4_UXRCE_DDS_PORT=8898
     export PX4_UXRCE_DDS_NS=drone1
     export PX4_GZ_SIM_RENDER_ENGINE=ogre
-    /home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin/px4 -i 0 -s etc/init.d-posix/rcS /home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default -d > px4.log 2>&1
+    /home/aastha/PX4-Autopilot/build/px4_sitl_default/bin/px4 -i 0 -s etc/init.d-posix/rcS /home/aastha/PX4-Autopilot/build/px4_sitl_default -d > px4.log 2>&1
 ) &
 PX4_0_PID=$!
 
@@ -74,12 +74,12 @@ PX4_0_PID=$!
     export PX4_UXRCE_DDS_PORT=8898
     export PX4_UXRCE_DDS_NS=drone2
     export PX4_GZ_SIM_RENDER_ENGINE=ogre
-    /home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin/px4 -i 1 -s etc/init.d-posix/rcS /home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default -d > px4.log 2>&1
+    /home/aastha/PX4-Autopilot/build/px4_sitl_default/bin/px4 -i 1 -s etc/init.d-posix/rcS /home/aastha/PX4-Autopilot/build/px4_sitl_default -d > px4.log 2>&1
 ) &
 PX4_1_PID=$!
 
 echo "Launching QGroundControl..."
-/home/kalpeshbauskar/Downloads/QGroundControl-x86_64.AppImage > /dev/null 2>&1 &
+/home/aastha/Downloads/QGroundControl-x86_64.AppImage > /dev/null 2>&1 &
 QGC_PID=$!
 
 echo "Waiting for PX4 to boot and connect..."

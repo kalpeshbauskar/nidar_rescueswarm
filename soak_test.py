@@ -18,7 +18,7 @@ class SoakTester(Node):
         self.t2 = time.monotonic()
 
 def main():
-    root_dir = '/home/kalpeshbauskar/nidar_rescueswarm'
+    root_dir = '/home/aastha/nidar_rescueswarm'
     logs_dir = os.path.join(root_dir, 'soak_test_logs')
     os.makedirs(logs_dir, exist_ok=True)
     
@@ -27,7 +27,7 @@ def main():
     subprocess.run("pkill -f MicroXRCEAgent 2>/dev/null || true", shell=True)
     
     env = os.environ.copy()
-    env['PATH'] = '/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:' + env.get('PATH', '')
+    env['PATH'] = '/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:' + env.get('PATH', '')
 
     dual_dir = os.path.join(root_dir, 'simulation', 'dual')
     
@@ -35,7 +35,7 @@ def main():
     gz_proc = subprocess.Popen(['/usr/bin/gz', 'sim', '-r', '-s', 'dual_rescue.sdf', '--render-engine', 'ogre'], cwd=dual_dir, env=env, stdout=open(os.path.join(logs_dir, 'gz.log'), 'w'), stderr=subprocess.STDOUT)
     
     print("Launching Agent...")
-    agent_proc = subprocess.Popen(['/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent', 'udp4', '-p', '8898'], cwd=dual_dir, env=env, stdout=open(os.path.join(logs_dir, 'agent.log'), 'w'), stderr=subprocess.STDOUT)
+    agent_proc = subprocess.Popen(['/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent', 'udp4', '-p', '8898'], cwd=dual_dir, env=env, stdout=open(os.path.join(logs_dir, 'agent.log'), 'w'), stderr=subprocess.STDOUT)
     
     time.sleep(3)
     

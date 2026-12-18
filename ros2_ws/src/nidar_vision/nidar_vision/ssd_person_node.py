@@ -20,7 +20,7 @@ try:
     import torchvision
     from torchvision.models.detection import ssdlite320_mobilenet_v3_large, SSDLite320_MobileNet_V3_Large_Weights
 except ImportError:
-    sys.path.insert(0, '/home/kalpeshbauskar/nidar_rescueswarm/venv/lib/python3.12/site-packages')
+    sys.path.insert(0, '/home/aastha/nidar_rescueswarm/venv/lib/python3.12/site-packages')
     import torch
     import torchvision
     from torchvision.models.detection import ssdlite320_mobilenet_v3_large, SSDLite320_MobileNet_V3_Large_Weights
@@ -237,7 +237,7 @@ class SsdPersonNode(Node):
 
     def _load_initial_survivors(self):
         # 1. Config.json
-        cfg_path = Path('/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/config.json')
+        cfg_path = Path('/home/aastha/nidar_rescueswarm/simulation/dual/config.json')
         if cfg_path.exists():
             try:
                 cfg = json.loads(cfg_path.read_text())
@@ -257,7 +257,7 @@ class SsdPersonNode(Node):
                 self.get_logger().warn(f"Failed to load survivors from config.json: {e}")
 
         # 2. dual_rescue.sdf
-        sdf_path = Path('/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/dual_rescue.sdf')
+        sdf_path = Path('/home/aastha/nidar_rescueswarm/simulation/dual/dual_rescue.sdf')
         if sdf_path.exists():
             try:
                 import xml.etree.ElementTree as ET

@@ -1,6 +1,6 @@
 /**:
   ros__parameters:
-    model_path: '/home/kalpeshbauskar/nidar_rescueswarm/models/person_best.onnx'
+    model_path: '/home/aastha/nidar_rescueswarm/models/person_best.onnx'
     confidence_threshold: 0.40
     iou_threshold: 0.45
     device: 'cuda'

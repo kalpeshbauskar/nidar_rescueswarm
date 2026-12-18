@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 ./clean_stale.sh
 
-source /opt/ros/jazzy/setup.bash
-source /home/kalpeshbauskar/px4_ros2_ws/install/setup.bash
-source /home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/install/setup.bash
-source /home/kalpeshbauskar/nidar_rescueswarm/venv/bin/activate
+source /opt/ros/humble/setup.bash
+source /home/aastha/ros2_ws/install/setup.bash
+source /home/aastha/nidar_rescueswarm/ros2_ws/install/setup.bash
+source /home/aastha/nidar_rescueswarm/venv/bin/activate
 cd simulation/dual
 
 # Re-configure run.py to launch test_simul_2drone.py temporarily for preflight

@@ -43,11 +43,11 @@ env.update(
     GZ_CONFIG_PATH=os.environ.get("GZ_CONFIG_PATH", "/usr/share/gz"),
     GZ_SIM_RESOURCE_PATH=os.environ.get(
         "GZ_SIM_RESOURCE_PATH",
-        f"{BASE}/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/kalpeshbauskar/PX4-Autopilot/Tools/simulation/gz/models",
+        f"{BASE}/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/aastha/PX4-Autopilot/Tools/simulation/gz/models",
     ),
     GZ_SIM_SYSTEM_PLUGIN_PATH=os.environ.get(
         "GZ_SIM_SYSTEM_PLUGIN_PATH",
-        "/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins",
+        "/home/aastha/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins",
     ),
     LIBGL_ALWAYS_SOFTWARE="1",
     QT_QPA_PLATFORM="xcb",
@@ -127,7 +127,7 @@ def run_test():
     agent_proc = start(
         "agent",
         [
-            "/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent",
+            "/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent",
             "udp4",
             "-p",
             "8898",
@@ -151,13 +151,13 @@ def run_test():
             "PX4_UXRCE_DDS_PORT": "8898",
             "PX4_UXRCE_DDS_NS": f"drone{i+1}",
             "PX4_GZ_SIM_RENDER_ENGINE": "ogre",
-            "PATH": "/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:"
+            "PATH": "/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:"
             + env.get("PATH", ""),
         }
         proc = start(
             f"px4-{i+1}",
             [
-                "/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin/px4",
+                "/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin/px4",
                 "-i",
                 str(i),
                 "-s",

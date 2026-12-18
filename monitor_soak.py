@@ -4,14 +4,14 @@ import sys, os, time, subprocess, json, psutil
 def run_cycle(cycle, wind):
     print(f"\n--- CYCLE {cycle} (Wind: {wind} m/s) ---")
     start_time = time.time()
-    dual_dir = "/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual"
+    dual_dir = "/home/aastha/nidar_rescueswarm/simulation/dual"
     
     subprocess.run(["pkill", "-9", "-f", "gz sim"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-9", "-f", "px4"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-9", "-f", "MicroXRCEAgent"], stderr=subprocess.DEVNULL)
     time.sleep(1)
     
-    env_cmd = "source /opt/ros/jazzy/setup.bash && source /home/kalpeshbauskar/px4_ros2_ws/install/setup.bash && source /home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/install/setup.bash && source /home/kalpeshbauskar/nidar_rescueswarm/venv/bin/activate"
+    env_cmd = "source /opt/ros/humble/setup.bash && source /home/aastha/ros2_ws/install/setup.bash && source /home/aastha/nidar_rescueswarm/ros2_ws/install/setup.bash && source /home/aastha/nidar_rescueswarm/venv/bin/activate"
     
     subprocess.run([f"bash", "-c", f"{env_cmd} && python3 build_world.py"], cwd=dual_dir, check=True)
     subprocess.run([f"bash", "-c", f"{env_cmd} && python3 patch_wind.py {wind} dual_rescue.sdf"], cwd=dual_dir, check=True)

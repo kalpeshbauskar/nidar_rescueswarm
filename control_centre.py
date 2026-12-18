@@ -41,10 +41,10 @@ def _bootstrap_environment():
     env['GZ_IP'] = '127.0.0.1'
 
     bash_cmd = (
-        'source /opt/ros/jazzy/setup.bash 2>/dev/null || true; '
-        'source /home/kalpeshbauskar/px4_ros2_ws/install/setup.bash 2>/dev/null || true; '
-        'source /home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/install/setup.bash 2>/dev/null || true; '
-        'source /home/kalpeshbauskar/nidar_rescueswarm/venv/bin/activate 2>/dev/null || true; '
+        'source /opt/ros/humble/setup.bash 2>/dev/null || true; '
+        'source /home/aastha/ros2_ws/install/setup.bash 2>/dev/null || true; '
+        'source /home/aastha/nidar_rescueswarm/ros2_ws/install/setup.bash 2>/dev/null || true; '
+        'source /home/aastha/nidar_rescueswarm/venv/bin/activate 2>/dev/null || true; '
         f'exec python3 "{script_path}" ' + ' '.join(f'"{a}"' for a in sys.argv[1:])
     )
     os.execvpe('bash', ['bash', '-c', bash_cmd], env)
@@ -1750,7 +1750,7 @@ class ControlCentreWindow(QMainWindow):
         self.txt_log.append(f"<span style='color:#64748b;'>[{t_str}]</span> <span style='color:{color}; font-weight:bold;'>[{source}]</span> {message}")
 
     def _take_snapshot(self):
-        log_dir = Path("/home/kalpeshbauskar/nidar_rescueswarm/simulation/logs")
+        log_dir = Path("/home/aastha/nidar_rescueswarm/simulation/logs")
         log_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
 

@@ -3,7 +3,7 @@ import numpy as np
 import rclpy
 from px4_msgs.msg import VehicleLocalPosition, VehicleStatus, VehicleAttitude, VehicleLandDetected
 
-sys.path.append('/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual')
+sys.path.append('/home/aastha/nidar_rescueswarm/simulation/dual')
 import mission
 
 def run_test():

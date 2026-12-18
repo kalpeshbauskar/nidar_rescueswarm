@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-source /opt/ros/jazzy/setup.bash
-source /home/kalpeshbauskar/nidar_rescueswarm/venv/bin/activate
+source /opt/ros/humble/setup.bash
+source /home/aastha/nidar_rescueswarm/venv/bin/activate
 cd simulation/dual
 python3 run.py --setup-only --headless &
 RUN_PID=$!

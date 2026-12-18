@@ -55,7 +55,7 @@ def run_bench(wind_speed):
     # Start gz
     gz = subprocess.Popen(["/usr/bin/gz", "sim", "-r", "-s", "--render-engine", "ogre", "dual_rescue.sdf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Start agent
-    agent = subprocess.Popen(["/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent", "udp4", "-p", "8898"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    agent = subprocess.Popen(["/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent", "udp4", "-p", "8898"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(3)
     
     env = os.environ.copy()
@@ -67,7 +67,7 @@ def run_bench(wind_speed):
         "PX4_SIM_MODEL": "gz_rescue_heavy",
         "PX4_UXRCE_DDS_PORT": "8898",
         "PX4_UXRCE_DDS_NS": "drone1",
-        "PATH": "/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:" + env.get("PATH", "")
+        "PATH": "/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:" + env.get("PATH", "")
     })
     px4 = subprocess.Popen(["px4", "-i", "0", "-s", "etc/init.d-posix/rcS", ".", "-d"], cwd="runtime_0", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     

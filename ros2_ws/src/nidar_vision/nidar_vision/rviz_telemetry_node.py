@@ -354,7 +354,7 @@ class RvizTelemetryNode(Node):
 
     def _load_sim_survivors(self):
         """Loads simulation survivor coordinates directly from dual_rescue.sdf."""
-        sdf_path = Path("/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual/dual_rescue.sdf")
+        sdf_path = Path("/home/aastha/nidar_rescueswarm/simulation/dual/dual_rescue.sdf")
         if not sdf_path.exists():
             return
         try:

@@ -24,7 +24,7 @@ def run_cycle(cycle_num, wind_speed):
     # We already sourced the env in the bash script that calls this.
     
     # 2. Setup world
-    dual_dir = "/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual"
+    dual_dir = "/home/aastha/nidar_rescueswarm/simulation/dual"
     subprocess.run(["python3", "build_world.py"], cwd=dual_dir, check=True)
     subprocess.run(["python3", "patch_wind.py", str(wind_speed), "dual_rescue.sdf"], cwd=dual_dir, check=True)
     

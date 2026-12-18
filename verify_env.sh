@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /home/kalpeshbauskar/nidar_rescueswarm
+cd /home/aastha/nidar_rescueswarm
 source simulation/env.sh
 echo "=== ENV VARS ==="
 echo "GZ_CONFIG_PATH=$GZ_CONFIG_PATH"

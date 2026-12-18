@@ -11,7 +11,7 @@ def run_cycle(cycle, wind):
     subprocess.run(["pkill", "-9", "-f", "MicroXRCEAgent"], stderr=subprocess.DEVNULL)
     time.sleep(1)
     
-    env_cmd = "source /opt/ros/jazzy/setup.bash && source ~/px4_ros2_ws/install/setup.bash && source $(pwd)/ros2_ws/install/setup.bash && source $(pwd)/venv/bin/activate"
+    env_cmd = "source /opt/ros/humble/setup.bash && source ~/px4_ros2_ws/install/setup.bash && source $(pwd)/ros2_ws/install/setup.bash && source $(pwd)/venv/bin/activate"
     
     subprocess.run([f"bash", "-c", f"{env_cmd} && python3 build_world.py"], cwd=dual_dir, check=True)
     subprocess.run([f"bash", "-c", f"{env_cmd} && python3 patch_wind.py {wind} dual_rescue.sdf"], cwd=dual_dir, check=True)

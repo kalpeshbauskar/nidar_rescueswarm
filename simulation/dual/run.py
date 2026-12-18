@@ -16,7 +16,7 @@ try:
 except BlockingIOError:
     raise SystemExit('A dual mission is already running.')
 
-output = Path('/home/kalpeshbauskar/nidar_rescueswarm/simulation/dual') / ('results_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
+output = Path('/home/aastha/nidar_rescueswarm/simulation/dual') / ('results_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
 output.mkdir(parents=True, exist_ok=True)
 (ROOT / 'latest-run.txt').write_text(str(output))
 
@@ -29,11 +29,11 @@ env.update(
     GZ_CONFIG_PATH='/usr/share/gz' + ((':' + os.environ.get('GZ_CONFIG_PATH')) if os.environ.get('GZ_CONFIG_PATH') else ''),
     GZ_SIM_RESOURCE_PATH=os.environ.get(
         'GZ_SIM_RESOURCE_PATH',
-        '/home/kalpeshbauskar/nidar_rescueswarm/simulation/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/kalpeshbauskar/PX4-Autopilot/Tools/simulation/gz/models'
+        '/home/aastha/nidar_rescueswarm/simulation/imported/PX4-Autopilot/Tools/simulation/gz/models:/home/aastha/PX4-Autopilot/Tools/simulation/gz/models'
     ),
     GZ_SIM_SYSTEM_PLUGIN_PATH=os.environ.get(
         'GZ_SIM_SYSTEM_PLUGIN_PATH',
-        '/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins'
+        '/home/aastha/PX4-Autopilot/build/px4_sitl_default/src/modules/simulation/gz_plugins'
     ),
     LIBGL_ALWAYS_SOFTWARE='1',
     QT_QPA_PLATFORM='xcb',
@@ -66,7 +66,7 @@ try:
         fleet_size = 2
 
     start('gazebo', ['gz', 'sim', '-r', '--render-engine', 'ogre', str(ROOT / 'dual_rescue.sdf')] + (['-s'] if args.headless else []))
-    start('agent', ['/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent', 'udp4', '-p', '8898'])
+    start('agent', ['/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent', 'udp4', '-p', '8898'])
 
     for i in range(fleet_size):
         runtime_dir = ROOT / f'runtime_{i}'
@@ -80,11 +80,11 @@ try:
             'PX4_UXRCE_DDS_PORT': '8898',
             'PX4_UXRCE_DDS_NS': f'drone{i+1}',
             'PX4_GZ_SIM_RENDER_ENGINE': 'ogre',
-            'PATH': '/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:' + env.get('PATH', ''),
+            'PATH': '/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:' + env.get('PATH', ''),
         }
         start(
             f'px4-{i+1}',
-            ['/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin/px4', '-i', str(i), '-s', 'etc/init.d-posix/rcS', '.', '-d'],
+            ['/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin/px4', '-i', str(i), '-s', 'etc/init.d-posix/rcS', '.', '-d'],
             runtime_dir,
             extra,
         )

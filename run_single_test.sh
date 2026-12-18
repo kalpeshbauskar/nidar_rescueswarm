@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /home/kalpeshbauskar/nidar_rescueswarm
+cd /home/aastha/nidar_rescueswarm
 source simulation/env.sh
 cd dual
 
@@ -28,7 +28,7 @@ export ROS_DOMAIN_ID='88'
 GZ_PID=$!
 
 # Start agent
-/home/kalpeshbauskar/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent udp4 -p 8898 > agent.log 2>&1 &
+/home/aastha/Micro-XRCE-DDS-Agent/build/MicroXRCEAgent udp4 -p 8898 > agent.log 2>&1 &
 AGENT_PID=$!
 
 sleep 5
@@ -42,7 +42,7 @@ export PX4_SIM_MODEL=gz_rescue_heavy
 export PX4_UXRCE_DDS_PORT=8898
 export PX4_UXRCE_DDS_NS=drone1
 export PX4_GZ_SIM_RENDER_ENGINE=ogre
-export PATH=/usr/bin:/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin:$PATH
+export PATH=/usr/bin:/home/aastha/PX4-Autopilot/build/px4_sitl_default/bin:$PATH
 
 cd runtime_0
 px4 -i 0 -s etc/init.d-posix/rcS . -d > px4.log 2>&1 &
@@ -51,7 +51,7 @@ cd ..
 
 sleep 10
 echo "Starting hover test..."
-python3 /home/kalpeshbauskar/nidar_rescueswarm/hover_test.py
+python3 /home/aastha/nidar_rescueswarm/hover_test.py
 RES=$?
 
 kill -9 $PX4_PID $AGENT_PID $GZ_PID 2>/dev/null

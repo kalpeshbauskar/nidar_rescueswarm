@@ -1,7 +1,7 @@
 # SIMULATION ONLY - NEVER USE FOR REAL HARDWARE
 /**:
   ros__parameters:
-    model_path: '/home/kalpeshbauskar/nidar_rescueswarm/models/nidar_person_v2/person_best.onnx'
+    model_path: '/home/aastha/nidar_rescueswarm/models/nidar_person_v2/person_best.onnx'
     confidence_threshold: 0.25
     iou_threshold: 0.45
     device: 'cpu'

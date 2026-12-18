@@ -16,7 +16,7 @@ subprocess.run(["python3", "build_world.py"], check=True)
 subprocess.run(["python3", "patch_wind.py", "5.0", "dual_rescue.sdf"], check=True)
 
 print("Running 5 m/s micro-test...")
-cmd = "source /home/kalpeshbauskar/nidar_rescueswarm/simulation/env.sh && cd /home/kalpeshbauskar/nidar_rescueswarm/simulation/dual && python3 run.py --headless"
+cmd = "source /home/aastha/nidar_rescueswarm/simulation/env.sh && cd /home/aastha/nidar_rescueswarm/simulation/dual && python3 run.py --headless"
 subprocess.run(["bash", "-c", cmd])
 
 cfg["profiles"]["competition_2drone"]["packages_total"] = 10

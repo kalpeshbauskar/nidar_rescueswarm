@@ -1497,7 +1497,7 @@ if __name__ == "__main__":
     print(f"Copied to: {docs_pdf}")
     
     # 3. Brain / artifact directory
-    brain_dir = Path("/home/kalpeshbauskar/.gemini/antigravity-cli/brain/f64ca3b7-d248-4a40-82ed-0174382c5aec")
+    brain_dir = Path("/home/aastha/.gemini/antigravity-cli/brain/f64ca3b7-d248-4a40-82ed-0174382c5aec")
     if brain_dir.exists():
         brain_pdf = brain_dir / pdf_filename
         shutil.copy2(root_pdf, brain_pdf)
