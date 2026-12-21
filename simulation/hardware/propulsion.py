@@ -20,6 +20,7 @@ from .config import (
     MOTORS_PER_DRONE,
     PACKAGE_MASS_KG,
     PAYLOAD_ALLOCATION,
+    get_avionics_power_w,
     get_drone_dry_mass_kg,
     get_drone_initial_auw_kg,
 )
@@ -81,7 +82,7 @@ def calculate_propulsion_state(auw_kg: float) -> PropulsionState:
 
     total_prop_current = MOTORS_PER_DRONE * motor_current
     hover_prop_power = MOTORS_PER_DRONE * motor_power
-    total_hover_power = hover_prop_power + ELECTRICAL_LIMITS.avionics_power_nominal_w
+    total_hover_power = hover_prop_power + get_avionics_power_w()
 
     max_thrust = MAX_TOTAL_THRUST_KGF
     tw_ratio = max_thrust / auw_kg
@@ -123,7 +124,7 @@ def validate_electrical_limits(
     """Validate electrical load against ESC, battery, PDB, connector, and wiring ratings."""
     if avionics_current_a is None:
         avionics_current_a = (
-            ELECTRICAL_LIMITS.avionics_power_nominal_w / ELECTRICAL_LIMITS.nominal_voltage_v
+            get_avionics_power_w() / ELECTRICAL_LIMITS.nominal_voltage_v
         )
 
     motor_current = propulsion_current_a / MOTORS_PER_DRONE
@@ -268,7 +269,7 @@ class BatterySOCIntegrator:
         """Integrate energy consumed over interval dt_sec for current phase and AUW."""
         prop = calculate_propulsion_state(auw_kg)
         factor = self.PHASE_POWER_FACTORS.get(phase.upper(), 1.00)
-        power_w = prop.hover_propulsion_power_w * factor + ELECTRICAL_LIMITS.avionics_power_nominal_w
+        power_w = prop.hover_propulsion_power_w * factor + get_avionics_power_w()
 
         energy_delta_wh = (power_w * dt_sec) / 3600.0
         self.energy_consumed_wh += energy_delta_wh
