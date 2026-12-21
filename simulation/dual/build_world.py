@@ -6,7 +6,7 @@ are driven by the authoritative simulation.hardware.config module.
 """
 
 from pathlib import Path
-import copy, json, math, shutil, sys, xml.etree.ElementTree as E
+import argparse, copy, json, math, shutil, sys, xml.etree.ElementTree as E
 
 ROOT = Path(__file__).resolve().parent
 BASE = ROOT.parent
@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from simulation.hardware.config import (
     FLEET_SIZE,
     HARDWARE_BOM,
+    HARDWARE_PROFILE,
     MAX_THRUST_PER_MOTOR_KGF,
     PACKAGE_MASS_KG,
     PAYLOAD_ALLOCATION,
@@ -25,19 +26,40 @@ from simulation.hardware.config import (
 )
 from simulation.hardware.propulsion import calculate_propulsion_state
 
+parser = argparse.ArgumentParser(description="Build Gazebo SDF world for NIDAR RescueSwarm.")
+parser.add_argument(
+    "--profile",
+    choices=("full", "phase1"),
+    default=HARDWARE_PROFILE,
+    help="Hardware profile to build (default: NIDAR_PROFILE env var or 'full').",
+)
+parser.add_argument(
+    "--out",
+    type=Path,
+    default=None,
+    help="Optional output SDF path (defaults to dual_rescue.sdf or phase1_rescue.sdf).",
+)
+args = parser.parse_args()
+IS_PHASE1 = args.profile == "phase1"
+
 # Load config.json
 cfg_path = ROOT / "config.json"
 cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-active_profile_name = cfg.get("active_profile", "competition_3drone")
-profile = cfg.get("profiles", {}).get(active_profile_name, {})
+active_profile_name = "phase1_single" if IS_PHASE1 else cfg.get("active_profile", "competition_3drone")
+profile = cfg.get("profiles", {}).get(cfg.get("active_profile", "competition_3drone"), {})
 
-drone_specs = profile.get("drones", [
-    {"id": 0, "drone_num": 1, "packages": 4, "model_name": "rescue_0", "east_start": -100},
-    {"id": 1, "drone_num": 2, "packages": 4, "model_name": "rescue_1", "east_start": 0},
-    {"id": 2, "drone_num": 3, "packages": 2, "model_name": "rescue_2", "east_start": 100},
-])
+if IS_PHASE1:
+    drone_specs = [
+        {"id": 0, "drone_num": 1, "packages": 0, "model_name": "rescue_0", "east_start": 0},
+    ]
+else:
+    drone_specs = profile.get("drones", [
+        {"id": 0, "drone_num": 1, "packages": 4, "model_name": "rescue_0", "east_start": -100},
+        {"id": 1, "drone_num": 2, "packages": 4, "model_name": "rescue_1", "east_start": 0},
+        {"id": 2, "drone_num": 3, "packages": 2, "model_name": "rescue_2", "east_start": 100},
+    ])
 
-PKG_MASS = cfg.get("package_mass_kg", PACKAGE_MASS_KG)
+PKG_MASS = 0.0 if IS_PHASE1 else cfg.get("package_mass_kg", PACKAGE_MASS_KG)
 
 # Custom 3K Carbon Fiber Folding Frame for 22-Inch (558.8 mm) Folding Props:
 # 3mm CF cross-beam (480x480 w/ 110mm arms) + 2mm CF octagons (240x240) + 25x21x500mm CF tubes + Z25 CNC folding joints.
@@ -66,9 +88,17 @@ pkg_izz = round(PKG_MASS / 2 * (cr**2), 8)
 
 world = E.parse(BASE / "worlds/flood_zone.sdf")
 w = world.getroot().find("world")
-w.set("name", "dual_rescue")
+world_name = "phase1_rescue" if IS_PHASE1 else "dual_rescue"
+w.set("name", world_name)
 w.find("physics/max_step_size").text = "0.004"
 w.find("physics/real_time_factor").text = "1.0"
+
+if IS_PHASE1:
+    # Phase 1 has no camera or gpu_lidar sensors; omit the Sensors rendering system
+    # plugin so headless SITL runs cleanly near RTF=1.0 without software OGRE overhead.
+    for plug in list(w.findall("plugin")):
+        if plug.get("name") == "gz::sim::systems::Sensors":
+            w.remove(plug)
 
 def sub(p, k, t):
     E.SubElement(p, k).text = str(t)
@@ -121,6 +151,48 @@ for existing in list(w.findall("model")):
     if m_name.startswith("rescue_") or m_name.startswith("parcel_") or m_name.startswith("debris_"):
         w.remove(existing)
 
+if IS_PHASE1:
+    # Replace human-model <include> mesh collisions with box-only collisions so ODE
+    # runs near real-time (mesh collisions dropped RTF to ~0.035x).
+    for existing in list(w.findall("model")):
+        if not existing.get("name", "").startswith("survivor_"):
+            continue
+        inc = existing.find("include")
+        if inc is None:
+            continue
+        uri_el = inc.find("uri")
+        uri = uri_el.text.strip() if (uri_el is not None and uri_el.text) else ""
+        if "casual_female" in uri:
+            box_pose, box_size = "0 0 0.9 0 0 0", "0.76 0.33 1.77"
+            mesh_uri, mesh_pose = None, None
+        elif "person_standing" in uri:
+            box_pose, box_size = "0 -0.1 0.9 0 0 0", "0.50 0.35 1.78"
+            mesh_uri, mesh_pose = "model://person_standing/meshes/standing.dae", "0 0 0.02 0.04 0 0"
+        elif "person_walking" in uri:
+            box_pose, box_size = "0 0 0.9 0 0 0", "0.35 0.75 1.78"
+            mesh_uri, mesh_pose = "model://person_walking/meshes/walking.dae", "0 0 -0.02 0 0 0"
+        else:
+            continue
+        existing.remove(inc)
+        s_link = E.SubElement(existing, "link", name="link")
+        col = E.SubElement(s_link, "collision", name="box")
+        sub(col, "pose", box_pose)
+        cg = E.SubElement(col, "geometry")
+        sub(E.SubElement(cg, "box"), "size", box_size)
+        if mesh_uri is not None:
+            vis = E.SubElement(s_link, "visual", name="visual")
+            sub(vis, "pose", mesh_pose)
+            vg = E.SubElement(vis, "geometry")
+            sub(E.SubElement(vg, "mesh"), "uri", mesh_uri)
+        else:
+            vis = E.SubElement(s_link, "visual", name="visual")
+            sub(vis, "pose", box_pose)
+            vg = E.SubElement(vis, "geometry")
+            sub(E.SubElement(vg, "box"), "size", box_size)
+            vmat = E.SubElement(vis, "material")
+            sub(vmat, "ambient", "0.85 0.45 0.25 1")
+            sub(vmat, "diffuse", "0.90 0.50 0.30 1")
+
 total_parcels_built = 0
 
 for d_spec in drone_specs:
@@ -148,21 +220,22 @@ for d_spec in drone_specs:
         if rj is not None:
             m.append(copy.deepcopy(rj))
 
-    # 2. Rack link and joint from raw_m
-    rack_l = raw_m.find("link[@name='rack_link']")
-    rack_j = raw_m.find("joint[@name='rack_joint']")
-    if rack_l is not None:
-        m.append(copy.deepcopy(rack_l))
-    if rack_j is not None:
-        m.append(copy.deepcopy(rack_j))
+    # 2. Rack link and joint from raw_m (omitted in phase1)
+    if not IS_PHASE1:
+        rack_l = raw_m.find("link[@name='rack_link']")
+        rack_j = raw_m.find("joint[@name='rack_joint']")
+        if rack_l is not None:
+            m.append(copy.deepcopy(rack_l))
+        if rack_j is not None:
+            m.append(copy.deepcopy(rack_j))
 
-    # 3. Camera link and joint from raw_m
-    cam_l = raw_m.find("link[@name='camera_link']")
-    cam_j = raw_m.find("joint[@name='camera_joint']")
-    if cam_l is not None:
-        m.append(copy.deepcopy(cam_l))
-    if cam_j is not None:
-        m.append(copy.deepcopy(cam_j))
+        # 3. Camera link and joint from raw_m (omitted in phase1)
+        cam_l = raw_m.find("link[@name='camera_link']")
+        cam_j = raw_m.find("joint[@name='camera_joint']")
+        if cam_l is not None:
+            m.append(copy.deepcopy(cam_l))
+        if cam_j is not None:
+            m.append(copy.deepcopy(cam_j))
 
     # 4. Plugins from raw_m (MulticopterMotorModel 0..3, MotorFailureSystem)
     for plug in raw_m.findall("plugin"):
@@ -173,17 +246,25 @@ for d_spec in drone_specs:
             elem.remove(gzf)
 
     # Authoritative hardware masses from simulation.hardware.config
-    dry_mass = get_drone_dry_mass_kg(min(i, FLEET_SIZE - 1))
-    rack_mass = (
-        HARDWARE_BOM["payload_drop_rack_4slot"].mass_kg
-        if pkg_count > 2
-        else HARDWARE_BOM["payload_drop_rack_2slot"].mass_kg
-    )
-    cam_mass = HARDWARE_BOM["camera"].mass_kg
-    lidar_mass = HARDWARE_BOM["lidar"].mass_kg
-    rotor_mass = HARDWARE_BOM["propellers"].mass_kg / 4.0
-    # Every link's mass comes out of dry_mass so the SDF total equals the hardware config.
-    base_mass = round(dry_mass - (rack_mass + cam_mass + lidar_mass + 4 * rotor_mass), 4)
+    if IS_PHASE1:
+        dry_mass = get_drone_dry_mass_kg(0, profile="phase1")
+        rack_mass = 0.0
+        cam_mass = 0.0
+        lidar_mass = 0.0
+        rotor_mass = HARDWARE_BOM["propellers"].mass_kg / 4.0
+        base_mass = round(dry_mass - 4 * rotor_mass, 4)
+    else:
+        dry_mass = get_drone_dry_mass_kg(min(i, FLEET_SIZE - 1), profile="full")
+        rack_mass = (
+            HARDWARE_BOM["payload_drop_rack_4slot"].mass_kg
+            if pkg_count > 2
+            else HARDWARE_BOM["payload_drop_rack_2slot"].mass_kg
+        )
+        cam_mass = HARDWARE_BOM["camera"].mass_kg
+        lidar_mass = HARDWARE_BOM["lidar"].mass_kg
+        rotor_mass = HARDWARE_BOM["propellers"].mass_kg / 4.0
+        # Every link's mass comes out of dry_mass so the SDF total equals the hardware config.
+        base_mass = round(dry_mass - (rack_mass + cam_mass + lidar_mass + 4 * rotor_mass), 4)
 
     # base_link inertia: motors+ESCs as point masses at the arm tips, arms as rods
     # from 0.10 m to the motor, everything else as the 0.38 x 0.34 x 0.12 m core box
@@ -640,24 +721,25 @@ for d_spec in drone_specs:
                 else:
                     item.text = v
 
-    # 13. High-Resolution Nadir Search Camera (Fixed Rock-Solid Frame Mount)
-    cam_joint = m.find("joint[@name='camera_joint']")
-    if cam_joint is None:
-        cam_joint = E.SubElement(m, "joint", name="camera_joint", type="fixed")
-        E.SubElement(cam_joint, "parent").text = "base_link"
-        E.SubElement(cam_joint, "child").text = "camera_link"
-    else:
-        cam_joint.set("type", "fixed")
-        p_el = cam_joint.find("parent")
-        if p_el is not None:
-            p_el.text = "base_link"
-        else:
+    # 13. High-Resolution Nadir Search Camera (Fixed Rock-Solid Frame Mount; omitted in phase1)
+    if not IS_PHASE1:
+        cam_joint = m.find("joint[@name='camera_joint']")
+        if cam_joint is None:
+            cam_joint = E.SubElement(m, "joint", name="camera_joint", type="fixed")
             E.SubElement(cam_joint, "parent").text = "base_link"
-        c_el_j = cam_joint.find("child")
-        if c_el_j is not None:
-            c_el_j.text = "camera_link"
-        else:
             E.SubElement(cam_joint, "child").text = "camera_link"
+        else:
+            cam_joint.set("type", "fixed")
+            p_el = cam_joint.find("parent")
+            if p_el is not None:
+                p_el.text = "base_link"
+            else:
+                E.SubElement(cam_joint, "parent").text = "base_link"
+            c_el_j = cam_joint.find("child")
+            if c_el_j is not None:
+                c_el_j.text = "camera_link"
+            else:
+                E.SubElement(cam_joint, "child").text = "camera_link"
 
     # Remove any old gimbal links or joints if present
     for g_item in ["gimbal_roll_link", "gimbal_pitch_link"]:
@@ -670,7 +752,7 @@ for d_spec in drone_specs:
             m.remove(j)
 
     # Update camera_link
-    cam_link = m.find("link[@name='camera_link']")
+    cam_link = m.find("link[@name='camera_link']") if not IS_PHASE1 else None
     if cam_link is not None:
         cam_link.find("inertial/mass").text = str(cam_mass)
         p = cam_link.find("pose")
@@ -739,11 +821,12 @@ for d_spec in drone_specs:
         else:
             hfov.text = str(CAM_HFOV_RAD)
 
-    # 13b. High-Precision GenX Ublox ZED-F9P RTK GNSS Sensor Configuration
-    # Configures RTK Fix centimeter-grade positioning (1cm horizontal CEP)
+    # 13b. GNSS Sensor Configuration
+    # full: GenX Ublox ZED-F9P RTK GNSS (1 cm horizontal CEP)
+    # phase1: Standard M9N GNSS from Pixhawk 6C kit (~1.5 m horizontal stddev)
     navsat = base_link.find("sensor[@name='navsat_sensor']")
     if navsat is not None:
-        navsat.find("update_rate").text = "20"
+        navsat.find("update_rate").text = "10" if IS_PHASE1 else "20"
         pos_sense = navsat.find("position_sensing")
         if pos_sense is None:
             pos_sense = E.SubElement(navsat, "position_sensing")
@@ -754,7 +837,7 @@ for d_spec in drone_specs:
         if h_noise is None:
             h_noise = E.SubElement(horiz_sense, "noise", type="gaussian")
             sub(h_noise, "mean", "0.0")
-            sub(h_noise, "stddev", "0.01")  # 1 cm RTK precision
+            sub(h_noise, "stddev", "1.5" if IS_PHASE1 else "0.01")
         vert_sense = pos_sense.find("vertical")
         if vert_sense is None:
             vert_sense = E.SubElement(pos_sense, "vertical")
@@ -762,61 +845,62 @@ for d_spec in drone_specs:
         if v_noise is None:
             v_noise = E.SubElement(vert_sense, "noise", type="gaussian")
             sub(v_noise, "mean", "0.0")
-            sub(v_noise, "stddev", "0.02")
+            sub(v_noise, "stddev", "2.5" if IS_PHASE1 else "0.02")
 
-    # 13c. Benewake TFmini Plus Downward LiDAR Altimeter (0.1-12 m, 100 Hz, IP65)
+    # 13c. Benewake TFmini Plus Downward LiDAR Altimeter (omitted in phase1)
     for lidar_tag, lidar_item in [("link", "lidar_link"), ("joint", "lidar_joint")]:
         old_lidar = m.find(f"{lidar_tag}[@name='{lidar_item}']")
         if old_lidar is not None:
             m.remove(old_lidar)
 
-    lidar_link = E.SubElement(m, "link", name="lidar_link")
-    sub(lidar_link, "pose", "0.12 0 -0.075 0 1.5708 0")
-    l_inert = E.SubElement(lidar_link, "inertial")
-    sub(l_inert, "mass", lidar_mass)
-    l_iner = E.SubElement(l_inert, "inertia")
-    for ax in ["ixx", "iyy", "izz"]:
-        sub(l_iner, ax, "0.00002")
-    for ax in ["ixy", "ixz", "iyz"]:
-        sub(l_iner, ax, "0.0")
+    if not IS_PHASE1:
+        lidar_link = E.SubElement(m, "link", name="lidar_link")
+        sub(lidar_link, "pose", "0.12 0 -0.075 0 1.5708 0")
+        l_inert = E.SubElement(lidar_link, "inertial")
+        sub(l_inert, "mass", lidar_mass)
+        l_iner = E.SubElement(l_inert, "inertia")
+        for ax in ["ixx", "iyy", "izz"]:
+            sub(l_iner, ax, "0.00002")
+        for ax in ["ixy", "ixz", "iyz"]:
+            sub(l_iner, ax, "0.0")
 
-    l_vis = E.SubElement(lidar_link, "visual", name="tfmini_plus_body")
-    sub(l_vis, "pose", "0 0 0 0 0 0")
-    lg = E.SubElement(l_vis, "geometry")
-    sub(E.SubElement(lg, "box"), "size", "0.021 0.035 0.0185")
-    lmat = E.SubElement(l_vis, "material")
-    sub(lmat, "ambient", "0.15 0.15 0.18 1")
-    sub(lmat, "diffuse", "0.22 0.22 0.28 1")
-    sub(lmat, "specular", "0.8 0.8 0.8 1")
+        l_vis = E.SubElement(lidar_link, "visual", name="tfmini_plus_body")
+        sub(l_vis, "pose", "0 0 0 0 0 0")
+        lg = E.SubElement(l_vis, "geometry")
+        sub(E.SubElement(lg, "box"), "size", "0.021 0.035 0.0185")
+        lmat = E.SubElement(l_vis, "material")
+        sub(lmat, "ambient", "0.15 0.15 0.18 1")
+        sub(lmat, "diffuse", "0.22 0.22 0.28 1")
+        sub(lmat, "specular", "0.8 0.8 0.8 1")
 
-    l_sensor = E.SubElement(lidar_link, "sensor", name=f"tfmini_plus_{i}", type="gpu_lidar")
-    sub(l_sensor, "pose", "0 0 0 0 0 0")
-    sub(l_sensor, "topic", f"/rescue_{i}/scan")
-    sub(l_sensor, "update_rate", "50")
-    sub(l_sensor, "gz_frame_id", f"rescue_{i}/lidar_link")
-    sub(l_sensor, "frame_id", f"rescue_{i}/lidar_link")
-    l_ray = E.SubElement(l_sensor, "ray")
-    l_scan = E.SubElement(l_ray, "scan")
-    l_horiz = E.SubElement(l_scan, "horizontal")
-    sub(l_horiz, "samples", "1")
-    sub(l_horiz, "resolution", "1")
-    sub(l_horiz, "min_angle", "0.0")
-    sub(l_horiz, "max_angle", "0.0")
-    l_vert = E.SubElement(l_scan, "vertical")
-    sub(l_vert, "samples", "1")
-    sub(l_vert, "resolution", "1")
-    sub(l_vert, "min_angle", "0.0")
-    sub(l_vert, "max_angle", "0.0")
-    l_rng = E.SubElement(l_ray, "range")
-    sub(l_rng, "min", "0.10")
-    sub(l_rng, "max", "12.0")
-    sub(l_rng, "resolution", "0.01")
-    sub(l_sensor, "always_on", "1")
-    sub(l_sensor, "visualize", "false")
+        l_sensor = E.SubElement(lidar_link, "sensor", name=f"tfmini_plus_{i}", type="gpu_lidar")
+        sub(l_sensor, "pose", "0 0 0 0 0 0")
+        sub(l_sensor, "topic", f"/rescue_{i}/scan")
+        sub(l_sensor, "update_rate", "50")
+        sub(l_sensor, "gz_frame_id", f"rescue_{i}/lidar_link")
+        sub(l_sensor, "frame_id", f"rescue_{i}/lidar_link")
+        l_ray = E.SubElement(l_sensor, "ray")
+        l_scan = E.SubElement(l_ray, "scan")
+        l_horiz = E.SubElement(l_scan, "horizontal")
+        sub(l_horiz, "samples", "1")
+        sub(l_horiz, "resolution", "1")
+        sub(l_horiz, "min_angle", "0.0")
+        sub(l_horiz, "max_angle", "0.0")
+        l_vert = E.SubElement(l_scan, "vertical")
+        sub(l_vert, "samples", "1")
+        sub(l_vert, "resolution", "1")
+        sub(l_vert, "min_angle", "0.0")
+        sub(l_vert, "max_angle", "0.0")
+        l_rng = E.SubElement(l_ray, "range")
+        sub(l_rng, "min", "0.10")
+        sub(l_rng, "max", "12.0")
+        sub(l_rng, "resolution", "0.01")
+        sub(l_sensor, "always_on", "1")
+        sub(l_sensor, "visualize", "false")
 
-    lidar_joint = E.SubElement(m, "joint", name="lidar_joint", type="fixed")
-    sub(lidar_joint, "parent", "base_link")
-    sub(lidar_joint, "child", "lidar_link")
+        lidar_joint = E.SubElement(m, "joint", name="lidar_joint", type="fixed")
+        sub(lidar_joint, "parent", "base_link")
+        sub(lidar_joint, "child", "lidar_link")
 
     # 14. Emergency Medical / Humanitarian Survival Canisters (High-Visibility 5-Canister Array)
     if pkg_count == 5:
@@ -970,7 +1054,7 @@ for d_spec in drone_specs:
     u_sitl_hover = max(0.2, min(0.9, (omega_req - 150.0) / 850.0))
 
     # Instantiate runtime directory for each drone instance
-    runtime = ROOT / f"runtime_{i}"
+    runtime = ROOT / ("runtime_phase1" if IS_PHASE1 else f"runtime_{i}")
     if not (runtime / "etc").exists():
         shutil.copytree(BASE / "px4-runtime/etc", runtime / "etc")
 
@@ -1029,57 +1113,58 @@ for d_spec in drone_specs:
     )
     af.write_text(text)
 
-# Ground RTK Survey Grade CORS Base Station Antenna (RoboKits LS-125-A) on launch pad
-rtk_base_station = E.SubElement(w, "model", name="rtk_cors_base_station")
-sub(rtk_base_station, "pose", "0 -10 0 0 0 0")
-sub(rtk_base_station, "static", "true")
-base_st_link = E.SubElement(rtk_base_station, "link", name="base_station_link")
+# Ground RTK Survey Grade CORS Base Station Antenna (full profile only)
+if not IS_PHASE1:
+    rtk_base_station = E.SubElement(w, "model", name="rtk_cors_base_station")
+    sub(rtk_base_station, "pose", "0 -10 0 0 0 0")
+    sub(rtk_base_station, "static", "true")
+    base_st_link = E.SubElement(rtk_base_station, "link", name="base_station_link")
 
-# Survey Tripod (3 yellow tubular legs)
-for tr_idx, (tx, ty, t_pitch, t_yaw) in enumerate([
-    (0.0, -0.35, -0.25, 0.0),
-    (0.30, 0.20, 0.15, 2.094),
-    (-0.30, 0.20, 0.15, -2.094),
-]):
-    leg = E.SubElement(base_st_link, "visual", name=f"tripod_leg_{tr_idx}")
-    sub(leg, "pose", f"{tx} {ty} 0.70 {t_pitch} 0 {t_yaw}")
-    lg = E.SubElement(leg, "geometry")
-    cyl_l = E.SubElement(lg, "cylinder")
-    sub(cyl_l, "radius", "0.018")
-    sub(cyl_l, "length", "1.45")
-    mat_l = E.SubElement(leg, "material")
-    sub(mat_l, "ambient", "1.0 0.80 0.0 1")  # Safety Survey Yellow
-    sub(mat_l, "diffuse", "1.0 0.85 0.0 1")
+    # Survey Tripod (3 yellow tubular legs)
+    for tr_idx, (tx, ty, t_pitch, t_yaw) in enumerate([
+        (0.0, -0.35, -0.25, 0.0),
+        (0.30, 0.20, 0.15, 2.094),
+        (-0.30, 0.20, 0.15, -2.094),
+    ]):
+        leg = E.SubElement(base_st_link, "visual", name=f"tripod_leg_{tr_idx}")
+        sub(leg, "pose", f"{tx} {ty} 0.70 {t_pitch} 0 {t_yaw}")
+        lg = E.SubElement(leg, "geometry")
+        cyl_l = E.SubElement(lg, "cylinder")
+        sub(cyl_l, "radius", "0.018")
+        sub(cyl_l, "length", "1.45")
+        mat_l = E.SubElement(leg, "material")
+        sub(mat_l, "ambient", "1.0 0.80 0.0 1")  # Safety Survey Yellow
+        sub(mat_l, "diffuse", "1.0 0.85 0.0 1")
 
-# Tripod center column and tribrach mount
-tribrach = E.SubElement(base_st_link, "visual", name="tribrach_mount")
-sub(tribrach, "pose", "0 0 1.40 0 0 0")
-tb_g = E.SubElement(tribrach, "geometry")
-sub(E.SubElement(tb_g, "box"), "size", "0.15 0.15 0.08")
-tb_m = E.SubElement(tribrach, "material")
-sub(tb_m, "ambient", "0.25 0.25 0.28 1")
-sub(tb_m, "diffuse", "0.35 0.35 0.40 1")
+    # Tripod center column and tribrach mount
+    tribrach = E.SubElement(base_st_link, "visual", name="tribrach_mount")
+    sub(tribrach, "pose", "0 0 1.40 0 0 0")
+    tb_g = E.SubElement(tribrach, "geometry")
+    sub(E.SubElement(tb_g, "box"), "size", "0.15 0.15 0.08")
+    tb_m = E.SubElement(tribrach, "material")
+    sub(tb_m, "ambient", "0.25 0.25 0.28 1")
+    sub(tb_m, "diffuse", "0.35 0.35 0.40 1")
 
-# Survey-Grade CORS Choke-Ring Antenna (LS-125-A) - 150mm dia flying-saucer disk
-cors_ant = E.SubElement(base_st_link, "visual", name="cors_choke_ring_antenna")
-sub(cors_ant, "pose", "0 0 1.48 0 0 0")
-ca_g = E.SubElement(cors_ant, "geometry")
-cyl_ca = E.SubElement(ca_g, "cylinder")
-sub(cyl_ca, "radius", "0.075")
-sub(cyl_ca, "length", "0.045")
-ca_m = E.SubElement(cors_ant, "material")
-sub(ca_m, "ambient", "0.92 0.92 0.96 1")  # Brilliant Survey White
-sub(ca_m, "diffuse", "1.0 1.0 1.0 1")
-sub(ca_m, "specular", "0.9 0.9 0.9 1")
+    # Survey-Grade CORS Choke-Ring Antenna (LS-125-A) - 150mm dia flying-saucer disk
+    cors_ant = E.SubElement(base_st_link, "visual", name="cors_choke_ring_antenna")
+    sub(cors_ant, "pose", "0 0 1.48 0 0 0")
+    ca_g = E.SubElement(cors_ant, "geometry")
+    cyl_ca = E.SubElement(ca_g, "cylinder")
+    sub(cyl_ca, "radius", "0.075")
+    sub(cyl_ca, "length", "0.045")
+    ca_m = E.SubElement(cors_ant, "material")
+    sub(ca_m, "ambient", "0.92 0.92 0.96 1")  # Brilliant Survey White
+    sub(ca_m, "diffuse", "1.0 1.0 1.0 1")
+    sub(ca_m, "specular", "0.9 0.9 0.9 1")
 
-# Antenna Dome / Radome
-cors_dome = E.SubElement(base_st_link, "visual", name="cors_radome")
-sub(cors_dome, "pose", "0 0 1.51 0 0 0")
-cd_g = E.SubElement(cors_dome, "geometry")
-sub(E.SubElement(cd_g, "sphere"), "radius", "0.055")
-cd_m = E.SubElement(cors_dome, "material")
-sub(cd_m, "ambient", "0.95 0.95 1.0 1")
-sub(cd_m, "diffuse", "1.0 1.0 1.0 1")
+    # Antenna Dome / Radome
+    cors_dome = E.SubElement(base_st_link, "visual", name="cors_radome")
+    sub(cors_dome, "pose", "0 0 1.51 0 0 0")
+    cd_g = E.SubElement(cors_dome, "geometry")
+    sub(E.SubElement(cd_g, "sphere"), "radius", "0.055")
+    cd_m = E.SubElement(cors_dome, "material")
+    sub(cd_m, "ambient", "0.95 0.95 1.0 1")
+    sub(cd_m, "diffuse", "1.0 1.0 1.0 1")
 
 # Clean Gazebo person models (no pads, no box overlays)
 
@@ -1100,9 +1185,10 @@ full_sdf = (
     + "\n".join(cleaned_lines)
     + "\n</sdf>\n"
 )
-(ROOT / "dual_rescue.sdf").write_text(full_sdf)
+out_sdf = args.out if args.out is not None else (ROOT / ("phase1_rescue.sdf" if IS_PHASE1 else "dual_rescue.sdf"))
+out_sdf.write_text(full_sdf)
 
 print(
-    f"Built {active_profile_name} world with {len(drone_specs)} drones, "
+    f"Built {active_profile_name} world ({out_sdf.name}) with {len(drone_specs)} drone(s), "
     f"{total_parcels_built} total packages ({PKG_MASS} kg each)."
 )
