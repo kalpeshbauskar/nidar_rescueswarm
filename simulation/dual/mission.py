@@ -86,6 +86,7 @@ from simulation.hardware.network import (
     NetworkCase,
     SwarmNetworkSimulator,
 )
+from simulation.dual.search_pattern import generate_lawnmower_route
 
 OUT = Path(os.environ.get('DUAL_RUN_DIR', str(ROOT / 'latest_run')))
 OUT.mkdir(parents=True, exist_ok=True)
@@ -796,17 +797,7 @@ class Drone(RosNode):
                     auw_kg=self.payload_tracker.current_auw_kg,
                 )
                 # Compute search lawnmower route for this drone's zone (5 lanes outward from center)
-                num_lanes = 5
-                lane_width = (self.z['east_max'] - self.z['east_min']) / num_lanes  # 32m spacing
-                for k in range(num_lanes):
-                    if self.i == 0:
-                        # Drone 1 sweeps Westward from center: -16m, -48m, -80m, -112m, -144m
-                        east = self.z['east_max'] - (k + 0.5) * lane_width
-                    else:
-                        # Drone 2 sweeps Eastward from center: +16m, +48m, +80m, +112m, +144m
-                        east = self.z['east_min'] + (k + 0.5) * lane_width
-                    start, end = (-144, 144) if k % 2 == 0 else (144, -144)
-                    self.route.extend([(start, east), (end, east)])
+                self.route.extend(generate_lawnmower_route(self.i, self.z))
                 self.set_target(self.home[0], self.home[1], 25)
                 self.phase_to('WARMUP')
             elif now - self.start > 90:
