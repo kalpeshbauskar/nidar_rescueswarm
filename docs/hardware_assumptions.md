@@ -1,201 +1,118 @@
 # NIDAR RescueSwarm: Hardware Engineering Assumptions & Specifications
 
-**Document Version:** 1.0
-**Project:** NIDAR RescueSwarm Autonomous Multi-UAV Search & Delivery
-**Target Configuration:** 3-Quadcopter Swarm, 10 Packages (0.200 kg each, [4, 4, 2] allocation)
+**Document Version:** 2.0 (Synced with `NIDAR_BOM_AND_SYSTEM_SPECIFICATION.md` / `Final Ordered BOM.xlsx` + Phase-1 Configuration)  
+**Project:** NIDAR Autonomous Multi-UAV Search & Rescue Swarm  
+**Target Full Fleet Configuration:** 2-Quadcopter Swarm, 10 Packages (`0.200 kg` each, `[5, 5]` allocation)  
+**Active Build Step:** Phase 1 — Single-drone baseline flight tests (no companion computer, camera, LiDAR, RTK, or payload rack)
+
+> **Provenance Tags:**
+> - `[DATASHEET]`: Direct manufacturer specification sheet or certified test data.
+> - `[SIMULATION_DERIVED]`: Calculated dynamically via interpolation (`MOTOR_TEST_DATA`) or simulation models.
+> - `[ESTIMATE]`: Engineering estimate pending scale/bench measurement.
+> - `[NEEDS_PHYSICAL_MEASUREMENT]`: Placeholder value that must be weighed or measured on the real aircraft before flight sign-off.
 
 ---
 
-## 1. Summary of Fleet Architecture & Hardware Constraints
+## 1. Full System Configuration (Phase 2 / Competition — `NIDAR_PROFILE=full`)
 
-| Metric | Target Limit | Modeled Value | Margin / Status |
+Synced directly from [`NIDAR_BOM_AND_SYSTEM_SPECIFICATION.md`](../NIDAR_BOM_AND_SYSTEM_SPECIFICATION.md) and [`simulation/hardware/config.py`](../simulation/hardware/config.py).
+
+| Metric | Target Limit | Modeled Value | Provenance / Status |
 | :--- | :--- | :--- | :--- |
-| **Fleet Size** | 3 Quadcopters | 3 Quadcopters | Exact match |
-| **Total Packages** | Exactly 10 | 10 (D1: 4, D2: 4, D3: 2) | Exact match |
-| **Package Mass** | 0.200 kg / package | 0.200 kg / package | Exact match ($2.000\,\text{kg}$ total payload) |
-| **Combined Fleet AUW** | $\le 25.0\,\text{kg}$ | $18.793\,\text{kg}$ | $+6.207\,\text{kg}$ ($24.8\%$ under limit) |
-| **Minimum Thrust-to-Weight ($T/W$)** | $\ge 1.50$ | $1.618$ (Full) $\rightarrow 1.848$ (Empty) | Compliant at all payload states |
-| **Mission Duration** | $\le 30\,\text{min}$ ($1800\,\text{s}$) | $\approx 14.7\,\text{min}$ ($883\,\text{s}$) | Supported by $80\%$ usable battery capacity |
-| **Usable Battery Energy** | $80\%$ of $266.4\,\text{Wh}$ | $213.12\,\text{Wh}$ | $20\%$ ($53.28\,\text{Wh}$) hard reserve maintained |
-| **Network Infrastructure** | Offline Private Local | RFD868x-IN + 5 GHz Wi-Fi | Zero Internet/LTE/5G/Cloud dependency |
+| **Fleet Size** | 2 Quadcopters | 2 Quadcopters (980 mm wheelbase) | Ordered BOM |
+| **Total Packages** | 10 × 200 g | 10 (D1: 5, D2: 5) = `2.000 kg` | Organizer-supplied |
+| **Airframe** | Custom 3K CF folding | 3 mm CF deck + 2 mm octagons + 4× 25×21×500 mm tubes + Z25 folding joints + 780 mm track CF skids | Ordered BOM |
+| **Propulsion** | 4× integrated FOC | 4× Hobbywing X6-SE 280KV (30A cont / 60A burst FOC ESC) + 22×7.0 (2270) folding props (`24.0 kgf` total peak) | `[DATASHEET]` |
+| **Flight Controller & Nav** | Pixhawk 6C + RTK + LiDAR | Think Robotics Pixhawk Pro 6C kit (M9N GNSS, V6 433 MHz) + GenX ZED-F9P RTK GNSS + Benewake TFmini Plus LiDAR | Ordered BOM |
+| **Companion & Vision** | Jetson + HQ camera | NVIDIA Jetson Orin Nano Super (8 GB, 67 TOPS) + 256 GB NVMe + Arducam IMX477 HQ IR-Cut (6 mm CS, 63° HFOV) | Ordered BOM |
+| **Battery** | 6S LiPo | Tattu 22,000 mAh 6S 25C LiPo (`22.2 V`, `488.4 Wh` nominal, `390.72 Wh` usable 80%, `97.68 Wh` reserve 20%, `2.650 kg`) | `[DATASHEET]` |
+| **Payload Release** | 5-slot rack | PETG/CF 5-slot drop rack (`0.180 kg`) + 5× MG90S metal-gear servos (`0.067 kg`) | `simulation/hardware/config.py` |
+| **Drone 1 / Drone 2 Dry Mass** | — | `7.1479 kg` (D1) / `7.1488 kg` (D2) | Reconciled BOM sum (`[ESTIMATE]` on printed parts) |
+| **Drone 1 / Drone 2 Loaded AUW** | — | `8.1479 kg` (D1) / `8.1488 kg` (D2) | + 5 × 0.200 kg kits |
+| **Combined Fleet AUW** | ≤ 25.0 kg | `16.297 kg` (34.8% margin) | Compliant |
+| **Thrust-to-Weight (`T/W`)** | ≥ 1.50:1 | `2.95:1` (loaded) / `3.36:1` (dry) | `[SIMULATION_DERIVED]` |
+| **Avionics Power Draw (Full)** | — | `30.0 W` (Jetson + SSD + cam + FC + RTK + LiDAR + RC + servos) | `[ESTIMATE]` |
+| **Safety Pilot RC** | Dual-link / mesh | Skydroid T12 (D1) + FlySky FS-i6 / FS-iA6B (D2) + ALFA AWUS036ACM 802.11s mesh | Ordered BOM |
+
+> **Reconciliation Note:** The raw `Final Ordered BOM.xlsx` sheet sums to `7,809.8 g` dry because it counts the full `987 g` Anycubic PETG filament spool (instead of `~340 g` printed canopy + drop rack parts) and sums both RC receivers on a single row.
 
 ---
 
-## 2. Provenance Classification of Hardware Data
+## 2. Phase-1 Hardware Configuration (`NIDAR_PROFILE=phase1`)
 
-To ensure engineering rigor, every parameter in this model is explicitly tagged into one of four provenance categories:
-1. **[DATASHEET]**: Direct manufacturer bench test, official specification sheet, or laboratory certified measurement.
-2. **[SIMULATION_DERIVED]**: Calculated dynamically through mathematical modeling, 1D curve interpolation, or flight state integration.
-3. **[ESTIMATE]**: Engineering calculation based on comparable CAD models, materials engineering estimates, or design guidelines.
-4. **[NEEDS_PHYSICAL_MEASUREMENT]**: Fabricated, assembled, or custom-wired components that must be measured on a calibrated precision scale prior to flight certification.
+Phase 1 flies **one stripped-down airframe** running PX4 Mission mode directly from QGroundControl — no companion computer, no camera, no LiDAR, no RTK, no payload rack/servos.
 
----
+### What Is Fitted (Per Drone)
+- Pixhawk 6C running PX4 (same version as `simulation/imported/PX4-Autopilot`)
+- Standard M9N GNSS/compass from the Pixhawk 6C kit (RTK ZED-F9P **not** fitted)
+- Custom 3K CF 980 mm wheelbase folding frame (Z25 joints), landing gear, dampers, canopy/mounts, wiring, fasteners, SwiftWing PDB-6S
+- 4× Hobbywing X6-SE 280KV integrated motor/FOC ESC + 4× 22×7.0 folding props
+- Tattu 22,000 mAh 6S 25C LiPo (`2.650 kg`, `488.4 Wh`)
+- **SIYI HM30** air unit: RC (S.BUS into Pixhawk `RC IN`) + MAVLink telemetry (air-unit UART into Pixhawk `TELEM1`) to QGroundControl
 
-## 3. Bill of Materials (BOM) & Mass Breakdown
+### What Is NOT Fitted in Phase 1 (Removed From Full D1 Dry Mass)
 
-All values represent per-drone masses unless otherwise noted.
+| Component | Mass Delta (kg) | Provenance | Notes |
+| :--- | :---: | :--- | :--- |
+| `jetson_orin_nano` | `-0.1760` | `[DATASHEET]` | Companion computer not fitted |
+| `storage` (NVMe SSD) | `-0.0070` | `[DATASHEET]` | Belongs to Jetson |
+| `camera` (Arducam IMX477) | `-0.0530` | `[DATASHEET]` | Search camera not fitted |
+| `payload_drop_rack_4slot` | `-0.2470` | `[DATASHEET]` | 5-slot rack ribs (`0.180 kg`) + 5× MG90S servos (`0.067 kg`) |
+| `dcdc_converters` | `-0.0400` | `[DATASHEET]` | Hobbywing 10A HV UBEC for servos (`0.035 kg`) + Matek BEC12S-PRO for Jetson (`0.005 kg`) |
+| `lidar` (Benewake TFmini Plus) | `-0.0200` | `[DATASHEET]` | Not fitted in Phase 1 |
+| `rtk_gnss_rover` (ZED-F9P + helix) | `-0.0740` | `[DATASHEET]` | Standard M9N GNSS used instead |
+| `telemetry_radio` (V6 433 MHz) | `-0.0250` | `[DATASHEET]` | Replaced by SIYI HM30 on `TELEM1` |
+| `rc_receiver_d1` (Skydroid T12 RX) | `-0.0140` | `[DATASHEET]` | Replaced by SIYI HM30 S.BUS |
+| `pca9685` | `0.0000` | Note | Not a separate line item in `HARDWARE_BOM` |
+| Packages (5 × 0.200 kg) | `-1.0000` | — | Removed vs loaded AUW |
+| **Added:** `siyi_hm30_air_unit` | `+0.0740` | `[DATASHEET]` | Official SIYI HM30 spec (fan incl., antennas excl.) |
+| **Added:** `siyi_hm30_antennas_and_cables` | `+0.0300` | `[NEEDS_PHYSICAL_MEASUREMENT]` | Placeholder: 2× omni antennas + pigtails + mounts + GH1.25 cables |
 
-| Component | Mass (kg) | Provenance | Notes & Justification |
+### Phase-1 Performance Summary (`python3 -m simulation.hardware.config`)
+
+| Metric | Formula / Inputs | Value | Provenance |
 | :--- | :--- | :--- | :--- |
-| **Quadcopter Frame** | 1.300 | `ESTIMATE` | 650 mm carbon fiber quadcopter frame, central core plates, 25 mm arms, motor brackets. |
-| **Landing Gear** | 0.250 | `ESTIMATE` | High-clearance carbon T-gear with silicone damper skids. |
-| **Motors (4x T-Motor MN4014 KV330)** | 0.600 | `DATASHEET` | $4 \times 150\,\text{g}$ outrunners with lead wires and prop adapters. |
-| **ESCs (4x 40A 6S BLHeli_32)** | 0.160 | `DATASHEET` | $4 \times 40\,\text{g}$ ESCs with aluminum heat spreaders. |
-| **Propellers (4x 17x5.8 Carbon Fiber)** | 0.120 | `DATASHEET` | $2 \times \text{CW} + 2 \times \text{CCW}$ balanced carbon fiber propellers ($30\,\text{g}$ each). |
-| **Pixhawk 6X Autopilot** | 0.110 | `DATASHEET` | Flight controller + vibration-damped baseboard. |
-| **Holybro H-RTK NEO-M9N GNSS** | 0.085 | `DATASHEET` | Multi-constellation GNSS receiver + compass with carbon mast. |
-| **Holybro PM02D / Mauch PDB** | 0.120 | `DATASHEET` | Hall-effect current sensor, dual 5.2V BEC, 120A continuous power distribution. |
-| **NVIDIA Jetson Orin Nano Dev Kit** | 0.200 | `DATASHEET` | System-on-module + reference carrier board + heatsink + fan. |
-| **Luxonis OAK-D Lite Vision Camera** | 0.061 | `DATASHEET` | Stereo depth + 4K RGB spatial AI sensor. |
-| **RFD868x-IN Telemetry Modem** | 0.045 | `DATASHEET` | 868 MHz long-range telemetry modem + dipole antenna. |
-| **Dual-band 5 GHz Wi-Fi NIC** | 0.035 | `DATASHEET` | M.2 802.11ac/ax Wi-Fi card. |
-| **5 GHz RP-SMA Antennas & Pigtails** | 0.030 | `ESTIMATE` | Dual 5 GHz 3dBi dipole antennas + RG178 coaxial pigtails. |
-| **Dual DC-DC Step-Down Regulators** | 0.065 | `ESTIMATE` | 5V 5A + 12V 3A switching regulators for companion electronics. |
-| **Payload Drop Rack (D1/D2: 4-slot)** | 0.250 | `NEEDS_PHYSICAL_MEASUREMENT` | Custom carbon plate, 4-bay guides, micro servos, release pins. |
-| **Payload Drop Rack (D3: 2-slot)** | 0.180 | `NEEDS_PHYSICAL_MEASUREMENT` | Compact 2-bay release rack for Drone 3. |
-| **Power & Signal Wiring Harness** | 0.120 | `NEEDS_PHYSICAL_MEASUREMENT` | 10 AWG main leads, 16 AWG motor leads, CAN/UART/I2C silicone signal cables. |
-| **Power & Data Connectors** | 0.045 | `ESTIMATE` | Amass XT90-S anti-spark connector, XT60 auxiliary, JST-GH signal connectors. |
-| **Heat Shrink Tubing & Insulation** | 0.020 | `ESTIMATE` | Polyolefin heat shrink on solder splices and arm wraps. |
-| **Fasteners, Screws & Standoffs** | 0.055 | `ESTIMATE` | M3/M4 stainless steel bolts, nylon standoffs, nyloc nuts. |
-| **Avionics Silicone Isolators** | 0.025 | `ESTIMATE` | Silicone vibration damping balls. |
-| **NVMe SSD & High-Endurance MicroSD**| 0.015 | `DATASHEET` | 256 GB M.2 NVMe SSD + 64 GB high-endurance MicroSD. |
-| **Arming LED & Piezo Buzzer** | 0.025 | `DATASHEET` | Daylight-visible RGB status indicator + 90 dB piezo buzzer. |
-| **6S 22.2V 12,000 mAh LiPo Battery** | 1.670 | `DATASHEET` | 6S1P 25C high-capacity LiPo pack with 10 AWG leads and XT90. |
-| **Engineering Margin / Allowance** | 0.220 | `ESTIMATE` | 5% contingency margin for zip ties, tape, conformal coating, labels. |
-
-### Summary Mass Totals:
-* **Drone 1 & Drone 2 Dry Mass:** $5.626\,\text{kg}$ `[ESTIMATE / SUM]`
-* **Drone 3 Dry Mass:** $5.541\,\text{kg}$ `[ESTIMATE / SUM]`
-* **Initial AUW (Drone 1 & 2, 4 packages @ 0.200 kg):** $6.426\,\text{kg}$
-* **Initial AUW (Drone 3, 2 packages @ 0.200 kg):** $5.941\,\text{kg}$
-* **Combined Fleet AUW:** $6.426 + 6.426 + 5.941 = 18.793\,\text{kg} \le 25.0\,\text{kg}$ `[COMPLIANT]`
+| **Phase-1 AUW** | `7.1479 - 0.6560 + 0.1040` (0 packages) | **`6.5959 kg`** | `[ESTIMATE / NEEDS_PHYSICAL_MEASUREMENT]` |
+| **Thrust / Motor** | `6.5959 / 4` | `1.6490 kgf` | `[SIMULATION_DERIVED]` |
+| **Thrust-to-Weight** | `24.00 / 6.5959` | **`3.639:1`** | `[SIMULATION_DERIVED]` |
+| **Hover Throttle (Bench Curve)** | 1D linear interp of `MOTOR_TEST_DATA` | **`52.36%`** | `[SIMULATION_DERIVED]` |
+| **Hover Throttle (SITL cmd `u`)** | `(sqrt(F/k) - 150) / 850` | `0.4403` | `[SIMULATION_DERIVED]` |
+| **Propulsion Hover Power** | `4 × 133.28 W` (1D interp) | `533.11 W` | `[SIMULATION_DERIVED]` |
+| **Avionics Power (Phase 1)** | Pixhawk 6C + M9N + SIYI HM30 placeholder | `10.00 W` | `[NEEDS_PHYSICAL_MEASUREMENT]` |
+| **Total Hover Power** | `533.11 + 10.00` | `543.11 W` | `[SIMULATION_DERIVED / ESTIMATE]` |
+| **Usable Energy (80%)** | `0.80 × 488.4 Wh` | `390.72 Wh` | `[DATASHEET / POLICY]` |
+| **Hover Endurance (80% usable)** | `(390.72 / 543.11) × 60` | **`43.16 min` (`2589.9 s`)** | `[SIMULATION_DERIVED / ESTIMATE]` |
 
 ---
 
-## 4. Propulsion Benchmarking (T-Motor MN4014 KV330 + 17x5.8 Propellers)
+## 3. Propulsion Model (`Hobbywing X6-SE 280KV + 22×7.0 Props, 6S 22.2 V`)
 
-Motor test data is drawn directly from manufacturer factory dynamometer bench testing on 6S (22.2V):
+Defined as the single source of truth in `simulation/hardware/config.py` (`MOTOR_TEST_DATA`):
 
-| Throttle (%) | Thrust / Motor (kgf) | Current / Motor (A) | Power / Motor (W) | Efficiency (g/W) | Provenance |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| 35% | 0.520 | 1.8 | 40.0 | 13.00 | `DATASHEET` |
-| 40% | 0.680 | 2.5 | 55.5 | 12.25 | `DATASHEET` |
-| 50% | 1.020 | 4.4 | 97.7 | 10.44 | `DATASHEET` |
-| 60% | 1.420 | 7.2 | 159.8 | 8.89 | `DATASHEET` |
-| 65% | 1.620 | 8.8 | 195.4 | 8.29 | `DATASHEET` |
-| 70% | 1.830 | 10.6 | 235.3 | 7.78 | `DATASHEET` |
-| 75% | 2.040 | 12.4 | 275.3 | 7.41 | `DATASHEET` |
-| 80% | 2.240 | 14.1 | 313.0 | 7.16 | `DATASHEET` |
-| 85% | 2.400 | 15.3 | 339.7 | 7.07 | `DATASHEET` |
-| 90% | 2.510 | 16.2 | 359.6 | 6.98 | `DATASHEET` |
-| 100% | 2.600 | 17.0 | 377.4 | 6.89 | `DATASHEET` |
-
-### Dynamic Flight State Calculations via 1D Interpolation:
-* **Total Max Thrust (4 motors):** $4 \times 2.600\,\text{kgf} = 10.400\,\text{kgf}$ ($102.0\,\text{N}$) `[DATASHEET]`
-* **Total Max Propulsion Current:** $4 \times 17.0\,\text{A} = 68.0\,\text{A}$ `[DATASHEET]`
-
-#### Dynamic Drone 1 & 2 Flight States (Interpolated):
-1. **Initial Full Payload (4 packages, AUW = 6.426 kg):**
-   * Thrust per motor: $1.6065\,\text{kgf}$
-   * Throttle: $64.7\%$ `[SIMULATION_DERIVED]`
-   * Motor Current: $8.69\,\text{A}$ `[SIMULATION_DERIVED]`
-   * Total Propulsion Current: $34.76\,\text{A}$ `[SIMULATION_DERIVED]`
-   * Hover Power: $771.2\,\text{W}$ propulsion $+ 30\,\text{W}$ avionics $= 801.2\,\text{W}$ `[SIMULATION_DERIVED]`
-   * **$T/W$ Ratio:** $10.4 / 6.426 = 1.618 \ge 1.50$ `[COMPLIANT]`
-   * Thrust Reserve: $38.2\%$
-
-2. **State 1 (3 packages, AUW = 6.226 kg):**
-   * Thrust per motor: $1.5565\,\text{kgf}$
-   * Throttle: $63.4\%$ `[SIMULATION_DERIVED]`
-   * Motor Current: $8.29\,\text{A}$ `[SIMULATION_DERIVED]`
-   * **$T/W$ Ratio:** $10.4 / 6.226 = 1.670 \ge 1.50$ `[COMPLIANT]`
-
-3. **State 2 (2 packages, AUW = 6.026 kg):**
-   * Thrust per motor: $1.5065\,\text{kgf}$
-   * Throttle: $62.2\%$ `[SIMULATION_DERIVED]`
-   * Motor Current: $7.89\,\text{A}$ `[SIMULATION_DERIVED]`
-   * **$T/W$ Ratio:** $10.4 / 6.026 = 1.726 \ge 1.50$ `[COMPLIANT]`
-
-4. **State 3 (1 package, AUW = 5.826 kg):**
-   * Thrust per motor: $1.4565\,\text{kgf}$
-   * Throttle: $60.9\%$ `[SIMULATION_DERIVED]`
-   * Motor Current: $7.49\,\text{A}$ `[SIMULATION_DERIVED]`
-   * **$T/W$ Ratio:** $10.4 / 5.826 = 1.785 \ge 1.50$ `[COMPLIANT]`
-
-5. **State 4 (0 packages / Empty Payload, AUW = 5.626 kg):**
-   * Thrust per motor: $1.4065\,\text{kgf}$
-   * Throttle: $59.7\%$ `[SIMULATION_DERIVED]`
-   * Motor Current: $7.10\,\text{A}$ `[SIMULATION_DERIVED]`
-   * Total Propulsion Current: $28.38\,\text{A}$ `[SIMULATION_DERIVED]`
-   * Hover Power: $630.0\,\text{W}$ propulsion $+ 30\,\text{W}$ avionics $= 660.0\,\text{W}$ `[SIMULATION_DERIVED]`
-   * **$T/W$ Ratio:** $10.4 / 5.626 = 1.848 \ge 1.50$ `[COMPLIANT]`
-   * Thrust Reserve: $45.9\%$
+- Peak thrust per motor: `6.000 kgf` (`24.0 kgf` / `235.4 N` total for 4 motors) `[DATASHEET]`
+- Integrated FOC ESC ratings: `30 A` continuous / `60 A` peak burst (10 s) `[DATASHEET]`
+- Main connector: Amass XT90-S (`90 A` cont / `120 A` peak) `[DATASHEET]`
+- Main wiring: 10 AWG silicone (`140 A` rating `< 30 cm`) `[DATASHEET]`
+- Motor wiring: 16 AWG silicone (`35 A` rating) `[DATASHEET]`
 
 ---
 
-## 5. Electrical Safety Margins & Verification
+## 4. Battery Energy & 30-Minute Rule
 
-| Electrical Subsystem | Continuous Rating | Peak Load | Margin Factor | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **ESCs** | 40A cont / 50A burst | 17.0A max / motor | $2.35\times$ ($57.5\%$ margin) | Verified safe |
-| **Battery Discharge** | 25C cont ($300.0\,\text{A}$) | $69.4\,\text{A}$ max drone | $4.32\times$ ($76.9\%$ margin) | Verified safe |
-| **Power Distribution Board (PDB)** | 120A cont | $69.4\,\text{A}$ max drone | $1.73\times$ ($42.2\%$ margin) | Verified safe |
-| **Main XT90-S Connector** | 90A cont / 120A peak | $69.4\,\text{A}$ max drone | $1.30\times$ ($22.9\%$ margin) | Verified safe |
-| **10 AWG Main Power Wiring** | 140A (<30 cm run) | $69.4\,\text{A}$ max drone | $2.02\times$ ($50.4\%$ margin) | Verified safe |
-| **16 AWG Motor Wiring** | 35A chassis | 17.0A max / motor | $2.06\times$ ($51.4\%$ margin) | Verified safe |
+- **Pack:** Tattu 22,000 mAh 6S 25C LiPo (`22.2 V` nominal, `25.2 V` max, `19.8 V` cutoff under load) `[DATASHEET]`
+- **Nominal Energy:** `22.2 V × 22.0 Ah = 488.4 Wh` `[DATASHEET]`
+- **80% Usable Energy:** `390.72 Wh` `[POLICY]`
+- **20% Hard Emergency Reserve:** `97.68 Wh` `[POLICY]`
+- **Note:** `Final Ordered BOM.xlsx` Sheet1 / Col J also notes the Revogreen 22.8 V 22,000 mAh solid-state pack (`1.430 kg`) as an alternate lightweight pack (not primary ordered).
+- **Competition Rule:** Actual mission duration must satisfy `mission_duration ≤ battery_supported_duration` **AND** `mission_duration ≤ 30 min (1800 s)`.
 
 ---
 
-## 6. Battery Capacity, Usable Energy & 30-Minute Maximum Rule
+## 5. Items Requiring Physical Measurement Before Flight Sign-Off
 
-* **Nominal Pack:** 6S LiPo, $22.2\,\text{V}$, $12,000\,\text{mAh}$ ($12.0\,\text{Ah}$), $266.4\,\text{Wh}$ ($959,040\,\text{J}$) `[DATASHEET]`
-* **80% Usable Energy:** $213.12\,\text{Wh}$ ($767,232\,\text{J}$) `[DATASHEET / POLICY]`
-* **20% Emergency Reserve:** $53.28\,\text{Wh}$ ($191,808\,\text{J}$) `[POLICY]`
-  * The $20\%$ reserve remains strictly partitioned and is never consumed during normal flight plans.
-* **Governing Battery Rule:**
-  $$\text{actual mission duration} \le \text{battery-supported duration}$$
-  $$\text{AND}$$
-  $$\text{actual mission duration} \le 30\,\text{minutes (1800 s)}$$
-  * **Clarification:** The 30-minute limit is the competition maximum flight time allowance. It is **NOT** a minimum required endurance. A mission completing in 15 minutes consuming $185\,\text{Wh}$ (leaving the reserve intact) satisfies all competition rules.
-
----
-
-## 7. Private Offline Network Architecture & Failsafe Logic
-
-### Static IP Addressing (Offline Subnet `10.42.0.0/24`):
-* **Ground Control Station (GCS):** `10.42.0.1`
-* **Drone 1:** `10.42.0.11`
-* **Drone 2:** `10.42.0.12`
-* **Drone 3:** `10.42.0.13`
-* **Strict Isolation:** No public Wi-Fi, No LTE/5G/GSM, No Cloud or Internet connectivity required.
-
-### Deterministic Link State Machine:
-1. **Case 1: Normal Operation (Dual Links Up)**
-   * Critical telemetry streamed via RFD868x-IN ($868\,\text{MHz}$).
-   * Full HD camera streams and dense point clouds streamed over private 5 GHz Wi-Fi.
-2. **Case 2: Wi-Fi Link Lost, RFD Working**
-   * High-bandwidth video disabled/degraded.
-   * Critical telemetry, pose updates, and drop confirmations prioritized over RFD868x-IN.
-   * Autonomous search and delivery mission continues unaffected.
-3. **Case 3: RFD Link Lost, Wi-Fi Working**
-   * Primary telemetry link failure recorded in flight log.
-   * Telemetry packets encapsulated over private local Wi-Fi UDP backup channel.
-   * Search and delivery mission continues.
-4. **Case 4: Total Link Loss (Both Links Down)**
-   * Deterministic failsafe triggered.
-   * **If Navigation / GPS solution is VALID:** Drone continues local sector task for $10\,\text{s}$ failsafe buffer, then executes deterministic Return-To-Launch (RTL).
-   * **If Navigation / GPS solution is INVALID / DEGRADED:** **DO NOT blindly RTL!** Drone commands a safe 5-second position hold, followed by an immediate controlled descent and landing on spot.
-5. **Case 5: Connection Restored**
-   * Handshake re-established.
-   * Buffered drop events and telemetry logs flushed to GCS.
-   * High-bandwidth video restored, normal swarm coordination resumed.
-
----
-
-## 8. Parameters Requiring Calibrated Physical Measurement
-
-Prior to final competition flight trials, the following estimated values must be verified on a calibrated precision balance:
-1. **Custom 4-Slot and 2-Slot Release Racks:** Exact mass of CNC-machined carbon plates, 3D printed guides (Onyx/PETG), and micro servo linkages.
-2. **Soldered Harness:** Exact mass and loop resistance of the completed 10 AWG / 16 AWG power distribution harness.
-3. **RF Antenna Pigtails & Brackets:** Exact mass of installed RG178 cables and 3D printed RP-SMA mounts.
-4. **Battery Discharge Bench Test:** Physical measurement of voltage sag under a 70A sustained discharge profile on a calibrated battery analyzer.
+1. `siyi_hm30_antennas_and_cables` (`0.030 kg` placeholder) — weigh both omni antennas, RF pigtails, mount brackets, and GH1.25 UART/S.BUS harnesses.
+2. `printed_parts` (`0.160 kg` `[ESTIMATE]`) — weigh actual printed PETG canopy, GNSS mast, and mounts for Phase 1.
+3. `PHASE1_AVIONICS_POWER_W` (`10.0 W` placeholder) — measure Pixhawk 6C + M9N GNSS + SIYI HM30 air-unit idle/transmit current draw on a bench power supply.
+4. Full Phase-1 airframe dry mass, battery-loaded AUW, and CG location on a calibrated scale.
+5. Real hover throttle, hover current/min, cruise current/min, and voltage sag under load from Stage 2/3 `.ulg` flight logs (see [`docs/phase1_flight_test_plan.md`](phase1_flight_test_plan.md)).
+6. Phase-2 items when installed: 5-slot drop rack + servos, soldered power harness, IMX477 camera mount, TFmini Plus bracket, ZED-F9P rover + helix mast.
