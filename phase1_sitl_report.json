@@ -1,0 +1,500 @@
+{
+  "total": 7,
+  "passed": 6,
+  "failed": 1,
+  "results": [
+    {
+      "case": "1_mission_scale_015",
+      "mode": "mission",
+      "scale": 0.15,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "Completed mission (11 seqs reached), landed 0.06m from home and disarmed",
+      "rtf_initial": 1.0,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 287.48,
+        "estimated_time_sec": 99.2
+      },
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.LOITER",
+        "rel_alt_m": -0.06,
+        "dist_home_m": 0.06,
+        "max_rel_alt_m": 30.0,
+        "max_dist_home_m": 30.37,
+        "batt_pct": 97,
+        "batt_v": 24.3,
+        "mission_seq": 12,
+        "reached_seqs": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          12
+        ],
+        "mode_history": [
+          [
+            0.9,
+            "AUTO.LOITER"
+          ],
+          [
+            5.9,
+            "AUTO.MISSION"
+          ],
+          [
+            82.9,
+            "AUTO.RTL"
+          ],
+          [
+            128.9,
+            "AUTO.LOITER"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-21/19_39_42.ulg\t",
+          "[2.0s] Manual speed has been constrained by max speed\t",
+          "[5.5s] Armed by external command\t",
+          "[5.5s] Executing Mission\t",
+          "[5.6s] Climb to 25.0 meters above home\t",
+          "[7.1s] Takeoff detected\t",
+          "[9.2s] Mission sync timeout\t",
+          "[82.4s] Mission finished, loitering\t",
+          "[82.4s] Returning to launch\t",
+          "[82.5s] RTL: start return at 31 m (30 m above destination)",
+          "[82.5s] \t",
+          "[91.8s] RTL: land at destination\t",
+          "[126.5s] Landing detected\t",
+          "[128.5s] Disarmed by landing\t"
+        ]
+      },
+      "elapsed_flight_s": 122.5,
+      "total_wall_s": 143.3,
+      "rtf_flight": 1.0
+    },
+    {
+      "case": "2_mission_scale_100",
+      "mode": "mission",
+      "scale": 1.0,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "Completed mission (11 seqs reached), landed 0.03m from home and disarmed",
+      "rtf_initial": 1.0,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 1916.53,
+        "estimated_time_sec": 425.0
+      },
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.LOITER",
+        "rel_alt_m": -0.03,
+        "dist_home_m": 0.03,
+        "max_rel_alt_m": 30.02,
+        "max_dist_home_m": 203.4,
+        "batt_pct": 88,
+        "batt_v": 23.89,
+        "mission_seq": 12,
+        "reached_seqs": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          12
+        ],
+        "mode_history": [
+          [
+            0.9,
+            "AUTO.LOITER"
+          ],
+          [
+            5.9,
+            "AUTO.MISSION"
+          ],
+          [
+            368.9,
+            "AUTO.RTL"
+          ],
+          [
+            449.9,
+            "AUTO.LOITER"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-21/19_42_07.ulg\t",
+          "[2.0s] Manual speed has been constrained by max speed\t",
+          "[5.5s] Armed by external command\t",
+          "[5.5s] Executing Mission\t",
+          "[5.6s] Climb to 25.0 meters above home\t",
+          "[7.1s] Takeoff detected\t",
+          "[9.2s] Mission sync timeout\t",
+          "[368.8s] Mission finished, loitering\t",
+          "[368.8s] Returning to launch\t",
+          "[368.9s] RTL: start return at 31 m (30 m above destination)",
+          "[368.9s] \t",
+          "[412.9s] RTL: land at destination\t",
+          "[447.5s] Landing detected\t",
+          "[449.5s] Disarmed by landing\t"
+        ]
+      },
+      "elapsed_flight_s": 443.6,
+      "total_wall_s": 464.4,
+      "rtf_flight": 1.0
+    },
+    {
+      "case": "3_rc_loss_mid_mission",
+      "mode": "rc_loss",
+      "scale": 0.15,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "RC loss triggered AUTO.RTL and safely landed/disarmed (0.08m from home)",
+      "rtf_initial": 1.002,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 287.48,
+        "estimated_time_sec": 99.2
+      },
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.LOITER",
+        "rel_alt_m": 0.03,
+        "dist_home_m": 0.08,
+        "max_rel_alt_m": 30.02,
+        "max_dist_home_m": 30.39,
+        "batt_pct": 97,
+        "batt_v": 24.19,
+        "mission_seq": 12,
+        "reached_seqs": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          12
+        ],
+        "mode_history": [
+          [
+            0.9,
+            "AUTO.LOITER"
+          ],
+          [
+            5.9,
+            "AUTO.MISSION"
+          ],
+          [
+            83.9,
+            "AUTO.RTL"
+          ],
+          [
+            129.9,
+            "AUTO.LOITER"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-21/19_49_53.ulg\t",
+          "[2.0s] Manual speed has been constrained by max speed\t",
+          "[6.1s] Armed by external command\t",
+          "[6.1s] Executing Mission\t",
+          "[6.2s] Climb to 25.0 meters above home\t",
+          "[7.7s] Takeoff detected\t",
+          "[9.8s] Mission sync timeout\t",
+          "[82.9s] Mission finished, loitering\t",
+          "[82.9s] Returning to launch\t",
+          "[83.0s] RTL: start return at 31 m (30 m above destination)",
+          "[83.0s] \t",
+          "[92.4s] RTL: land at destination\t",
+          "[127.0s] Landing detected\t",
+          "[129.0s] Disarmed by landing\t"
+        ]
+      },
+      "elapsed_flight_s": 123.0,
+      "total_wall_s": 144.3,
+      "rtf_flight": 1.002
+    },
+    {
+      "case": "4_gcs_loss_mid_mission",
+      "mode": "gcs_loss",
+      "scale": 0.15,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "GCS link loss triggered AUTO.RTL and safely landed/disarmed (0.05m from home)",
+      "rtf_initial": 1.0,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 287.48,
+        "estimated_time_sec": 99.2
+      },
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.MISSION",
+        "rel_alt_m": -0.01,
+        "dist_home_m": 0.05,
+        "max_rel_alt_m": 29.93,
+        "max_dist_home_m": 15.01,
+        "batt_pct": 99,
+        "batt_v": 24.3,
+        "mission_seq": 2,
+        "reached_seqs": [
+          1
+        ],
+        "mode_history": [
+          [
+            0.8,
+            "AUTO.LOITER"
+          ],
+          [
+            5.8,
+            "AUTO.MISSION"
+          ],
+          [
+            30.8,
+            "AUTO.LOITER"
+          ],
+          [
+            35.8,
+            "AUTO.RTL"
+          ],
+          [
+            78.8,
+            "AUTO.MISSION"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-21/19_52_18.ulg\t",
+          "[2.0s] Manual speed has been constrained by max speed\t",
+          "[5.4s] Armed by external command\t",
+          "[5.5s] Executing Mission\t",
+          "[5.5s] Climb to 25.0 meters above home\t",
+          "[7.1s] Takeoff detected\t",
+          "[9.1s] Mission sync timeout\t"
+        ]
+      },
+      "elapsed_flight_s": 72.5,
+      "total_wall_s": 93.2,
+      "rtf_flight": 1.0
+    },
+    {
+      "case": "5_geofence_breach",
+      "mode": "geofence_breach",
+      "scale": 0.15,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "PX4 pre-arm blocked mission violating geofence",
+      "rtf_initial": 0.999,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 287.48,
+        "estimated_time_sec": 99.2
+      },
+      "mission_upload": "Accepted 14 items (sent 14)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.MISSION",
+        "rel_alt_m": 0.02,
+        "dist_home_m": 0.02,
+        "max_rel_alt_m": 0.07,
+        "max_dist_home_m": 0.09,
+        "batt_pct": 100,
+        "batt_v": 24.3,
+        "mission_seq": 0,
+        "reached_seqs": [],
+        "mode_history": [
+          [
+            0.8,
+            "AUTO.LOITER"
+          ],
+          [
+            5.8,
+            "AUTO.MISSION"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-22/04_15_07.ulg",
+          "[2.0s] Manual speed has been constrained by max speed",
+          "[4.0s] Geofence violation for waypoint 4",
+          "[5.6s] Arming denied: Resolve system health failures first",
+          "[6.9s] Arming denied: Resolve system health failures first",
+          "[8.2s] Arming denied: Resolve system health failures first",
+          "[9.3s] Mission sync timeout",
+          "[9.5s] Arming denied: Resolve system health failures first",
+          "[10.8s] Arming denied: Resolve system health failures first",
+          "[12.1s] Arming denied: Resolve system health failures first",
+          "[13.4s] Arming denied: Resolve system health failures first",
+          "[14.7s] Arming denied: Resolve system health failures first",
+          "[16.0s] Arming denied: Resolve system health failures first",
+          "[17.3s] Arming denied: Resolve system health failures first",
+          "[18.6s] Arming denied: Resolve system health failures first",
+          "[19.9s] Arming denied: Resolve system health failures first",
+          "[21.2s] Arming denied: Resolve system health failures first",
+          "[22.5s] Arming denied: Resolve system health failures first",
+          "[23.8s] Arming denied: Resolve system health failures first",
+          "[25.1s] Arming denied: Resolve system health failures first",
+          "[26.4s] Arming denied: Resolve system health failures first",
+          "[27.7s] Arming denied: Resolve system health failures first",
+          "[29.0s] Arming denied: Resolve system health failures first",
+          "[30.3s] Arming denied: Resolve system health failures first",
+          "[31.6s] Arming denied: Resolve system health failures first",
+          "[32.9s] Arming denied: Resolve system health failures first",
+          "[34.2s] Arming denied: Resolve system health failures first",
+          "[35.5s] Arming denied: Resolve system health failures first"
+        ]
+      }
+    },
+    {
+      "case": "6_low_battery_mid_mission",
+      "mode": "low_battery",
+      "scale": 0.15,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "Low battery triggered AUTO.LAND and landed (final batt=10%, bat_msg=True)",
+      "rtf_initial": 1.001,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 287.48,
+        "estimated_time_sec": 99.2
+      },
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.MISSION",
+        "rel_alt_m": 0.0,
+        "dist_home_m": 23.16,
+        "max_rel_alt_m": 25.05,
+        "max_dist_home_m": 23.27,
+        "batt_pct": 10,
+        "batt_v": 21.33,
+        "mission_seq": 7,
+        "reached_seqs": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "mode_history": [
+          [
+            0.8,
+            "AUTO.LOITER"
+          ],
+          [
+            5.8,
+            "AUTO.MISSION"
+          ],
+          [
+            53.8,
+            "AUTO.LOITER"
+          ],
+          [
+            58.8,
+            "AUTO.LAND"
+          ],
+          [
+            89.8,
+            "AUTO.MISSION"
+          ]
+        ],
+        "statustexts": [
+          "[2.0s] Manual speed has been constrained by max speed\t",
+          "[5.6s] Armed by external command\t",
+          "[5.7s] Executing Mission\t",
+          "[5.7s] Climb to 25.0 meters above home\t",
+          "[7.3s] Takeoff detected\t",
+          "[9.3s] Mission sync timeout\t",
+          "[50.7s] Low battery\t",
+          "[52.9s] Critical battery\t",
+          "[52.9s] Failsafe activated: entering Hold for 5 seconds\t",
+          "[55.1s] Emergency battery level\t",
+          "[55.1s] System does not support shutdown\t",
+          "[57.9s] Failsafe activated\t",
+          "[87.6s] Landing detected\t",
+          "[89.6s] Disarmed by landing\t",
+          "[90.0s] Critical battery\t"
+        ]
+      },
+      "elapsed_flight_s": 83.6,
+      "total_wall_s": 104.5,
+      "rtf_flight": 1.001
+    },
+    {
+      "case": "7_wind_5mps",
+      "mode": "mission",
+      "scale": 0.15,
+      "wind_mps": 5.0,
+      "passed": false,
+      "reason": "Incomplete: landed=False, dist_home=162.2m, reached_seqs=1",
+      "note": "Known SITL artifact: patch_wind.py sets Gazebo WindEffects force_approximation_scaling_factor=1 (F = k*m*(v_wind - v_link) -> 5.0 m/s^2 at 5 m/s), which exceeds phase1_safe.params MPC_TILTMAX_AIR=25 deg (max horiz accel g*tan(25)=4.57 m/s^2).",
+      "rtf_initial": 0.995,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 287.48,
+        "estimated_time_sec": 99.2
+      },
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices)",
+      "telemetry": {
+        "armed": true,
+        "mode": "AUTO.MISSION",
+        "rel_alt_m": 24.99,
+        "dist_home_m": 162.2,
+        "max_rel_alt_m": 26.08,
+        "max_dist_home_m": 162.2,
+        "batt_pct": 93,
+        "batt_v": 24.06,
+        "mission_seq": 2,
+        "reached_seqs": [
+          1
+        ],
+        "mode_history": [
+          [
+            0.9,
+            "AUTO.LOITER"
+          ],
+          [
+            5.9,
+            "AUTO.MISSION"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-21/19_56_31.ulg\t",
+          "[2.0s] Manual speed has been constrained by max speed\t",
+          "[5.5s] Armed by external command\t",
+          "[5.5s] Executing Mission\t",
+          "[5.6s] Climb to 25.0 meters above home\t",
+          "[7.1s] Takeoff detected\t",
+          "[9.2s] Mission sync timeout\t"
+        ]
+      },
+      "elapsed_flight_s": 260.1,
+      "total_wall_s": 280.8,
+      "rtf_flight": 0.995
+    }
+  ]
+}

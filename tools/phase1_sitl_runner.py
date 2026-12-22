@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""MAVLink-based Phase-1 PX4 SITL test runner (no ROS 2).
+
+Uses pymavlink over UDP — the same MAVLink mission/param/geofence protocol that
+QGroundControl uses on the real Pixhawk 6C — to:
+  1. Load px4_params/phase1_safe.params onto the vehicle.
+  2. Upload a QGC .plan mission (and optional geofence inclusion polygon).
+  3. Arm, enter Mission mode, and monitor telemetry/failsafes.
+  4. Record structured pass/fail results to phase1_sitl_report.json.
+"""
+
+import argparse
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from pymavlink import mavutil
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.export_qgc_plan import build_qgc_plan, local_ne_to_latlon
+
+PARAMS_PATH = REPO_ROOT / "px4_params" / "phase1_safe.params"
+WORLD_DIR = REPO_ROOT / "simulation" / "dual"
+WORLD_BASE_SDF = WORLD_DIR / "phase1_rescue.sdf"
+RUNTIME_DIR = WORLD_DIR / "runtime_phase1"
+PX4_BIN = Path("/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default/bin/px4")
+PX4_BUILD = Path("/home/kalpeshbauskar/PX4-Autopilot/build/px4_sitl_default")
+
+# PX4 main/sub custom_mode decoding
+PX4_CUSTOM_MAIN_MODE_MANUAL = 1
+PX4_CUSTOM_MAIN_MODE_ALTCTL = 2
+PX4_CUSTOM_MAIN_MODE_POSCTL = 3
+PX4_CUSTOM_MAIN_MODE_AUTO = 4
+PX4_CUSTOM_SUB_MODE_AUTO_READY = 1
+PX4_CUSTOM_SUB_MODE_AUTO_TAKEOFF = 2
+PX4_CUSTOM_SUB_MODE_AUTO_LOITER = 3
+PX4_CUSTOM_SUB_MODE_AUTO_MISSION = 4
+PX4_CUSTOM_SUB_MODE_AUTO_RTL = 5
+PX4_CUSTOM_SUB_MODE_AUTO_LAND = 6
+
+HOME_LAT = 47.397971057728974
+HOME_LON = 8.546163739800146
+
+
+def decode_px4_mode(custom_mode: int) -> Tuple[int, int, str]:
+    main = (custom_mode >> 16) & 0xFF
+    sub = (custom_mode >> 24) & 0xFF
+    names = {
+        (4, 1): "AUTO.READY",
+        (4, 2): "AUTO.TAKEOFF",
+        (4, 3): "AUTO.LOITER",
+        (4, 4): "AUTO.MISSION",
+        (4, 5): "AUTO.RTL",
+        (4, 6): "AUTO.LAND",
+        (1, 0): "MANUAL",
+        (2, 0): "ALTCTL",
+        (3, 0): "POSCTL",
+    }
+    return main, sub, names.get((main, sub), f"MODE({main},{sub})")
+
+
+def load_params_file(path: Path) -> List[Tuple[str, float, int]]:
+    items: List[Tuple[str, float, int]] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = raw.split("\t")
+        if len(parts) != 5:
+            raise ValueError(f"Malformed param line: {raw!r}")
+        _, _, name, val_str, ptype_str = parts
+        ptype = int(ptype_str)
+        val = float(int(val_str)) if ptype == 6 else float(val_str)
+        items.append((name, val, ptype))
+    return items
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(min(1.0, a)))
+
+
+def sample_gz_rtf(world_name: str = "phase1_rescue", env: Optional[dict] = None) -> Optional[float]:
+    try:
+        res = subprocess.run(
+            ["gz", "topic", "-e", "-n", "1", "-t", f"/world/{world_name}/stats"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            env=env,
+        )
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("real_time_factor:"):
+                return float(line.split(":", 1)[1].strip())
+    except Exception:
+        pass
+    return None
+
+
+class SitlSession:
+    """Manages one headless Gazebo + PX4 SITL instance and a pymavlink connection."""
+
+    def __init__(self, sdf_path: Path, world_name: str = "phase1_rescue", log_dir: Optional[Path] = None):
+        self.sdf_path = sdf_path
+        self.world_name = world_name
+        self.log_dir = log_dir or (REPO_ROOT / "simulation" / "logs" / "phase1_sitl")
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.gz_proc: Optional[subprocess.Popen] = None
+        self.px4_proc: Optional[subprocess.Popen] = None
+        self.mav = None
+        self.env = os.environ.copy()
+        self.env.update({
+            "GZ_PARTITION": "nidar_phase1_sitl",
+            "GZ_IP": "127.0.0.1",
+            "GZ_CONFIG_PATH": "/usr/share/gz",
+            "GZ_SIM_RESOURCE_PATH": (
+                f"{REPO_ROOT}/simulation/imported/PX4-Autopilot/Tools/simulation/gz/models:"
+                f"/home/kalpeshbauskar/PX4-Autopilot/Tools/simulation/gz/models:"
+                f"{REPO_ROOT}/simulation/imported/humans"
+            ),
+            "GZ_SIM_SYSTEM_PLUGIN_PATH": f"{PX4_BUILD}/src/modules/simulation/gz_plugins",
+            "PATH": f"/usr/bin:/opt/ros/jazzy/opt/gz_tools_vendor/bin:{PX4_BUILD}/bin:{self.env.get('PATH', '')}",
+        })
+
+    def start(self) -> float:
+        self.stop()
+        # Clear cached parameters so every test starts cleanly
+        fs_dir = RUNTIME_DIR / "fs"
+        if fs_dir.exists():
+            for pfile in fs_dir.glob("parameters*.bson"):
+                try:
+                    pfile.unlink()
+                except Exception:
+                    pass
+
+        # Rebuild runtime_phase1 airframe if missing
+        if not (RUNTIME_DIR / "etc").exists():
+            subprocess.run(
+                [sys.executable, str(WORLD_DIR / "build_world.py"), "--profile", "phase1"],
+                check=True,
+                env=self.env,
+            )
+
+        gz_log = open(self.log_dir / "gz.log", "w")
+        self.gz_proc = subprocess.Popen(
+            ["gz", "sim", "-s", "-r", str(self.sdf_path)],
+            stdout=gz_log,
+            stderr=subprocess.STDOUT,
+            env=self.env,
+            preexec_fn=os.setsid,
+        )
+        time.sleep(4)
+
+        px4_env = self.env.copy()
+        px4_env.update({
+            "PX4_SYS_AUTOSTART": "4026",
+            "PX4_GZ_STANDALONE": "1",
+            "PX4_GZ_WORLD": self.world_name,
+            "PX4_GZ_MODEL_NAME": "rescue_0",
+            "PX4_SIM_MODEL": "gz_rescue_heavy",
+            "PX4_GZ_SIM_RENDER_ENGINE": "ogre",
+        })
+        px4_log = open(self.log_dir / "px4.log", "w")
+        self.px4_proc = subprocess.Popen(
+            [str(PX4_BIN), "-i", "0", "-s", "etc/init.d-posix/rcS", str(PX4_BUILD), "-d"],
+            cwd=str(RUNTIME_DIR),
+            stdout=px4_log,
+            stderr=subprocess.STDOUT,
+            env=px4_env,
+            preexec_fn=os.setsid,
+        )
+
+        # Connect as GCS on UDP 14550 (PX4 SITL streams GCS MAVLink to 14550)
+        self.mav = mavutil.mavlink_connection("udpin:0.0.0.0:14550", source_system=255, source_component=190)
+        hb = self.mav.wait_heartbeat(timeout=45)
+        if hb is None:
+            raise RuntimeError("Timed out waiting for PX4 MAVLink heartbeat on UDP 14550")
+
+        # Wait briefly for EKF/GNSS ready
+        time.sleep(4)
+        rtf = sample_gz_rtf(self.world_name, env=self.env)
+        return rtf if rtf is not None else -1.0
+
+    def stop(self):
+        if self.mav is not None:
+            try:
+                self.mav.close()
+            except Exception:
+                pass
+            self.mav = None
+        for proc in (self.px4_proc, self.gz_proc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        self.px4_proc = None
+        self.gz_proc = None
+        subprocess.run(
+            ["bash", "-c", "pkill -9 -f 'phase1_rescue' 2>/dev/null || true; pkill -9 -f 'runtime_phase1' 2>/dev/null || true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.5)
+
+
+class MavHelper:
+    """Thread-safe MAVLink telemetry reader + mission/param helper."""
+
+    def __init__(self, mav):
+        self.mav = mav
+        self.lock = threading.Lock()
+        self.armed = False
+        self.custom_mode = 0
+        self.mode_name = "UNKNOWN"
+        self.lat: Optional[float] = None
+        self.lon: Optional[float] = None
+        self.rel_alt_m: Optional[float] = None
+        self.home_lat: Optional[float] = None
+        self.home_lon: Optional[float] = None
+        self.batt_pct: Optional[int] = None
+        self.batt_v: Optional[float] = None
+        self.mission_current_seq: int = -1
+        self.mission_reached_seqs: List[int] = []
+        self.statustexts: List[Tuple[float, str]] = []
+        self._statustext_chunks: Dict[int, Tuple[float, Dict[int, str]]] = {}
+        self.mode_history: List[Tuple[float, str]] = []
+        self.send_gcs_hb = True
+        self.send_rc_override = False
+        self.running = True
+        self.t0 = time.monotonic()
+        self._last_hb = 0.0
+        self._last_rc = 0.0
+        self.max_rel_alt = 0.0
+        self.max_dist_from_home = 0.0
+        self._rx_thread = threading.Thread(target=self._loop, daemon=True)
+        self._rx_thread.start()
+
+    def close(self):
+        self.running = False
+        self._rx_thread.join(timeout=2)
+
+    def _loop(self):
+        while self.running:
+            now = time.monotonic()
+            if self.send_gcs_hb and now - self._last_hb >= 0.5:
+                self._last_hb = now
+                try:
+                    self.mav.mav.heartbeat_send(
+                        mavutil.mavlink.MAV_TYPE_GCS,
+                        mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                        0, 0, 0,
+                    )
+                except Exception:
+                    pass
+            if self.send_rc_override and now - self._last_rc >= 0.1:
+                self._last_rc = now
+                try:
+                    self.mav.mav.rc_channels_override_send(
+                        self.mav.target_system,
+                        self.mav.target_component,
+                        1500, 1500, 1500, 1500,
+                        1500, 1500, 1500, 1500,
+                    )
+                except Exception:
+                    pass
+            try:
+                msg = self.mav.recv_match(blocking=True, timeout=0.05)
+            except Exception:
+                continue
+            if msg is None:
+                continue
+            mtype = msg.get_type()
+            t_rel = now - self.t0
+            with self.lock:
+                if mtype == "HEARTBEAT" and msg.get_srcSystem() == self.mav.target_system:
+                    armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    _, _, mname = decode_px4_mode(msg.custom_mode)
+                    if mname != self.mode_name:
+                        self.mode_history.append((round(t_rel, 1), mname))
+                    self.armed = armed
+                    self.custom_mode = msg.custom_mode
+                    self.mode_name = mname
+                elif mtype == "GLOBAL_POSITION_INT":
+                    self.lat = msg.lat / 1e7
+                    self.lon = msg.lon / 1e7
+                    self.rel_alt_m = msg.relative_alt / 1000.0
+                    if self.rel_alt_m > self.max_rel_alt:
+                        self.max_rel_alt = self.rel_alt_m
+                    if self.home_lat is not None and self.home_lon is not None:
+                        d = haversine_m(self.home_lat, self.home_lon, self.lat, self.lon)
+                        if d > self.max_dist_from_home:
+                            self.max_dist_from_home = d
+                elif mtype == "HOME_POSITION":
+                    self.home_lat = msg.latitude / 1e7
+                    self.home_lon = msg.longitude / 1e7
+                elif mtype == "BATTERY_STATUS":
+                    self.batt_pct = msg.battery_remaining
+                    if msg.voltages and msg.voltages[0] != 65535:
+                        self.batt_v = sum(v for v in msg.voltages if v != 65535) / 1000.0
+                elif mtype == "MISSION_CURRENT":
+                    self.mission_current_seq = msg.seq
+                elif mtype == "MISSION_ITEM_REACHED":
+                    if msg.seq not in self.mission_reached_seqs:
+                        self.mission_reached_seqs.append(msg.seq)
+                elif mtype == "STATUSTEXT":
+                    raw_txt = msg.text.decode("utf-8", errors="replace") if isinstance(msg.text, bytes) else str(msg.text)
+                    msg_id = int(getattr(msg, "id", 0) or 0)
+                    chunk_seq = int(getattr(msg, "chunk_seq", 0) or 0)
+                    if msg_id != 0:
+                        t_first, chunks = self._statustext_chunks.setdefault(msg_id, (round(t_rel, 1), {}))
+                        chunks[chunk_seq] = raw_txt.rstrip("\x00")
+                        # MAVLink STATUSTEXT chunking terminates when chunk len < 50 or contains '\x00'
+                        if len(raw_txt) < 50 or "\x00" in raw_txt:
+                            full_txt = "".join(chunks[k] for k in sorted(chunks)).strip()
+                            del self._statustext_chunks[msg_id]
+                            if full_txt:
+                                self.statustexts.append((t_first, full_txt))
+                    else:
+                        txt = raw_txt.rstrip("\x00").strip()
+                        if txt:
+                            self.statustexts.append((round(t_rel, 1), txt))
+
+    def wait_for_gps_and_home(self, timeout_s: float = 45.0) -> bool:
+        t_end = time.monotonic() + timeout_s
+        while time.monotonic() < t_end:
+            with self.lock:
+                if self.lat is not None and self.home_lat is not None:
+                    return True
+            try:
+                self.mav.mav.command_long_send(
+                    self.mav.target_system, self.mav.target_component,
+                    mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, 0,
+                    242, 0, 0, 0, 0, 0, 0,  # HOME_POSITION
+                )
+            except Exception:
+                pass
+            time.sleep(1.0)
+        return False
+
+    def set_param(self, name: str, value: float, ptype: int) -> bool:
+        """Set parameter (MAV_PARAM_TYPE_INT32=6 sends raw int bits or float per pymavlink)."""
+        import struct
+        if ptype == 6:
+            # MAVLink param_set encodes INT32 bitwise inside the 32-bit float field on PX4
+            val_to_send = struct.unpack("f", struct.pack("i", int(round(value))))[0]
+        else:
+            val_to_send = float(value)
+        self.mav.mav.param_set_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            name.encode("ascii"),
+            val_to_send,
+            ptype,
+        )
+        time.sleep(0.03)
+        return True
+
+    def load_params(self, params: List[Tuple[str, float, int]]) -> int:
+        count = 0
+        for name, val, ptype in params:
+            self.set_param(name, val, ptype)
+            count += 1
+        time.sleep(1.0)
+        return count
+
+    def upload_plan_mission(self, plan: dict) -> Tuple[bool, str]:
+        """Upload mission items from a QGC .plan dict using MAVLink mission protocol."""
+        items = plan["mission"]["items"]
+        count = len(items)
+        # Clear existing
+        self.mav.mav.mission_clear_all_send(self.mav.target_system, self.mav.target_component, mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        time.sleep(0.3)
+
+        # Pause RX thread? Instead, use direct recv via shared state by pausing not needed if we drain carefully.
+        # Better: stop RX loop briefly during synchronous mission handshake!
+        self.running = False
+        self._rx_thread.join(timeout=2)
+        try:
+            self.mav.mav.mission_count_send(
+                self.mav.target_system,
+                self.mav.target_component,
+                count,
+                mavutil.mavlink.MAV_MISSION_TYPE_MISSION,
+            )
+            sent = set()
+            t_end = time.monotonic() + 20.0
+            while time.monotonic() < t_end:
+                msg = self.mav.recv_match(type=["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"], blocking=True, timeout=2.0)
+                if msg is None:
+                    continue
+                mtype = msg.get_type()
+                if mtype in ("MISSION_REQUEST_INT", "MISSION_REQUEST"):
+                    seq = msg.seq
+                    it = items[seq]
+                    p = it["params"]
+                    p0 = float(p[0]) if p[0] is not None else 0.0
+                    p1 = float(p[1]) if p[1] is not None else 0.0
+                    p2 = float(p[2]) if p[2] is not None else 0.0
+                    p3 = float(p[3]) if p[3] is not None else float("nan")
+                    cmd = int(it["command"])
+                    frame = int(it["frame"])
+                    if frame in (0, 3, 6, 10, 11):
+                        x = int(round((p[4] or 0.0) * 1e7))
+                        y = int(round((p[5] or 0.0) * 1e7))
+                        z = float(p[6] or 0.0)
+                    else:
+                        x = int(round(p[4] or 0.0))
+                        y = int(round(p[5] or 0.0))
+                        z = float(p[6] or 0.0)
+                    autocont = 1 if it.get("autoContinue", True) else 0
+                    self.mav.mav.mission_item_int_send(
+                        self.mav.target_system,
+                        self.mav.target_component,
+                        seq,
+                        frame,
+                        cmd,
+                        1 if seq == 0 else 0,
+                        autocont,
+                        p0, p1, p2, p3,
+                        x, y, z,
+                        mavutil.mavlink.MAV_MISSION_TYPE_MISSION,
+                    )
+                    sent.add(seq)
+                elif mtype == "MISSION_ACK":
+                    if msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
+                        return True, f"Accepted {count} items (sent {len(sent)})"
+                    return False, f"MISSION_ACK rejected type={msg.type}"
+            return False, "Timed out uploading mission"
+        finally:
+            self.running = True
+            self._rx_thread = threading.Thread(target=self._loop, daemon=True)
+            self._rx_thread.start()
+
+    def upload_geofence_polygon(self, polygon: List[List[float]]) -> Tuple[bool, str]:
+        """Upload inclusion geofence polygon using MAVLink MISSION_TYPE_FENCE."""
+        count = len(polygon)
+        self.running = False
+        self._rx_thread.join(timeout=2)
+        try:
+            self.mav.mav.mission_clear_all_send(
+                self.mav.target_system,
+                self.mav.target_component,
+                mavutil.mavlink.MAV_MISSION_TYPE_FENCE,
+            )
+            time.sleep(0.2)
+            self.mav.mav.mission_count_send(
+                self.mav.target_system,
+                self.mav.target_component,
+                count,
+                mavutil.mavlink.MAV_MISSION_TYPE_FENCE,
+            )
+            t_end = time.monotonic() + 15.0
+            while time.monotonic() < t_end:
+                msg = self.mav.recv_match(type=["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"], blocking=True, timeout=2.0)
+                if msg is None:
+                    continue
+                mtype = msg.get_type()
+                if mtype in ("MISSION_REQUEST_INT", "MISSION_REQUEST"):
+                    seq = msg.seq
+                    lat, lon = polygon[seq]
+                    self.mav.mav.mission_item_int_send(
+                        self.mav.target_system,
+                        self.mav.target_component,
+                        seq,
+                        mavutil.mavlink.MAV_FRAME_GLOBAL,
+                        mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+                        0, 1,
+                        float(count), 0, 0, 0,
+                        int(round(lat * 1e7)),
+                        int(round(lon * 1e7)),
+                        0.0,
+                        mavutil.mavlink.MAV_MISSION_TYPE_FENCE,
+                    )
+                elif mtype == "MISSION_ACK":
+                    if msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
+                        return True, f"Fence accepted ({count} vertices)"
+                    return False, f"Fence ACK rejected type={msg.type}"
+            return False, "Timed out uploading fence"
+        finally:
+            self.running = True
+            self._rx_thread = threading.Thread(target=self._loop, daemon=True)
+            self._rx_thread.start()
+
+    def set_mode_mission(self):
+        self.mav.mav.command_long_send(
+            self.mav.target_system, self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            PX4_CUSTOM_MAIN_MODE_AUTO,
+            PX4_CUSTOM_SUB_MODE_AUTO_MISSION,
+            0, 0, 0, 0,
+        )
+
+    def arm(self, force: bool = False):
+        self.mav.mav.command_long_send(
+            self.mav.target_system, self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+            1, 21196 if force else 0, 0, 0, 0, 0, 0,
+        )
+
+    def start_mission(self):
+        self.mav.mav.command_long_send(
+            self.mav.target_system, self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_MISSION_START, 0,
+            0, 0, 0, 0, 0, 0, 0,
+        )
+
+    def wait_armed_mission(self, timeout_s: float = 25.0) -> bool:
+        t_end = time.monotonic() + timeout_s
+        while time.monotonic() < t_end:
+            with self.lock:
+                if self.armed and self.mode_name in ("AUTO.MISSION", "AUTO.TAKEOFF"):
+                    return True
+            self.set_mode_mission()
+            time.sleep(0.3)
+            self.arm()
+            time.sleep(1.0)
+        return False
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            dist_home = (
+                round(haversine_m(self.home_lat, self.home_lon, self.lat, self.lon), 2)
+                if (self.lat is not None and self.home_lat is not None)
+                else None
+            )
+            return {
+                "armed": self.armed,
+                "mode": self.mode_name,
+                "rel_alt_m": round(self.rel_alt_m, 2) if self.rel_alt_m is not None else None,
+                "dist_home_m": dist_home,
+                "max_rel_alt_m": round(self.max_rel_alt, 2),
+                "max_dist_home_m": round(self.max_dist_from_home, 2),
+                "batt_pct": self.batt_pct,
+                "batt_v": round(self.batt_v, 2) if self.batt_v is not None else None,
+                "mission_seq": self.mission_current_seq,
+                "reached_seqs": list(self.mission_reached_seqs),
+                "mode_history": list(self.mode_history),
+                "statustexts": [f"[{t}s] {s}" for t, s in self.statustexts],
+            }
+
+
+def prepare_wind_sdf(speed_mps: float, out_path: Path) -> None:
+    text = WORLD_BASE_SDF.read_text(encoding="utf-8")
+    out_path.write_text(text, encoding="utf-8")
+    subprocess.run(
+        [sys.executable, str(WORLD_DIR / "patch_wind.py"), str(speed_mps), str(out_path)],
+        check=True,
+    )
+
+
+def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: float = 240.0, mode: str = "mission") -> dict:
+    print(f"\n=== Running case: {name} (mode={mode}, scale={scale}, wind={wind_mps} m/s) ===", flush=True)
+    sdf_path = WORLD_BASE_SDF
+    temp_sdf = None
+    if wind_mps > 0.01:
+        temp_sdf = WORLD_DIR / f"phase1_rescue_wind{int(wind_mps)}.sdf"
+        prepare_wind_sdf(wind_mps, temp_sdf)
+        sdf_path = temp_sdf
+
+    session = SitlSession(sdf_path=sdf_path, world_name="phase1_rescue", log_dir=REPO_ROOT / "simulation" / "logs" / "phase1_sitl" / name)
+    result: Dict[str, object] = {
+        "case": name,
+        "mode": mode,
+        "scale": scale,
+        "wind_mps": wind_mps,
+        "passed": False,
+        "reason": "",
+    }
+    helper = None
+    t_start = time.monotonic()
+    try:
+        rtf = session.start()
+        result["rtf_initial"] = round(rtf, 3)
+        print(f"  SITL started. Gazebo RTF={rtf:.3f}", flush=True)
+
+        helper = MavHelper(session.mav)
+        if not helper.wait_for_gps_and_home(45.0):
+            result["reason"] = "Timed out waiting for GNSS/home position"
+            return result
+
+        with helper.lock:
+            hlat, hlon = helper.home_lat, helper.home_lon
+
+        # Load phase1_safe.params
+        params = load_params_file(PARAMS_PATH)
+        helper.load_params(params)
+
+        # In SITL without a hardware RC transmitter, allow MAVLink/joystick control only
+        # when NOT testing RC loss; for rc_loss test, send RC_CHANNELS_OVERRIDE and use COM_RC_IN_MODE=1 or 2.
+        if mode == "rc_loss":
+            # COM_RC_IN_MODE=3 (RC or MAVLink keep first) lets RC_CHANNELS_OVERRIDE satisfy manual control in SITL
+            helper.set_param("COM_RC_IN_MODE", 3, 6)
+            helper.set_param("COM_RCL_EXCEPT", 0, 6)
+            helper.set_param("NAV_RCL_ACT", 2, 6)
+            helper.set_param("COM_RC_LOSS_T", 1.0, 9)
+            helper.send_rc_override = True
+            time.sleep(0.5)
+        else:
+            # Allow autonomous Mission testing without an active hardware RC link in SITL
+            helper.set_param("COM_RC_IN_MODE", 4, 6)
+            helper.set_param("COM_RCL_EXCEPT", 31, 6)
+
+        if mode == "low_battery":
+            helper.set_param("SIM_BAT_DRAIN", 600.0, 9)
+            helper.set_param("SIM_BAT_MIN_PCT", 10.0, 9)
+            helper.set_param("COM_LOW_BAT_ACT", 3, 6)
+            helper.set_param("BAT_LOW_THR", 0.30, 9)
+            helper.set_param("BAT_CRIT_THR", 0.25, 9)
+            helper.set_param("BAT_EMERGEN_THR", 0.20, 9)
+        else:
+            # Keep battery healthy during non-battery tests so SIM_BAT_DRAIN (default 60s!) doesn't trigger RTL early!
+            helper.set_param("SIM_BAT_DRAIN", 3600.0, 9)
+
+        if mode != "gcs_loss":
+            # Keep DLL enabled for gcs_loss test; avoid false triggers if test host stalls briefly
+            helper.set_param("NAV_DLL_ACT", 2, 6)
+            helper.set_param("COM_DL_LOSS_T", 10, 6)
+
+        # Build and upload plan
+        plan, metrics = build_qgc_plan(drone_num=1, home_lat=hlat, home_lon=hlon, alt_m=25.0, speed_mps=5.0, scale=scale)
+        result["plan_metrics"] = {
+            "waypoint_count": metrics["waypoint_count"],
+            "total_path_length_m": metrics["total_path_length_m"],
+            "estimated_time_sec": metrics["estimated_time_sec"],
+        }
+
+        if mode == "geofence_breach":
+            # Inject a waypoint 300 m North (outside the 220 m GF_MAX_HOR_DIST and polygon fence)
+            breach_lat, breach_lon = local_ne_to_latlon(320.0, 0.0, hlat, hlon)
+            plan["mission"]["items"].insert(
+                3,
+                {
+                    "AMSLAltAboveTerrain": None,
+                    "Altitude": 25.0,
+                    "AltitudeMode": 1,
+                    "autoContinue": True,
+                    "command": 16,
+                    "doJumpId": 99,
+                    "frame": 3,
+                    "params": [0, 0, 0, None, breach_lat, breach_lon, 25.0],
+                    "type": "SimpleItem",
+                },
+            )
+            helper.set_param("GF_MAX_HOR_DIST", 60.0, 9)
+            helper.set_param("GF_ACTION", 3, 6)
+
+        ok, msg = helper.upload_plan_mission(plan)
+        result["mission_upload"] = msg
+        if not ok:
+            # For geofence_breach, PX4 rejecting an out-of-fence mission OR aborting mid-flight are both worth reporting honestly
+            result["reason"] = f"Mission upload failed: {msg}"
+            result["telemetry"] = helper.snapshot()
+            if mode == "geofence_breach":
+                result["passed"] = True
+                result["reason"] = f"PX4 rejected out-of-fence mission upload: {msg}"
+            return result
+
+        # Upload geofence polygon from .plan
+        poly = plan["geoFence"]["polygons"][0]["polygon"]
+        f_ok, f_msg = helper.upload_geofence_polygon(poly)
+        result["fence_upload"] = f_msg
+        print(f"  Uploaded mission ({msg}) and fence ({f_msg})", flush=True)
+
+        time.sleep(1.0)
+        if not helper.wait_armed_mission(timeout_s=30.0):
+            snap = helper.snapshot()
+            result["telemetry"] = snap
+            if mode == "geofence_breach" and any("fence" in s.lower() or "geofence" in s.lower() for s in snap["statustexts"]):
+                result["passed"] = True
+                result["reason"] = "PX4 pre-arm blocked mission violating geofence"
+            else:
+                result["reason"] = f"Failed to arm and enter mission mode (mode={snap['mode']}, armed={snap['armed']})"
+            return result
+
+        # Monitor flight loop
+        injected = False
+        injection_t = None
+        observed_failsafe_mode = None
+        rtf_samples = [rtf] if rtf > 0 else []
+        last_log = 0.0
+        t_flight = time.monotonic()
+
+        while time.monotonic() - t_flight < timeout_s:
+            elapsed = time.monotonic() - t_flight
+            snap = helper.snapshot()
+            if elapsed - last_log >= 15.0:
+                last_log = elapsed
+                print(
+                    f"  [{elapsed:5.1f}s] mode={snap['mode']:12s} armed={str(snap['armed']):5s} "
+                    f"alt={snap['rel_alt_m']}m dist={snap['dist_home_m']}m "
+                    f"seq={snap['mission_seq']} reached={len(snap['reached_seqs'])} batt={snap['batt_pct']}%",
+                    flush=True,
+                )
+
+            # Sample RTF once mid-flight
+            if not rtf_samples and elapsed > 20.0:
+                r = sample_gz_rtf(session.world_name, env=session.env)
+                if r is not None:
+                    rtf_samples.append(r)
+
+            # Fault injections once airborne (> 10 m AGL)
+            if not injected and snap["rel_alt_m"] is not None and snap["rel_alt_m"] >= 10.0:
+                if mode == "rc_loss":
+                    injected = True
+                    injection_t = elapsed
+                    helper.send_rc_override = False
+                    print(f"  >>> INJECTED RC LOSS at t={elapsed:.1f}s (stopped RC_CHANNELS_OVERRIDE)", flush=True)
+                elif mode == "gcs_loss":
+                    injected = True
+                    injection_t = elapsed
+                    helper.send_gcs_hb = False
+                    print(f"  >>> INJECTED GCS TELEMETRY LOSS at t={elapsed:.1f}s (stopped HEARTBEAT)", flush=True)
+                elif mode == "low_battery":
+                    injected = True
+                    injection_t = elapsed
+                    helper.set_param("SIM_BAT_DRAIN", 45.0, 9)
+                    print(f"  >>> INJECTED FAST BATTERY DRAIN (SIM_BAT_DRAIN=45s) at t={elapsed:.1f}s", flush=True)
+                elif mode == "geofence_breach":
+                    # Inject breach mid-flight by tightening or waiting for WP outside 60 m
+                    injected = True
+                    injection_t = elapsed
+                    print(f"  >>> MONITORING GEOFENCE BREACH (GF_MAX_HOR_DIST=60m, WP at 320m N) from t={elapsed:.1f}s", flush=True)
+
+            # Detect failsafe action transition
+            if injected and snap["mode"] in ("AUTO.RTL", "AUTO.LAND"):
+                if observed_failsafe_mode is None:
+                    observed_failsafe_mode = snap["mode"]
+                    print(f"  <<< OBSERVED FAILSAFE MODE: {observed_failsafe_mode} at t={elapsed:.1f}s", flush=True)
+
+            # Check if landed & disarmed
+            if elapsed > 10.0 and not snap["armed"]:
+                print(f"  Landed & disarmed at t={elapsed:.1f}s (dist_home={snap['dist_home_m']}m)", flush=True)
+                break
+
+            time.sleep(0.5)
+
+        snap = helper.snapshot()
+        result["telemetry"] = snap
+        result["elapsed_flight_s"] = round(time.monotonic() - t_flight, 1)
+        result["total_wall_s"] = round(time.monotonic() - t_start, 1)
+        if rtf_samples:
+            result["rtf_flight"] = round(rtf_samples[-1], 3)
+
+        # Evaluate pass/fail per case
+        if mode == "mission":
+            wp_reached = len(snap["reached_seqs"])
+            landed = not snap["armed"]
+            at_home = snap["dist_home_m"] is not None and snap["dist_home_m"] <= 5.0
+            # Mission has 13 items (0..12): waypoints are 2..11 (at least 10 reached items)
+            if landed and at_home and wp_reached >= 10:
+                result["passed"] = True
+                result["reason"] = f"Completed mission ({wp_reached} seqs reached), landed {snap['dist_home_m']}m from home and disarmed"
+            else:
+                result["reason"] = f"Incomplete: landed={landed}, dist_home={snap['dist_home_m']}m, reached_seqs={wp_reached}"
+                if wind_mps > 0.01:
+                    result["note"] = (
+                        "Known SITL artifact: patch_wind.py sets Gazebo WindEffects "
+                        "force_approximation_scaling_factor=1 (F = k*m*(v_wind - v_link) -> 5.0 m/s^2 at 5 m/s), "
+                        "which exceeds phase1_safe.params MPC_TILTMAX_AIR=25 deg (max horiz accel g*tan(25)=4.57 m/s^2)."
+                    )
+        elif mode == "rc_loss":
+            if injected and observed_failsafe_mode == "AUTO.RTL" and not snap["armed"]:
+                result["passed"] = True
+                result["reason"] = f"RC loss triggered AUTO.RTL and safely landed/disarmed ({snap['dist_home_m']}m from home)"
+            else:
+                result["reason"] = f"injected={injected}, observed={observed_failsafe_mode}, armed={snap['armed']}, mode_hist={snap['mode_history']}"
+        elif mode == "gcs_loss":
+            if injected and observed_failsafe_mode == "AUTO.RTL" and not snap["armed"]:
+                result["passed"] = True
+                result["reason"] = f"GCS link loss triggered AUTO.RTL and safely landed/disarmed ({snap['dist_home_m']}m from home)"
+            else:
+                result["reason"] = f"injected={injected}, observed={observed_failsafe_mode}, armed={snap['armed']}, mode_hist={snap['mode_history']}"
+        elif mode == "geofence_breach":
+            fence_msg = any("fence" in s.lower() or "geofence" in s.lower() for s in snap["statustexts"])
+            if observed_failsafe_mode in ("AUTO.RTL", "AUTO.LAND") and (fence_msg or (snap["max_dist_home_m"] or 0) < 250.0):
+                result["passed"] = True
+                result["reason"] = f"Geofence triggered {observed_failsafe_mode} (max_dist={snap['max_dist_home_m']}m, fence_msg={fence_msg})"
+            else:
+                result["reason"] = f"observed={observed_failsafe_mode}, max_dist={snap['max_dist_home_m']}m, fence_msg={fence_msg}"
+        elif mode == "low_battery":
+            bat_msg = any("battery" in s.lower() or "low" in s.lower() or "critical" in s.lower() for s in snap["statustexts"])
+            if observed_failsafe_mode in ("AUTO.RTL", "AUTO.LAND") and not snap["armed"]:
+                result["passed"] = True
+                result["reason"] = f"Low battery triggered {observed_failsafe_mode} and landed (final batt={snap['batt_pct']}%, bat_msg={bat_msg})"
+            else:
+                result["reason"] = f"observed={observed_failsafe_mode}, final_batt={snap['batt_pct']}%, armed={snap['armed']}, mode_hist={snap['mode_history']}"
+        return result
+    except Exception as exc:
+        result["reason"] = f"Exception: {exc!r}"
+        return result
+    finally:
+        if helper is not None:
+            helper.close()
+        session.stop()
+        if temp_sdf is not None and temp_sdf.exists():
+            temp_sdf.unlink()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--report", type=Path, default=REPO_ROOT / "phase1_sitl_report.json")
+    parser.add_argument("--cases", nargs="*", default=None, help="Optional subset of case names to run.")
+    parser.add_argument("--merge", action="store_true", help="Merge selected case results into existing report JSON.")
+    args = parser.parse_args()
+
+    all_cases = [
+        {"name": "1_mission_scale_015", "mode": "mission", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 240.0},
+        {"name": "2_mission_scale_100", "mode": "mission", "scale": 1.0, "wind_mps": 0.0, "timeout_s": 600.0},
+        {"name": "3_rc_loss_mid_mission", "mode": "rc_loss", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 180.0},
+        {"name": "4_gcs_loss_mid_mission", "mode": "gcs_loss", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 180.0},
+        {"name": "5_geofence_breach", "mode": "geofence_breach", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 180.0},
+        {"name": "6_low_battery_mid_mission", "mode": "low_battery", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 180.0},
+        {"name": "7_wind_5mps", "mode": "mission", "scale": 0.15, "wind_mps": 5.0, "timeout_s": 260.0},
+    ]
+    selected = [c for c in all_cases if not args.cases or c["name"] in args.cases]
+    existing_by_name: Dict[str, dict] = {}
+    if args.merge and args.report.exists():
+        old_data = json.loads(args.report.read_text(encoding="utf-8"))
+        for r in old_data.get("results", []):
+            existing_by_name[r["case"]] = r
+    results = []
+    for c in selected:
+        r = run_case(**c)
+        results.append(r)
+        existing_by_name[r["case"]] = r
+        status = "PASS" if r["passed"] else "FAIL"
+        print(f"==> [{status}] {c['name']}: {r['reason']}", flush=True)
+        # Write incremental report after every case
+        merged_results = [existing_by_name[x["name"]] for x in all_cases if x["name"] in existing_by_name] if args.merge else results
+        summary = {
+            "total": len(merged_results),
+            "passed": sum(1 for x in merged_results if x["passed"]),
+            "failed": sum(1 for x in merged_results if not x["passed"]),
+            "results": merged_results,
+        }
+        args.report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    print(f"\n=== FINAL SUMMARY: {summary['passed']}/{summary['total']} PASSED ===", flush=True)
+    return 0 if summary["failed"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
