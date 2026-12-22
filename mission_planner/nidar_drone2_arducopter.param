@@ -1,0 +1,100 @@
+# NIDAR RescueSwarm - ArduCopter 4.7+ Baseline Parameters (Drone 2)
+# Source: Final Ordered BOM.xlsx, simulation/hardware/config.py, simulation/dual/mission.py
+# Hardware: 980mm 3K CF Quad-X, Hobbywing X6-SE 280KV + 22x7.0 props (24 kgf peak),
+#           Pixhawk Pro 6C, Tattu 22000mAh 6S 25C LiPo, ZED-F9P RTK, TFmini Plus LiDAR.
+# IMPORTANT: Verify wiring/ports & run full calibrations (accel/compass/level/RC/PM)
+#            in Mission Planner before arming or flying. Remove propellers for bench setup.
+
+# --- Vehicle Identification & Frame ---
+MAV_SYSID,2
+FRAME_CLASS,1
+FRAME_TYPE,1
+
+# --- EKF / Navigation ---
+AHRS_EKF_TYPE,3
+EK3_ENABLE,1
+GPS1_TYPE,2
+GPS_AUTO_SWITCH,1
+
+# --- Propulsion & Hover Estimate (Hobbywing X6-SE 280KV @ 8.15 kg loaded AUW) ---
+# Standard PWM for Hobbywing X6-SE integrated FOC ESC (confirm before changing)
+MOT_PWM_TYPE,0
+MOT_THST_HOVER,0.58
+MOT_HOVER_LEARN,2
+MOT_SPIN_ARM,0.10
+MOT_SPIN_MIN,0.15
+
+# --- Battery (Tattu 22,000 mAh 6S 25C LiPo: 25.2V max, 22.2V nom, 19.8V cutoff) ---
+# NOTE: Set BATT_MONITOR=4 for analog PM; calibrate BATT_VOLT_MULT & BATT_AMP_PERVLT live!
+BATT_MONITOR,4
+BATT_CAPACITY,22000
+MOT_BAT_VOLT_MAX,25.2
+MOT_BAT_VOLT_MIN,19.8
+MOT_BAT_CURR_MAX,166
+BATT_ARM_VOLT,22.8
+BATT_LOW_VOLT,21.6
+BATT_CRT_VOLT,20.4
+BATT_LOW_MAH,4400
+BATT_CRT_MAH,2200
+BATT_FS_LOW_ACT,2
+BATT_FS_CRT_ACT,1
+
+# --- Rangefinder (Benewake TFmini Plus LiDAR, downward, 0.1-12 m, 100 Hz) ---
+# NOTE: 20 = TFmini-Serial (UART), change to 25 if wired to I2C
+RNGFND1_TYPE,20
+RNGFND1_MIN,0.1
+RNGFND1_MAX,12.0
+RNGFND1_ORIENT,25
+
+# --- Autonomous Mission, Speed & RTL (matched to simulation/dual/mission.py) ---
+WP_SPD,3.0
+WP_SPD_UP,2.0
+WP_SPD_DN,1.5
+WP_RADIUS_M,3.0
+WP_YAW_BEHAVIOR,1
+RTL_ALT_M,25.0
+RTL_ALT_FINAL_M,0.0
+RTL_SPEED_MS,10.0
+LAND_SPD_MS,0.5
+DISARM_DELAY,5
+
+# --- Geofence (covers 320x312.5 m / 100,000 m^2 search arena + margin) ---
+# FENCE_TYPE=3 -> Max altitude (bit 0) + Circle centered on home (bit 1)
+# Load nidar_full_search_fence.poly or nidar_drone2_zone.poly and set FENCE_TYPE=7 for polygon fence
+FENCE_ENABLE,1
+FENCE_TYPE,3
+FENCE_ALT_MAX,40
+FENCE_RADIUS,250
+FENCE_ACTION,1
+FENCE_MARGIN,5
+
+# --- Failsafes ---
+FS_THR_ENABLE,1
+FS_GCS_ENABLE,1
+FS_EKF_ACTION,1
+FS_CRASH_CHECK,1
+BRD_SAFETY_DEFLT,1
+
+# --- Flight Modes (FLTMODE1..6 = Loiter, AltHold, Guided, Auto, RTL, Land) ---
+FLTMODE1,5
+FLTMODE2,2
+FLTMODE3,4
+FLTMODE4,3
+FLTMODE5,6
+FLTMODE6,9
+
+# --- Telemetry & Companion Serial Ports (verify physical TELEM1/TELEM2 wiring) ---
+# SERIAL1 (TELEM1): 433 MHz V6 / RFD868x telemetry radio @ 57600 baud (MAVLink2)
+SERIAL1_PROTOCOL,2
+SERIAL1_BAUD,57
+# SERIAL2 (TELEM2): Jetson Orin Nano companion link @ 921600 baud (MAVLink2)
+SERIAL2_PROTOCOL,2
+SERIAL2_BAUD,921
+
+# --- Drop Rack Servos (5x MG90S on AUX1-AUX5 / SERVO9-SERVO13) ---
+# Kept disabled (0) until exact AUX wiring & open/close PWM limits are bench-verified:
+SERVO9_FUNCTION,0
+SERVO10_FUNCTION,0
+SERVO11_FUNCTION,0
+SERVO12_FUNCTION,0
+SERVO13_FUNCTION,0
