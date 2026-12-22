@@ -25,10 +25,13 @@
 ---
 
 ## Stage 1 — Bench Checks (PROPS OFF)
-1. **Firmware & Parameters:** Flash matching PX4 firmware on Pixhawk 6C. Load `px4_params/phase1_safe.params`. Set hardware-only params from `phase1_TODO_on_aircraft.md`:
-   - `MAV_0_CONFIG = 101` (TELEM1)
-   - `SER_TEL1_BAUD` matching SIYI HM30 air-unit UART config (verify QGC connects reliably over HM30 link)
-   - `UXRCE_DDS_CFG = 0` (disabled — no Jetson)
+1. **Firmware & Parameters:** Flash matching PX4 firmware on Pixhawk 6C.
+   - **Select the airframe in QGC first** (changing the airframe resets parameters to airframe defaults!), **then** load `px4_params/phase1_safe.params` **after** airframe selection.
+   - Set/confirm hardware-only params (also listed in `phase1_TODO_on_aircraft.md`):
+     - `MAV_0_CONFIG = 101` (TELEM1)
+     - `SER_TEL1_BAUD` matching SIYI HM30 air-unit UART config (verify QGC connects reliably over HM30 link)
+     - `UXRCE_DDS_CFG = 0` (disabled — no Jetson)
+   - **Reboot** the Pixhawk 6C, then **re-read all parameters from the vehicle and diff them against `px4_params/phase1_safe.params`** to confirm every parameter persisted (especially `BAT*`, `COM_RC*`, `NAV_*`, `GF_*`, `MPC_*`, `COM_FAIL_ACT_T`, `UXRCE_DDS_CFG`, `SER_TEL1_BAUD`).
 2. **Power & Sensor Calibration:**
    - Verify Pixhawk power module voltage against calibrated multimeter (±0.1 V) and check current reading at idle.
    - Calibrate accelerometer, gyroscope, level horizon, and compass (outdoors, ≥10 m from cars/steel/power lines).
@@ -129,7 +132,7 @@
 
 ## Stage 5 — Full-Scale Autonomous Mission (`--scale 1.0`)
 1. Inspect field clearances for the full ~160 m × 288 m zone (+20 m geofence margin = ~200 m × 328 m).
-2. Restore `GF_MAX_HOR_DIST = 220.0 m` (matching `px4_params/phase1_safe.params`).
+2. Restore `GF_MAX_HOR_DIST = 240.0 m` (matching `px4_params/phase1_safe.params`; full-scale max WP distance is `203.65 m`, giving `36.35 m` margin ≥ `30 m`).
 3. Export full-scale plan at actual field home GPS:
    ```bash
    python3 tools/export_qgc_plan.py --drone 1 --home-lat <LAT> --home-lon <LON> \

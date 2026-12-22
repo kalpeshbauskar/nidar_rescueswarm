@@ -42,8 +42,8 @@
 # --- Geofence ---
 # Geofence violation action: 3 = Return mode (RTL) (Int32, range 0..5)
 1	1	GF_ACTION	3	6
-# Geofence max horizontal radius from home: 220 m (covers full 144x144 m search diagonal + margin; lower to 60 m for scale 0.15 tests) (Float, 0..10000)
-1	1	GF_MAX_HOR_DIST	220.0	9
+# Geofence max horizontal radius from home: 240 m (scale 1.0 max WP dist=203.65 m -> 36.35 m margin >= 30 m; lower to 60 m for scale 0.15 tests) (Float, 0..10000)
+1	1	GF_MAX_HOR_DIST	240.0	9
 # Geofence max vertical altitude above home: 45 m (Float, 0..10000)
 1	1	GF_MAX_VER_DIST	45.0	9
 # Geofence position source: 0 = GPOS (fused EKF2 position estimate) (Int32, 0..1)
@@ -115,6 +115,9 @@
 # Require GNSS fix before arming: 0 = Deny arming without GNSS (Int32)
 1	1	COM_ARM_WO_GPS	0	6
 #
+# Delay between failsafe trigger and reaction (Hold warning before RTL/Land); kept at 5.0 s per test 5c (AUTO.MISSION brakes immediately in Hold: +9.61 m at 5 s vs +9.87 m at 2 s) (Float, range 0.0..25.0)
+1	1	COM_FAIL_ACT_T	5.0	9
+#
 # --- MAVLink Telemetry Instance 0 (SIYI HM30 Air Unit on Pixhawk 6C TELEM1) ---
 # MAVLink mode: 0 = Normal telemetry profile for QGroundControl (Int32)
 1	1	MAV_0_MODE	0	6
@@ -125,8 +128,10 @@
 # Software throttling from RADIO_STATUS: 1 = Enabled (Int32)
 1	1	MAV_0_RADIO_CTL	1	6
 #
-# --- Hardware-Only Serial / Companion Parameters (NOT present in SITL parameters.json.xz) ---
-# Set these directly on the real Pixhawk 6C via QGroundControl after flashing firmware:
-# 1	1	MAV_0_CONFIG	101	6	# Route MAVLink instance 0 to TELEM1 (101) for SIYI HM30 air unit UART
-# 1	1	SER_TEL1_BAUD	57600	6	# TODO: Match exact SIYI HM30 air-unit UART baud rate (commonly 57600 or 115200)
-# 1	1	UXRCE_DDS_CFG	0	6	# Disable uXRCE-DDS client (0 = Disabled; no Jetson companion computer in Phase 1)
+# --- Hardware-Only Serial / Companion Parameters (NOT present in SITL parameters.json.xz; verified in PX4 hardware source) ---
+# Set/verify on the real Pixhawk 6C via QGroundControl AFTER selecting airframe and rebooting:
+# TODO: Match exact SIYI HM30 air-unit UART baud rate (check SIYI FPV app / HM30 config; commonly 57600 or 115200)
+1	1	SER_TEL1_BAUD	57600	6
+# Disable uXRCE-DDS client (0 = Disabled; no Jetson companion computer in Phase 1)
+1	1	UXRCE_DDS_CFG	0	6
+# 1	1	MAV_0_CONFIG	101	6	# Route MAVLink instance 0 to TELEM1 (101) for SIYI HM30 air unit UART (verify in QGC)

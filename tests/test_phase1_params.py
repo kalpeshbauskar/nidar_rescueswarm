@@ -33,6 +33,12 @@ def test_phase1_params_all_valid_against_px4_schema():
     rows = _load_phase1_params()
     assert len(rows) > 30, f"Expected >30 active params, got {len(rows)}"
 
+    # Hardware-only parameters verified in PX4 hardware source (absent from SITL parameters.json.xz)
+    hw_only_int32 = {
+        "SER_TEL1_BAUD": {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 1500000, 2000000, 3000000},
+        "UXRCE_DDS_CFG": {0},
+    }
+
     seen = set()
     forbidden_prefixes = ("MC_ROLL", "MC_PITCH", "MC_YAW", "CA_ROTOR")
     for lineno, vid, cid, name, val_str, ptype in rows:
@@ -41,6 +47,11 @@ def test_phase1_params_all_valid_against_px4_schema():
         assert vid == 1 and cid == 1, f"Unexpected IDs on {name}: {vid}, {cid}"
         assert name != "MPC_THR_HOVER", "MPC_THR_HOVER must NOT be finalized in phase1_safe.params"
         assert not name.startswith(forbidden_prefixes), f"{name} must be tuned on aircraft, not finalized"
+
+        if name in hw_only_int32:
+            assert ptype == 6, f"{name}: expected Int32 (6), got {ptype}"
+            assert int(val_str) in hw_only_int32[name], f"{name}={val_str} not in {sorted(hw_only_int32[name])}"
+            continue
 
         assert name in schema, f"Parameter {name} not found in parameters.json.xz!"
         meta = schema[name]

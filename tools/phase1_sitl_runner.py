@@ -764,8 +764,8 @@ def first_msg_time(messages: List[str], needle: str) -> Optional[float]:
     return None
 
 
-def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: float = 240.0, mode: str = "mission") -> dict:
-    print(f"\n=== Running case: {name} (mode={mode}, scale={scale}, wind={wind_mps} m/s) ===", flush=True)
+def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: float = 240.0, mode: str = "mission", fail_act_t: float = 5.0) -> dict:
+    print(f"\n=== Running case: {name} (mode={mode}, scale={scale}, wind={wind_mps} m/s, fail_act_t={fail_act_t}s) ===", flush=True)
     sdf_path = WORLD_BASE_SDF
     temp_sdf = None
     wind_k = None
@@ -807,8 +807,9 @@ def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: f
         with helper.lock:
             hlat, hlon, halt = helper.home_lat, helper.home_lon, helper.home_alt_m
 
-        # Load phase1_safe.params with PARAM_VALUE verification
-        params = load_params_file(PARAMS_PATH)
+        # Load phase1_safe.params with PARAM_VALUE verification (skip hardware-only params absent in SITL)
+        hw_only_skip = {"SER_TEL1_BAUD", "UXRCE_DDS_CFG", "MAV_0_CONFIG"}
+        params = [p for p in load_params_file(PARAMS_PATH) if p[0] not in hw_only_skip]
         helper.load_params(params)
 
         # RC setup
@@ -850,11 +851,18 @@ def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: f
             helper.set_param("GF_MAX_HOR_DIST", 60.0, 9, verify=True)
             helper.set_param("GF_ACTION", 3, 6, verify=True)
         elif mode == "geofence_inflight":
-            # Start with wide GF_MAX_HOR_DIST=220m so PX4 accepts DO_REPOSITION to N=+90m
+            # Start with wide GF_MAX_HOR_DIST=240m so PX4 accepts DO_REPOSITION to N=+90m
             # and physically flies northward; once airborne and moving north (N>=10m),
             # tighten GF_MAX_HOR_DIST=60.0m so PX4 hits a REAL in-flight fence crossing at 5 m/s.
-            helper.set_param("GF_MAX_HOR_DIST", 220.0, 9, verify=True)
+            helper.set_param("GF_MAX_HOR_DIST", 240.0, 9, verify=True)
             helper.set_param("GF_ACTION", 3, 6, verify=True)
+        elif mode == "geofence_mission":
+            # Start with GF_MAX_HOR_DIST=240m so pre-arm accepts the scale=1.0 mission (max WP 203.65m);
+            # tighten to 130.0m after takeoff so WP1 (dist=144.89m) lies just 14.89m outside the fence.
+            helper.set_param("GF_MAX_HOR_DIST", 240.0, 9, verify=True)
+            helper.set_param("GF_ACTION", 3, 6, verify=True)
+            helper.set_param("COM_FAIL_ACT_T", float(fail_act_t), 9, verify=True)
+            result["com_fail_act_t_s"] = float(fail_act_t)
 
         if mode == "geofence_breach":
             breach_lat, breach_lon = local_ne_to_latlon(320.0, 0.0, hlat, hlon)
@@ -958,10 +966,16 @@ def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: f
                 elif mode == "geofence_inflight":
                     injected = True
                     injection_t = round(time.monotonic() - helper.t0, 1)
-                    # Command reposition to 90 m North (inside wide 220m fence & scale=1.0 polygon so PX4 flies north toward the 60m test fence)
+                    # Command reposition to 90 m North (inside wide 240m fence & scale=1.0 polygon so PX4 flies north toward the 60m test fence)
                     target_lat, target_lon = local_ne_to_latlon(90.0, 0.0, hlat, hlon)
                     helper.send_do_reposition(target_lat, target_lon, halt + 25.0)
                     print(f"  >>> SENT DO_REPOSITION to N=+90.0 m (30 m past target GF_MAX_HOR_DIST=60m) at t={elapsed:.1f}s", flush=True)
+                elif mode == "geofence_mission":
+                    injected = True
+                    fence_tightened = True
+                    injection_t = round(time.monotonic() - helper.t0, 1)
+                    helper.set_param("GF_MAX_HOR_DIST", 130.0, 9, verify=True)
+                    print(f"  >>> TIGHTENED GF_MAX_HOR_DIST=130.0 m during AUTO.MISSION at t={elapsed:.1f}s (COM_FAIL_ACT_T={fail_act_t}s; WP1 at 144.89m)", flush=True)
                 elif mode == "low_battery":
                     injected = True
                     injection_t = round(time.monotonic() - helper.t0, 1)
@@ -1108,7 +1122,7 @@ def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: f
                 "max_horiz_dist_m": max_h,
                 "dist_past_fence_m": dist_past_gf,
                 "within_10m_margin": within_10m,
-                "finding": "PX4 detected breach at N=61.07m (+1.07m) and entered a 5s Hold failsafe warning, but kept flying the active DO_REPOSITION at 5 m/s during Hold until AUTO.RTL started at N=85.14m (peak 89.92m, +29.92m past fence).",
+                "finding": "DO_REPOSITION already runs in Hold (AUTO.LOITER), so the failsafe's 5s Hold delay (COM_FAIL_ACT_T=5.0s) cannot brake it. PX4 detected the breach at ~61m (+1m) and emitted the breach statustext, but kept flying DO_REPOSITION at 5 m/s until AUTO.RTL started at ~85m (peak ~89.9m, ~+30m past fence).",
                 "note": "In a prior run with GF_MAX_HOR_DIST=60m already active, PX4 rejected DO_REPOSITION upfront ('Reposition is outside geofence').",
             }
             if injected and fence_tightened and t_rtl is not None and has_gf_msg and gf_breached_ulg and within_10m:
@@ -1116,6 +1130,35 @@ def run_case(name: str, scale: float = 0.15, wind_mps: float = 0.0, timeout_s: f
                 result["reason"] = f"In-flight crossing of 60m fence triggered AUTO.RTL at {t_rtl}s, max dist={max_h}m ({dist_past_gf}m past 60m fence, <=10m margin)"
             else:
                 result["reason"] = f"Checks failed: {result['geofence_checks']}"
+
+        elif mode == "geofence_mission":
+            t_rtl = mode_time_before(snap["mode_history"], "AUTO.RTL", after_t=injection_t or 0.0)
+            t_hold = mode_time_before(snap["mode_history"], "AUTO.LOITER", after_t=injection_t or 0.0)
+            has_gf_msg = any("geofence" in s.lower() for s in all_msgs)
+            gf_breached_ulg = (1 in [v for _, v in fs_tr.get("geofence_breached", [])])
+            max_h = float(ulg_info.get("max_horiz_dist_m")) if ulg_info.get("max_horiz_dist_m") is not None else float(snap["max_dist_home_m"]) if snap["max_dist_home_m"] is not None else None
+            overshoot_m = round(max_h - 130.0, 2) if max_h is not None else None
+            within_10m = bool(overshoot_m is not None and overshoot_m <= 10.0)
+            result["geofence_checks"] = {
+                "com_fail_act_t_s": float(fail_act_t),
+                "hold_t_after_tighten": t_hold,
+                "rtl_t_after_tighten": t_rtl,
+                "gf_msg_captured": bool(has_gf_msg),
+                "gf_breached_in_ulg": bool(gf_breached_ulg),
+                "gf_max_hor_dist_m": 130.0,
+                "wp1_dist_m": 144.89,
+                "max_horiz_dist_m": max_h,
+                "overshoot_past_fence_m": overshoot_m,
+                "within_10m_margin": within_10m,
+            }
+            if injected and t_rtl is not None and has_gf_msg and gf_breached_ulg and within_10m and not snap["armed"]:
+                result["passed"] = True
+                result["reason"] = (
+                    f"AUTO.MISSION crossed 130m fence (COM_FAIL_ACT_T={fail_act_t}s): "
+                    f"Hold at {t_hold}s, AUTO.RTL at {t_rtl}s, max dist={max_h}m (+{overshoot_m}m overshoot, <=10m margin), landed home"
+                )
+            else:
+                result["reason"] = f"Checks failed: {result['geofence_checks']}, armed={snap['armed']}"
 
         elif mode == "low_battery":
             # Use ULog failsafe_flags.battery_warning (1=Low, 2=Crit, 3=Emerg) for exact ground-truth first-crossing times
@@ -1187,6 +1230,8 @@ def main() -> int:
         {"name": "4_gcs_loss_mid_mission", "mode": "gcs_loss", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 200.0},
         {"name": "5_geofence_breach", "mode": "geofence_breach", "scale": 0.15, "wind_mps": 0.0, "timeout_s": 120.0},
         {"name": "5b_geofence_inflight", "mode": "geofence_inflight", "scale": 1.0, "wind_mps": 0.0, "timeout_s": 200.0},
+        {"name": "5c_geofence_mission_5s", "mode": "geofence_mission", "scale": 1.0, "wind_mps": 0.0, "timeout_s": 200.0, "fail_act_t": 5.0},
+        {"name": "5c_geofence_mission_2s", "mode": "geofence_mission", "scale": 1.0, "wind_mps": 0.0, "timeout_s": 200.0, "fail_act_t": 2.0},
         {"name": "6_low_battery_mid_mission", "mode": "low_battery", "scale": 1.0, "wind_mps": 0.0, "timeout_s": 360.0},
         {"name": "7_wind_5mps", "mode": "mission", "scale": 0.15, "wind_mps": 5.0, "timeout_s": 260.0},
         {"name": "8_wind_8mps", "mode": "mission", "scale": 0.15, "wind_mps": 8.0, "timeout_s": 300.0},

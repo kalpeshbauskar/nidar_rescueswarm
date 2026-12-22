@@ -1,6 +1,6 @@
 {
-  "total": 9,
-  "passed": 8,
+  "total": 11,
+  "passed": 10,
   "failed": 1,
   "results": [
     {
@@ -203,7 +203,7 @@
       "wind_mps": 0.0,
       "passed": true,
       "reason": "Completed mission (11 seqs), landed 0.08m from home, zero sync timeout, zero geofence breach",
-      "rtf_initial": 1.0,
+      "rtf_initial": 0.999,
       "plan_metrics": {
         "waypoint_count": 10,
         "total_path_length_m": 1916.53,
@@ -218,14 +218,14 @@
       "telemetry": {
         "armed": false,
         "mode": "AUTO.LOITER",
-        "rel_alt_m": -0.09,
-        "north_m": -0.06,
-        "max_north_m": 144.36,
+        "rel_alt_m": 0.01,
+        "north_m": -0.01,
+        "max_north_m": 144.31,
         "dist_home_m": 0.08,
-        "max_rel_alt_m": 30.04,
-        "max_dist_home_m": 203.42,
-        "batt_pct": 86,
-        "batt_v": 23.84,
+        "max_rel_alt_m": 30.01,
+        "max_dist_home_m": 203.4,
+        "batt_pct": 88,
+        "batt_v": 23.89,
         "mission_seq": 12,
         "reached_seqs": [
           1,
@@ -242,71 +242,76 @@
         ],
         "mode_history": [
           [
-            0.4,
+            0.8,
             "AUTO.LOITER"
           ],
           [
-            5.4,
+            5.8,
             "AUTO.MISSION"
           ],
           [
-            369.4,
+            368.8,
+            "AUTO.LOITER"
+          ],
+          [
+            369.8,
             "AUTO.RTL"
           ],
           [
-            507.4,
+            449.8,
             "AUTO.LOITER"
           ]
         ],
         "statustexts": [
-          "[3.7s] Geofence violation for waypoint 3",
-          "[5.5s] Armed by external command",
-          "[5.6s] Executing Mission",
-          "[5.6s] Climb to 25.0 meters above home",
-          "[7.2s] Takeoff detected",
-          "[368.7s] Mission finished, loitering",
-          "[368.7s] Returning to launch",
-          "[368.8s] RTL: start return at 31 m (30 m above destination)",
-          "[368.8s] RTL: avoiding geofence",
-          "[470.3s] RTL: land at destination",
-          "[505.0s] Landing detected",
-          "[507.0s] Disarmed by landing"
+          "[0.0s] [logger] ./fs/log/2026-12-22/06_20_57.ulg",
+          "[4.9s] RTL destination breaches geofence, will fly directly",
+          "[5.7s] Armed by external command",
+          "[5.7s] Executing Mission",
+          "[5.8s] Climb to 25.0 meters above home",
+          "[7.3s] Takeoff detected",
+          "[368.8s] Mission finished, loitering",
+          "[368.8s] Returning to launch",
+          "[368.9s] RTL: start return at 31 m (30 m above destination)",
+          "[368.9s] RTL: no geofence avoidance path; flying directly",
+          "[412.9s] RTL: land at destination",
+          "[447.4s] Landing detected",
+          "[449.5s] Disarmed by landing",
+          "[449.7s] Preflight Fail: no heading reference"
         ]
       },
-      "elapsed_flight_s": 500.9,
-      "total_wall_s": 522.2,
-      "rtf_flight": 1.0,
+      "elapsed_flight_s": 443.3,
+      "total_wall_s": 464.3,
+      "rtf_flight": 0.999,
       "ulg": {
-        "ulg_file": "simulation/dual/runtime_phase1/fs/log/2026-12-22/05_28_44.ulg",
+        "ulg_file": "simulation/dual/runtime_phase1/fs/log/2026-12-22/06_20_57.ulg",
         "messages": [
           "[0.0s] [logger] Max log file size: 1024 MiB",
           "[0.0s] [logger] Start file log (type: full)",
-          "[0.0s] [logger] [logger] ./fs/log/2026-12-22/05_28_44.ulg",
-          "[0.0s] [logger] Opened full log file: ./fs/log/2026-12-22/05_28_44.ulg",
+          "[0.0s] [logger] [logger] ./fs/log/2026-12-22/06_20_57.ulg",
+          "[0.0s] [logger] Opened full log file: ./fs/log/2026-12-22/06_20_57.ulg",
           "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
           "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
           "[0.0s] [px4] Startup script returned successfully",
-          "[0.2s] [tone_alarm] home set",
-          "[1.3s] [tone_alarm] notify positive",
+          "[0.1s] [tone_alarm] home set",
           "[2.4s] [commander] \u001b[32mReady for takeoff!\u001b[0m",
-          "[5.3s] [mavlink] partner IP: 127.0.0.1",
-          "[9.1s] [navigator] Geofence violation for waypoint 3",
-          "[9.1s] [navigator] mission check failed",
-          "[9.1s] [tone_alarm] notify negative",
-          "[10.9s] [commander] Armed by external command",
-          "[10.9s] [tone_alarm] arming warning",
-          "[10.9s] [navigator] Executing Mission",
-          "[10.9s] [navigator] Climb to 25.0 meters above home",
-          "[12.5s] [commander] Takeoff detected",
-          "[374.0s] [navigator] Mission finished, loitering",
-          "[374.0s] [commander] Returning to launch",
-          "[374.0s] [navigator] RTL: start return at 31 m (30 m above destination)",
-          "[374.0s] [navigator] RTL: avoiding geofence",
-          "[475.7s] [navigator] RTL: land at destination",
-          "[510.4s] [commander] Landing detected",
-          "[512.4s] [commander] Disarmed by landing",
-          "[512.4s] [tone_alarm] notify neutral",
-          "[512.4s] [vehicle_magnetometer] 0 (197388) EST:0 offset: [0.000, 0.000, 0.000]->[-0.000, 0.007, 0.012] (full [-0.000, 0.010, 0.408])"
+          "[4.9s] [mavlink] partner IP: 127.0.0.1",
+          "[8.8s] [tone_alarm] notify positive",
+          "[9.8s] [navigator] RTL destination breaches geofence, will fly directly",
+          "[10.6s] [commander] Armed by external command",
+          "[10.6s] [tone_alarm] arming warning",
+          "[10.6s] [navigator] Executing Mission",
+          "[10.6s] [navigator] Climb to 25.0 meters above home",
+          "[12.2s] [commander] Takeoff detected",
+          "[373.7s] [navigator] Mission finished, loitering",
+          "[373.7s] [commander] Returning to launch",
+          "[373.8s] [navigator] RTL: start return at 31 m (30 m above destination)",
+          "[373.8s] [navigator] RTL: no geofence avoidance path; flying directly",
+          "[417.8s] [navigator] RTL: land at destination",
+          "[452.4s] [commander] Landing detected",
+          "[454.4s] [commander] Disarmed by landing",
+          "[454.4s] [tone_alarm] notify neutral",
+          "[454.4s] [vehicle_magnetometer] 0 (197388) EST:0 offset: [0.000, 0.000, 0.000]->[-0.002, 0.007, 0.010] (full [-0.003, 0.009, 0.401])",
+          "[454.6s] [health_and_arming_checks] Preflight Fail: no heading reference"
         ],
         "failsafe_transitions": {
           "manual_control_signal_lost": [
@@ -321,7 +326,7 @@
               1
             ],
             [
-              5.4,
+              5.0,
               0
             ]
           ],
@@ -347,43 +352,43 @@
             "armed": false
           },
           {
-            "t": 10.6,
+            "t": 10.3,
             "nav_state": "AUTO.MISSION",
             "user_intent": "AUTO.MISSION",
             "failsafe": false,
             "armed": false
           },
           {
-            "t": 10.9,
+            "t": 10.6,
             "nav_state": "AUTO.MISSION",
             "user_intent": "AUTO.MISSION",
             "failsafe": false,
             "armed": true
           },
           {
-            "t": 374.0,
+            "t": 373.7,
             "nav_state": "AUTO.LOITER",
             "user_intent": "AUTO.LOITER",
             "failsafe": false,
             "armed": true
           },
           {
-            "t": 374.0,
+            "t": 373.8,
             "nav_state": "AUTO.RTL",
             "user_intent": "AUTO.RTL",
             "failsafe": false,
             "armed": true
           },
           {
-            "t": 512.4,
+            "t": 454.4,
             "nav_state": "AUTO.LOITER",
             "user_intent": "AUTO.LOITER",
             "failsafe": false,
             "armed": false
           }
         ],
-        "max_north_m": 144.36,
-        "max_horiz_dist_m": 203.42
+        "max_north_m": 144.32,
+        "max_horiz_dist_m": 203.38
       },
       "mission_sync_timeout": false
     },
@@ -966,7 +971,7 @@
       "scale": 1.0,
       "wind_mps": 0.0,
       "passed": false,
-      "reason": "Checks failed: {'fence_tightened_midflight': True, 'rtl_t_after_reposition': 40.8, 'gf_msg_captured': True, 'gf_breached_in_ulg': True, 'gf_max_hor_dist_m': 60.0, 'max_north_m': 89.99, 'max_horiz_dist_m': 89.99, 'dist_past_fence_m': 29.99, 'within_10m_margin': False, 'finding': 'PX4 detected breach at N=61.07m (+1.07m) and entered a 5s Hold failsafe warning, but kept flying the active DO_REPOSITION at 5 m/s during Hold until AUTO.RTL started at N=85.14m (peak 89.92m, +29.92m past fence).', 'note': \"In a prior run with GF_MAX_HOR_DIST=60m already active, PX4 rejected DO_REPOSITION upfront ('Reposition is outside geofence').\"}",
+      "reason": "Checks failed: {'fence_tightened_midflight': True, 'rtl_t_after_reposition': 40.9, 'gf_msg_captured': True, 'gf_breached_in_ulg': True, 'gf_max_hor_dist_m': 60.0, 'max_north_m': 89.96, 'max_horiz_dist_m': 89.96, 'dist_past_fence_m': 29.96, 'within_10m_margin': False, 'finding': \"DO_REPOSITION already runs in Hold (AUTO.LOITER), so the failsafe's 5s Hold delay (COM_FAIL_ACT_T=5.0s) cannot brake it. PX4 detected the breach at ~61m (+1m) and emitted the breach statustext, but kept flying DO_REPOSITION at 5 m/s until AUTO.RTL started at ~85m (peak ~89.9m, ~+30m past fence).\", 'note': \"In a prior run with GF_MAX_HOR_DIST=60m already active, PX4 rejected DO_REPOSITION upfront ('Reposition is outside geofence').\"}",
       "rtf_initial": 1.0,
       "plan_metrics": {
         "waypoint_count": 10,
@@ -982,16 +987,436 @@
       "telemetry": {
         "armed": false,
         "mode": "AUTO.LOITER",
-        "rel_alt_m": 0.08,
-        "north_m": -0.02,
-        "max_north_m": 90.01,
+        "rel_alt_m": 0.02,
+        "north_m": 0.0,
+        "max_north_m": 89.98,
         "dist_home_m": 0.02,
-        "max_rel_alt_m": 30.02,
-        "max_dist_home_m": 90.01,
+        "max_rel_alt_m": 30.04,
+        "max_dist_home_m": 89.98,
         "batt_pct": 98,
-        "batt_v": 24.3,
+        "batt_v": 24.21,
         "mission_seq": 0,
         "reached_seqs": [],
+        "mode_history": [
+          [
+            0.9,
+            "AUTO.LOITER"
+          ],
+          [
+            5.9,
+            "AUTO.MISSION"
+          ],
+          [
+            21.9,
+            "AUTO.LOITER"
+          ],
+          [
+            40.9,
+            "AUTO.RTL"
+          ],
+          [
+            99.9,
+            "AUTO.LOITER"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-22/06_28_46.ulg",
+          "[5.7s] Armed by external command",
+          "[5.8s] Executing Mission",
+          "[5.8s] Climb to 25.0 meters above home",
+          "[7.3s] Takeoff detected",
+          "[35.6s] Geofence: exceeding maximum distance to Home",
+          "[35.6s] Failsafe activated: entering Hold for 5 seconds",
+          "[40.6s] Failsafe activated",
+          "[40.6s] RTL: start return at 31 m (30 m above destination)",
+          "[40.7s] RTL: avoiding geofence",
+          "[62.6s] RTL: land at destination",
+          "[97.2s] Landing detected",
+          "[99.2s] Disarmed by landing"
+        ]
+      },
+      "elapsed_flight_s": 93.3,
+      "total_wall_s": 114.3,
+      "rtf_flight": 1.0,
+      "ulg": {
+        "ulg_file": "simulation/dual/runtime_phase1/fs/log/2026-12-22/06_28_46.ulg",
+        "messages": [
+          "[0.0s] [logger] Max log file size: 1024 MiB",
+          "[0.0s] [logger] Start file log (type: full)",
+          "[0.0s] [logger] [logger] ./fs/log/2026-12-22/06_28_46.ulg",
+          "[0.0s] [logger] Opened full log file: ./fs/log/2026-12-22/06_28_46.ulg",
+          "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
+          "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
+          "[0.0s] [px4] Startup script returned successfully",
+          "[0.2s] [tone_alarm] home set",
+          "[2.4s] [commander] \u001b[32mReady for takeoff!\u001b[0m",
+          "[4.9s] [mavlink] partner IP: 127.0.0.1",
+          "[8.8s] [tone_alarm] notify positive",
+          "[10.6s] [commander] Armed by external command",
+          "[10.6s] [tone_alarm] arming warning",
+          "[10.6s] [navigator] Executing Mission",
+          "[10.6s] [navigator] Climb to 25.0 meters above home",
+          "[12.2s] [commander] Takeoff detected",
+          "[40.5s] [health_and_arming_checks] Geofence: exceeding maximum distance to Home",
+          "[40.5s] [failsafe] Failsafe activated: entering Hold for 5 seconds",
+          "[40.5s] [tone_alarm] battery warning (fast)",
+          "[45.5s] [failsafe] Failsafe activated",
+          "[45.5s] [navigator] RTL: start return at 31 m (30 m above destination)",
+          "[45.5s] [navigator] RTL: avoiding geofence",
+          "[67.5s] [navigator] RTL: land at destination",
+          "[102.1s] [commander] Landing detected",
+          "[104.1s] [commander] Disarmed by landing",
+          "[104.1s] [tone_alarm] notify neutral"
+        ],
+        "failsafe_transitions": {
+          "manual_control_signal_lost": [
+            [
+              -0.4,
+              1
+            ]
+          ],
+          "gcs_connection_lost": [
+            [
+              -0.4,
+              1
+            ],
+            [
+              4.9,
+              0
+            ]
+          ],
+          "geofence_breached": [
+            [
+              -0.4,
+              0
+            ],
+            [
+              40.5,
+              1
+            ],
+            [
+              57.6,
+              0
+            ]
+          ],
+          "battery_warning": [
+            [
+              -0.4,
+              0
+            ]
+          ]
+        },
+        "nav_state_transitions": [
+          {
+            "t": -0.2,
+            "nav_state": "AUTO.LOITER",
+            "user_intent": "AUTO.LOITER",
+            "failsafe": false,
+            "armed": false
+          },
+          {
+            "t": 10.3,
+            "nav_state": "AUTO.MISSION",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": false,
+            "armed": false
+          },
+          {
+            "t": 10.6,
+            "nav_state": "AUTO.MISSION",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": false,
+            "armed": true
+          },
+          {
+            "t": 26.6,
+            "nav_state": "AUTO.LOITER",
+            "user_intent": "AUTO.LOITER",
+            "failsafe": false,
+            "armed": true
+          },
+          {
+            "t": 40.5,
+            "nav_state": "AUTO.LOITER",
+            "user_intent": "AUTO.LOITER",
+            "failsafe": true,
+            "armed": true
+          },
+          {
+            "t": 45.5,
+            "nav_state": "AUTO.RTL",
+            "user_intent": "AUTO.LOITER",
+            "failsafe": true,
+            "armed": true
+          },
+          {
+            "t": 104.1,
+            "nav_state": "AUTO.LOITER",
+            "user_intent": "AUTO.LOITER",
+            "failsafe": false,
+            "armed": false
+          }
+        ],
+        "max_north_m": 89.96,
+        "max_horiz_dist_m": 89.96
+      },
+      "mission_sync_timeout": false,
+      "geofence_checks": {
+        "fence_tightened_midflight": true,
+        "rtl_t_after_reposition": 40.9,
+        "gf_msg_captured": true,
+        "gf_breached_in_ulg": true,
+        "gf_max_hor_dist_m": 60.0,
+        "max_north_m": 89.96,
+        "max_horiz_dist_m": 89.96,
+        "dist_past_fence_m": 29.96,
+        "within_10m_margin": false,
+        "finding": "DO_REPOSITION already runs in Hold (AUTO.LOITER), so the failsafe's 5s Hold delay (COM_FAIL_ACT_T=5.0s) cannot brake it. PX4 detected the breach at ~61m (+1m) and emitted the breach statustext, but kept flying DO_REPOSITION at 5 m/s until AUTO.RTL started at ~85m (peak ~89.9m, ~+30m past fence).",
+        "note": "In a prior run with GF_MAX_HOR_DIST=60m already active, PX4 rejected DO_REPOSITION upfront ('Reposition is outside geofence')."
+      }
+    },
+    {
+      "case": "5c_geofence_mission_5s",
+      "mode": "geofence_mission",
+      "scale": 1.0,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "AUTO.MISSION crossed 130m fence (COM_FAIL_ACT_T=5.0s): Hold at 56.9s, AUTO.RTL at 61.9s, max dist=139.61m (+9.61m overshoot, <=10m margin), landed home",
+      "rtf_initial": 1.0,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 1916.53,
+        "estimated_time_sec": 425.0
+      },
+      "com_fail_act_t_s": 5.0,
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices, sent 4)",
+      "fence_north_bounds_m": [
+        -164.0,
+        164.0
+      ],
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.MISSION",
+        "rel_alt_m": -0.03,
+        "north_m": 0.02,
+        "max_north_m": 0.07,
+        "dist_home_m": 0.06,
+        "max_rel_alt_m": 30.02,
+        "max_dist_home_m": 139.62,
+        "batt_pct": 97,
+        "batt_v": 24.19,
+        "mission_seq": 2,
+        "reached_seqs": [
+          1
+        ],
+        "mode_history": [
+          [
+            0.9,
+            "AUTO.LOITER"
+          ],
+          [
+            5.9,
+            "AUTO.MISSION"
+          ],
+          [
+            56.9,
+            "AUTO.LOITER"
+          ],
+          [
+            61.9,
+            "AUTO.RTL"
+          ],
+          [
+            129.9,
+            "AUTO.MISSION"
+          ]
+        ],
+        "statustexts": [
+          "[0.0s] [logger] ./fs/log/2026-12-22/06_30_44.ulg",
+          "[4.9s] RTL destination breaches geofence, will fly directly",
+          "[5.8s] Armed by external command",
+          "[5.8s] Executing Mission",
+          "[5.9s] Climb to 25.0 meters above home",
+          "[7.4s] Takeoff detected",
+          "[55.9s] Geofence: exceeding maximum distance to Home",
+          "[56.0s] Failsafe activated: entering Hold for 5 seconds",
+          "[60.9s] Failsafe activated",
+          "[61.0s] RTL: start return at 31 m (30 m above destination)",
+          "[61.0s] RTL: no geofence avoidance path; flying directly",
+          "[92.3s] RTL: land at destination",
+          "[126.9s] Landing detected",
+          "[128.9s] Disarmed by landing"
+        ]
+      },
+      "elapsed_flight_s": 123.1,
+      "total_wall_s": 144.2,
+      "rtf_flight": 1.0,
+      "ulg": {
+        "ulg_file": "simulation/dual/runtime_phase1/fs/log/2026-12-22/06_30_44.ulg",
+        "messages": [
+          "[0.0s] [logger] Max log file size: 1024 MiB",
+          "[0.0s] [logger] Start file log (type: full)",
+          "[0.0s] [logger] [logger] ./fs/log/2026-12-22/06_30_44.ulg",
+          "[0.0s] [logger] Opened full log file: ./fs/log/2026-12-22/06_30_44.ulg",
+          "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
+          "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
+          "[0.0s] [px4] Startup script returned successfully",
+          "[0.2s] [tone_alarm] home set",
+          "[2.4s] [commander] \u001b[32mReady for takeoff!\u001b[0m",
+          "[4.9s] [mavlink] partner IP: 127.0.0.1",
+          "[8.9s] [tone_alarm] notify positive",
+          "[9.7s] [navigator] RTL destination breaches geofence, will fly directly",
+          "[10.7s] [commander] Armed by external command",
+          "[10.7s] [tone_alarm] arming warning",
+          "[10.7s] [navigator] Executing Mission",
+          "[10.7s] [navigator] Climb to 25.0 meters above home",
+          "[12.3s] [commander] Takeoff detected",
+          "[60.8s] [health_and_arming_checks] Geofence: exceeding maximum distance to Home",
+          "[60.8s] [failsafe] Failsafe activated: entering Hold for 5 seconds",
+          "[60.8s] [tone_alarm] battery warning (fast)",
+          "[65.8s] [failsafe] Failsafe activated",
+          "[65.8s] [navigator] RTL: start return at 31 m (30 m above destination)",
+          "[65.8s] [navigator] RTL: no geofence avoidance path; flying directly",
+          "[97.2s] [navigator] RTL: land at destination",
+          "[131.8s] [commander] Landing detected",
+          "[133.8s] [commander] Disarmed by landing",
+          "[133.8s] [tone_alarm] notify neutral"
+        ],
+        "failsafe_transitions": {
+          "manual_control_signal_lost": [
+            [
+              -0.4,
+              1
+            ]
+          ],
+          "gcs_connection_lost": [
+            [
+              -0.4,
+              1
+            ],
+            [
+              4.9,
+              0
+            ]
+          ],
+          "geofence_breached": [
+            [
+              -0.4,
+              0
+            ],
+            [
+              60.8,
+              1
+            ],
+            [
+              73.4,
+              0
+            ]
+          ],
+          "battery_warning": [
+            [
+              -0.4,
+              0
+            ]
+          ]
+        },
+        "nav_state_transitions": [
+          {
+            "t": -0.3,
+            "nav_state": "AUTO.LOITER",
+            "user_intent": "AUTO.LOITER",
+            "failsafe": false,
+            "armed": false
+          },
+          {
+            "t": 10.4,
+            "nav_state": "AUTO.MISSION",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": false,
+            "armed": false
+          },
+          {
+            "t": 10.7,
+            "nav_state": "AUTO.MISSION",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": false,
+            "armed": true
+          },
+          {
+            "t": 60.8,
+            "nav_state": "AUTO.LOITER",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": true,
+            "armed": true
+          },
+          {
+            "t": 65.8,
+            "nav_state": "AUTO.RTL",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": true,
+            "armed": true
+          },
+          {
+            "t": 133.8,
+            "nav_state": "AUTO.MISSION",
+            "user_intent": "AUTO.MISSION",
+            "failsafe": false,
+            "armed": false
+          }
+        ],
+        "max_north_m": 0.07,
+        "max_horiz_dist_m": 139.61
+      },
+      "mission_sync_timeout": false,
+      "geofence_checks": {
+        "com_fail_act_t_s": 5.0,
+        "hold_t_after_tighten": 56.9,
+        "rtl_t_after_tighten": 61.9,
+        "gf_msg_captured": true,
+        "gf_breached_in_ulg": true,
+        "gf_max_hor_dist_m": 130.0,
+        "wp1_dist_m": 144.89,
+        "max_horiz_dist_m": 139.61,
+        "overshoot_past_fence_m": 9.61,
+        "within_10m_margin": true
+      }
+    },
+    {
+      "case": "5c_geofence_mission_2s",
+      "mode": "geofence_mission",
+      "scale": 1.0,
+      "wind_mps": 0.0,
+      "passed": true,
+      "reason": "AUTO.MISSION crossed 130m fence (COM_FAIL_ACT_T=2.0s): Hold at 56.8s, AUTO.RTL at 58.8s, max dist=139.87m (+9.87m overshoot, <=10m margin), landed home",
+      "rtf_initial": 1.0,
+      "plan_metrics": {
+        "waypoint_count": 10,
+        "total_path_length_m": 1916.53,
+        "estimated_time_sec": 425.0
+      },
+      "com_fail_act_t_s": 2.0,
+      "mission_upload": "Accepted 13 items (sent 13)",
+      "fence_upload": "Fence accepted (4 vertices, sent 4)",
+      "fence_north_bounds_m": [
+        -164.0,
+        164.0
+      ],
+      "telemetry": {
+        "armed": false,
+        "mode": "AUTO.MISSION",
+        "rel_alt_m": 0.07,
+        "north_m": -0.07,
+        "max_north_m": 0.07,
+        "dist_home_m": 0.07,
+        "max_rel_alt_m": 30.01,
+        "max_dist_home_m": 139.81,
+        "batt_pct": 97,
+        "batt_v": 24.3,
+        "mission_seq": 2,
+        "reached_seqs": [
+          1
+        ],
         "mode_history": [
           [
             0.8,
@@ -1002,68 +1427,64 @@
             "AUTO.MISSION"
           ],
           [
-            21.8,
+            56.8,
             "AUTO.LOITER"
           ],
           [
-            40.8,
+            58.8,
             "AUTO.RTL"
           ],
           [
-            98.8,
-            "AUTO.LOITER"
+            126.8,
+            "AUTO.MISSION"
           ]
         ],
         "statustexts": [
-          "[0.0s] [logger] ./fs/log/2026-12-22/06_07_15.ulg",
-          "[4.9s] RTL destination breaches geofence, will fly directly",
-          "[5.7s] Armed by external command",
-          "[5.8s] Executing Mission",
-          "[5.8s] Climb to 25.0 meters above home",
-          "[7.4s] Takeoff detected",
-          "[35.6s] Geofence: exceeding maximum distance to Home",
-          "[35.6s] Failsafe activated: entering Hold for 5 seconds",
-          "[40.6s] Failsafe activated",
-          "[40.7s] RTL: start return at 31 m (30 m above destination)",
-          "[40.7s] RTL: no geofence avoidance path; flying directly",
-          "[62.2s] RTL: land at destination",
-          "[96.7s] Landing detected",
-          "[98.7s] Disarmed by landing"
+          "[0.0s] [logger] ./fs/log/2026-12-22/06_36_31.ulg",
+          "[5.8s] Armed by external command",
+          "[5.9s] Executing Mission",
+          "[5.9s] Climb to 25.0 meters above home",
+          "[7.5s] Takeoff detected",
+          "[56.0s] Geofence: exceeding maximum distance to Home",
+          "[56.0s] Failsafe activated: entering Hold for 2 seconds",
+          "[58.0s] Failsafe activated",
+          "[58.1s] RTL: start return at 31 m (30 m above destination)",
+          "[89.5s] RTL: land at destination",
+          "[124.0s] Landing detected",
+          "[126.0s] Disarmed by landing"
         ]
       },
-      "elapsed_flight_s": 92.1,
-      "total_wall_s": 113.1,
+      "elapsed_flight_s": 120.1,
+      "total_wall_s": 141.3,
       "rtf_flight": 1.0,
       "ulg": {
-        "ulg_file": "simulation/dual/runtime_phase1/fs/log/2026-12-22/06_07_15.ulg",
+        "ulg_file": "simulation/dual/runtime_phase1/fs/log/2026-12-22/06_36_31.ulg",
         "messages": [
           "[0.0s] [logger] Max log file size: 1024 MiB",
           "[0.0s] [logger] Start file log (type: full)",
-          "[0.0s] [logger] [logger] ./fs/log/2026-12-22/06_07_15.ulg",
-          "[0.0s] [logger] Opened full log file: ./fs/log/2026-12-22/06_07_15.ulg",
+          "[0.0s] [logger] [logger] ./fs/log/2026-12-22/06_36_31.ulg",
+          "[0.0s] [logger] Opened full log file: ./fs/log/2026-12-22/06_36_31.ulg",
           "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
           "[0.0s] [mavlink] MAVLink only on localhost (set param MAV_{i}_BROADCAST = 1 to enable network)",
           "[0.0s] [px4] Startup script returned successfully",
           "[0.2s] [tone_alarm] home set",
           "[2.4s] [commander] \u001b[32mReady for takeoff!\u001b[0m",
-          "[5.0s] [mavlink] partner IP: 127.0.0.1",
-          "[8.9s] [tone_alarm] notify positive",
-          "[9.8s] [navigator] RTL destination breaches geofence, will fly directly",
-          "[10.7s] [commander] Armed by external command",
-          "[10.7s] [tone_alarm] arming warning",
-          "[10.7s] [navigator] Executing Mission",
-          "[10.7s] [navigator] Climb to 25.0 meters above home",
-          "[12.3s] [commander] Takeoff detected",
-          "[40.6s] [health_and_arming_checks] Geofence: exceeding maximum distance to Home",
-          "[40.6s] [failsafe] Failsafe activated: entering Hold for 5 seconds",
-          "[40.6s] [tone_alarm] battery warning (fast)",
-          "[45.6s] [failsafe] Failsafe activated",
-          "[45.6s] [navigator] RTL: start return at 31 m (30 m above destination)",
-          "[45.6s] [navigator] RTL: no geofence avoidance path; flying directly",
-          "[67.2s] [navigator] RTL: land at destination",
-          "[101.7s] [commander] Landing detected",
-          "[103.7s] [commander] Disarmed by landing",
-          "[103.7s] [tone_alarm] notify neutral"
+          "[4.9s] [mavlink] partner IP: 127.0.0.1",
+          "[9.0s] [tone_alarm] notify positive",
+          "[10.8s] [commander] Armed by external command",
+          "[10.8s] [tone_alarm] arming warning",
+          "[10.8s] [navigator] Executing Mission",
+          "[10.8s] [navigator] Climb to 25.0 meters above home",
+          "[12.4s] [commander] Takeoff detected",
+          "[60.9s] [health_and_arming_checks] Geofence: exceeding maximum distance to Home",
+          "[60.9s] [failsafe] Failsafe activated: entering Hold for 2 seconds",
+          "[60.9s] [tone_alarm] battery warning (fast)",
+          "[62.9s] [failsafe] Failsafe activated",
+          "[62.9s] [navigator] RTL: start return at 31 m (30 m above destination)",
+          "[94.4s] [navigator] RTL: land at destination",
+          "[128.9s] [commander] Landing detected",
+          "[131.0s] [commander] Disarmed by landing",
+          "[131.0s] [tone_alarm] notify neutral"
         ],
         "failsafe_transitions": {
           "manual_control_signal_lost": [
@@ -1088,11 +1509,11 @@
               0
             ],
             [
-              40.6,
+              60.9,
               1
             ],
             [
-              57.3,
+              70.5,
               0
             ]
           ],
@@ -1112,64 +1533,56 @@
             "armed": false
           },
           {
-            "t": 10.4,
+            "t": 10.5,
             "nav_state": "AUTO.MISSION",
             "user_intent": "AUTO.MISSION",
             "failsafe": false,
             "armed": false
           },
           {
-            "t": 10.7,
+            "t": 10.8,
             "nav_state": "AUTO.MISSION",
             "user_intent": "AUTO.MISSION",
             "failsafe": false,
             "armed": true
           },
           {
-            "t": 26.7,
+            "t": 60.9,
             "nav_state": "AUTO.LOITER",
-            "user_intent": "AUTO.LOITER",
-            "failsafe": false,
-            "armed": true
-          },
-          {
-            "t": 40.6,
-            "nav_state": "AUTO.LOITER",
-            "user_intent": "AUTO.LOITER",
+            "user_intent": "AUTO.MISSION",
             "failsafe": true,
             "armed": true
           },
           {
-            "t": 45.6,
+            "t": 62.9,
             "nav_state": "AUTO.RTL",
-            "user_intent": "AUTO.LOITER",
+            "user_intent": "AUTO.MISSION",
             "failsafe": true,
             "armed": true
           },
           {
-            "t": 103.7,
-            "nav_state": "AUTO.LOITER",
-            "user_intent": "AUTO.LOITER",
+            "t": 131.0,
+            "nav_state": "AUTO.MISSION",
+            "user_intent": "AUTO.MISSION",
             "failsafe": false,
             "armed": false
           }
         ],
-        "max_north_m": 89.99,
-        "max_horiz_dist_m": 89.99
+        "max_north_m": 0.03,
+        "max_horiz_dist_m": 139.87
       },
       "mission_sync_timeout": false,
       "geofence_checks": {
-        "fence_tightened_midflight": true,
-        "rtl_t_after_reposition": 40.8,
+        "com_fail_act_t_s": 2.0,
+        "hold_t_after_tighten": 56.8,
+        "rtl_t_after_tighten": 58.8,
         "gf_msg_captured": true,
         "gf_breached_in_ulg": true,
-        "gf_max_hor_dist_m": 60.0,
-        "max_north_m": 89.99,
-        "max_horiz_dist_m": 89.99,
-        "dist_past_fence_m": 29.99,
-        "within_10m_margin": false,
-        "finding": "PX4 detected breach at N=61.07m (+1.07m) and entered a 5s Hold failsafe warning, but kept flying the active DO_REPOSITION at 5 m/s during Hold until AUTO.RTL started at N=85.14m (peak 89.92m, +29.92m past fence).",
-        "note": "In a prior run with GF_MAX_HOR_DIST=60m already active, PX4 rejected DO_REPOSITION upfront ('Reposition is outside geofence')."
+        "gf_max_hor_dist_m": 130.0,
+        "wp1_dist_m": 144.89,
+        "max_horiz_dist_m": 139.87,
+        "overshoot_past_fence_m": 9.87,
+        "within_10m_margin": true
       }
     },
     {

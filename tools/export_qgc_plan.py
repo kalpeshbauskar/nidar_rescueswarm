@@ -157,6 +157,8 @@ def build_qgc_plan(
     ]
 
     horiz_total_m, pattern_only_m = compute_path_length_m(route_ne)
+    max_wp_dist_m = max((math.hypot(n, e) for n, e in route_ne), default=0.0)
+    min_gf_hor_dist_m = max_wp_dist_m + 30.0
     est_time_sec = estimate_flight_time_sec(horiz_total_m, speed_mps, alt_m)
     p1_summary = get_phase1_performance_summary()
     est_endurance_sec = float(p1_summary["hover_endurance_sec"])
@@ -205,6 +207,8 @@ def build_qgc_plan(
         "phase1_endurance_min": round(est_endurance_sec / 60.0, 2),
         "endurance_fraction_pct": round(endurance_pct, 1),
         "max_altitude_m": max_altitude_m,
+        "max_wp_dist_m": round(max_wp_dist_m, 2),
+        "min_gf_max_hor_dist_m": round(min_gf_hor_dist_m, 2),
         "fence_bounds_ne_m": (n_min, n_max, e_min, e_max),
     }
     return plan, metrics
@@ -242,6 +246,7 @@ def main() -> int:
     )
     print(f"Endurance usage  : {m['endurance_fraction_pct']:.1f}% (limit: {MAX_ENDURANCE_FRACTION*100:.0f}%)")
     print(f"Geofence max alt : {m['max_altitude_m']:.1f} m | margin: {FENCE_MARGIN_M:.1f} m")
+    print(f"Max WP dist home : {m['max_wp_dist_m']:.2f} m -> min GF_MAX_HOR_DIST (+30m margin): {m['min_gf_max_hor_dist_m']:.2f} m")
 
     if m["estimated_time_sec"] > MAX_ENDURANCE_FRACTION * m["phase1_endurance_sec"] and not args.force:
         print(
