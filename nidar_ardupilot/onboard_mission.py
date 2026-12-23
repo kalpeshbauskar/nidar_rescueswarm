@@ -55,6 +55,12 @@ class Onboard:
         self.targets = []
         self.last_frame = self.told_tilt = self.asked = 0
         self.told_wrong = False
+        self.frame_times = collections.deque(maxlen=60)
+        self.last_status_tx = self.last_surv_tx = 0
+        self.surv_tx_idx = 0
+        self.last_surv_snapshot = []
+        self.ever_landed = False
+        self.last_elapsed = 0
 
     # ---------------------------------------------------------- messages
     def say(self, text, sev=M.MAV_SEVERITY_INFO):
@@ -304,6 +310,7 @@ class Onboard:
     def on_detections(self, stamp, w, h, boxes):
         """boxes: list of (centre x, centre y, score) in pixels."""
         self.last_frame = time.time()
+        self.frame_times.append(self.last_frame)
         if self.state != 'SEARCH' or not boxes:
             return
         t = stamp - self.a.latency
@@ -422,14 +429,66 @@ class Onboard:
         self.say('delivery plan not used, returning', M.MAV_SEVERITY_ERROR)
         self.dirty = not self.upload(self.search_items())
 
+    # ---------------------------------------------------------- repeated status
+    def _send_nidar_raw(self, text):
+        with self.lock:
+            self.m.mav.statustext_send(M.MAV_SEVERITY_INFO, ('NIDAR ' + text)[:50].encode())
+
+    def _cam_fps(self):
+        now = time.time()
+        recent = [t for t in self.frame_times if now - t <= 5.0]
+        if not recent:
+            return 0.0
+        span = max(1.0, now - recent[0])
+        return len(recent) / span
+
+    def _survivor_snapshot(self):
+        if self.tracker is not None and self.plan is not None:
+            with self.lock:
+                rows = self.tracker.confirmed()
+            assigned = {t.get('id') for t in self.targets}
+            delivered = {t.get('id') for t in self.targets[:self.used]}
+            snap = []
+            for i, r in enumerate(rows):
+                sid = i + 1
+                if not self.mine((r['n'], r['e'])):
+                    continue
+                lat, lon = self.plan['frame'].ll(r['n'], r['e'])
+                st = 'DELIVERED' if sid in delivered else ('ASSIGNED' if sid in assigned else 'FOUND')
+                snap.append((sid, lat, lon, st))
+            self.last_surv_snapshot = snap
+        return self.last_surv_snapshot
+
+    def _repeat_messages(self):
+        if self.mode is None:
+            return
+        now = time.time()
+        snap = self._survivor_snapshot()
+        if now - self.last_status_tx >= 5.0:
+            self.last_status_tx = now
+            st = 'LANDED' if (not self.armed and self.ever_landed) else self.state
+            sec = int(now - self.took_off_at) if self.took_off_at else self.last_elapsed
+            fps = self._cam_fps()
+            self._send_nidar_raw(f'ST {st} t={sec} s={len(snap)} k={self.used} fps={fps:.1f}')
+        if snap and now - self.last_surv_tx >= 1.0:
+            self.last_surv_tx = now
+            idx = self.surv_tx_idx % len(snap)
+            self.surv_tx_idx = idx + 1
+            sid, lat, lon, st = snap[idx]
+            self._send_nidar_raw(f'SR {sid} {lat:.6f} {lon:.6f} {st}')
+
     def step(self):
         self.pump(0.05)
+        self._repeat_messages()
         if self.mode is not None and time.time() - self.asked > 3 and not (
                 self.att and self.gps and self.home and time.time() - self.att[-1][0] < 1):
             self.asked = time.time()
             self.ask_for_data()
         if not self.armed:
             if self.took_off_at:
+                self._survivor_snapshot()
+                self.last_elapsed = int(time.time() - self.took_off_at)
+                self.ever_landed = True
                 self.say('landed')
                 self.took_off_at, self.plan, self.state = None, None, 'WAIT_PLAN'
                 self.next_try = time.time() + 5
@@ -453,6 +512,9 @@ class Onboard:
                 self.state = 'STOPPED'
                 self.say('no plan was loaded, watching only', M.MAV_SEVERITY_WARNING)
         if self.state == 'READY' and self.mode == AUTO:
+            self.ever_landed = False
+            self.last_elapsed = 0
+            self.last_surv_snapshot = []
             self.state = 'SEARCH'
             self.say('search started')
         if self.state == 'DELIVER':
@@ -460,6 +522,8 @@ class Onboard:
             if done > self.used:
                 self.used = done
                 self.say(f'KIT {done} of {len(self.targets)} dropped')
+                sid = self.targets[done - 1].get('id', done) if done - 1 < len(self.targets) else done
+                self.say(f'KIT {done} S{sid}')
         if self.state == 'DELIVER' and self.mode == AUTO and self.used >= len(self.targets) \
                 and self.seq == self.first + len(self.items) - 1:
             self.state = 'RETURNING'
