@@ -59,3 +59,4 @@ datasets/sim_aerial*/
 datasets/nidar_aerial*/
 datasets/visdrone_raw/
 datasets/own_flight/
+/logs/
