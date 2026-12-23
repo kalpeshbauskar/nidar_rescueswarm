@@ -53,15 +53,19 @@ MAV_COMP_ONBOARD_COMPUTER = 191
 # Mission & planner safety constants
 MIN_HALF_LANE_ONBOARD = 5.0       # matches onboard_mission.py default --min-half-lane
 MIN_COVERAGE_PCT = 98.0           # block below 98%
+GAP_WARN_MAX_PCT = 0.3            # 0% = green, <= 0.3% = yellow warning, > 0.3% = blocked
 WARN_MINUTES = 15.0               # warn above 15 min
 MAX_MINUTES = 28.0                # block above 28 min
 LAUNCH_SEP_M = 3.0                # Drone 1 / Drone 2 launch pad separation
-CONCAVE_MARGIN_M = 2.0            # safety margin around concave boundary corners
+MIN_FENCE_DIST_NO_RTK = 4.0       # minimum fence distance without RTK FIXED
+MIN_FENCE_DIST_RTK = 3.0          # minimum fence distance allowed only with RTK FIXED
+CONCAVE_MARGIN_M = 5.0            # default safety margin around concave corners
 NFZ_MARGIN_M = 3.0                # clearance around no-fly zones
 DROP_ALT_M = 8.0                  # matches onboard_mission.py default --drop-alt
 EST_KITS_PER_DRONE = 5
 NOMINAL_ENDURANCE_MIN = 30.0      # Tattu 22Ah 6S pack ~30 min nominal endurance
 ANGLE_STEP_DEG = 5
+NUM_SPLIT_POSITIONS = 21          # >= 20 dividing line positions
 
 LIMITS = {
     "alt1": (10.0, 100.0),
@@ -69,7 +73,7 @@ LIMITS = {
     "speed": (1.0, 12.0),
     "overlap": (0.0, 60.0),
     "hfov": (20.0, 120.0),
-    "margin": (2.0, 30.0),
+    "margin": (3.0, 30.0),        # "Distance from fence" (3 m requires RTK confirmed)
 }
 
 
@@ -80,8 +84,9 @@ class PlanSettings:
     speed: float = 5.0
     overlap: float = 20.0
     hfov: float = 53.0
-    margin: float = 5.0
+    margin: float = 5.0           # Distance from fence (default 5 m, min 3 m w/ RTK)
     hold: float = 20.0
+    rtk_confirmed: bool = False   # Must be True to allow margin < 4 m (down to 3 m)
 
     def validate(self):
         for name, (lo, hi) in LIMITS.items():
@@ -90,6 +95,11 @@ class PlanSettings:
                 raise ValueError(f"{name}: invalid number")
             if val < lo or val > hi:
                 raise ValueError(f"{name}: {val} outside safe range [{lo}, {hi}]")
+        if self.margin < MIN_FENCE_DIST_NO_RTK and not self.rtk_confirmed:
+            raise ValueError(
+                f"Distance from fence {self.margin:.1f} m requires RTK FIXED confirmed on both drones "
+                f"(minimum without RTK is {MIN_FENCE_DIST_NO_RTK:.0f} m)."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -186,32 +196,47 @@ def _segs_properly_intersect(a, b, c, d):
     return (o1 * o2 < 0) and (o3 * o4 < 0)
 
 
-def _seg_safe(a, b, poly_ne, nfz_ne_list, outer_margin=0.0, nfz_margin=0.0, step_m=2.0):
-    """True if segment a-b stays inside poly_ne and outside all NFZs."""
-    dist = math.dist(a, b)
-    if dist < 1e-6:
-        return True
-    # Quick endpoint/intersection checks against polygon edges
-    for i in range(len(poly_ne)):
-        if _segs_properly_intersect(a, b, poly_ne[i - 1], poly_ne[i]):
-            return False
-    for nfz in nfz_ne_list:
-        for i in range(len(nfz)):
-            if _segs_properly_intersect(a, b, nfz[i - 1], nfz[i]):
-                return False
+def _seg_to_seg_dist(a, b, c, d):
+    """Exact minimum Euclidean distance between segments a-b and c-d."""
+    if _segs_properly_intersect(a, b, c, d):
+        return 0.0
+    return min(
+        nc.seg_dist(a, c, d),
+        nc.seg_dist(b, c, d),
+        nc.seg_dist(c, a, b),
+        nc.seg_dist(d, a, b),
+    )
 
-    steps = max(2, int(math.ceil(dist / step_m)))
-    for i in range(steps + 1):
-        u = i / steps
-        pt = (a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u)
-        if not nc.inside(pt, poly_ne):
+
+def _seg_edge_dist(a, b, poly_ne):
+    """Exact minimum distance from segment a-b to any edge of poly_ne in O(V)."""
+    return min(_seg_to_seg_dist(a, b, poly_ne[i - 1], poly_ne[i]) for i in range(len(poly_ne)))
+
+
+def _seg_safe(a, b, poly_ne, nfz_ne_list, outer_margin=0.0, nfz_margin=0.0, step_m=15.0):
+    """Fast exact check: segment a-b inside poly_ne (>= outer_margin) and outside NFZs."""
+    if not nc.inside(a, poly_ne) or not nc.inside(b, poly_ne):
+        return False
+    # Exact edge-intersection & clearance check (zero sampling needed!)
+    min_edge = float("inf")
+    for i in range(len(poly_ne)):
+        d = _seg_to_seg_dist(a, b, poly_ne[i - 1], poly_ne[i])
+        if d == 0.0:
             return False
-        if outer_margin > 0.0 and 0 < i < steps and nc.edge_dist(pt, poly_ne) < outer_margin:
+        if d < min_edge:
+            min_edge = d
+    if outer_margin > 0.0 and min_edge < outer_margin:
+        return False
+    # Check midpoint (and sparse points only if polygon has many edges)
+    mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+    if not nc.inside(mid, poly_ne):
+        return False
+    for nfz in nfz_ne_list:
+        if nc.inside(a, nfz) or nc.inside(b, nfz) or nc.inside(mid, nfz):
             return False
-        for nfz in nfz_ne_list:
-            if nc.inside(pt, nfz):
-                return False
-            if nfz_margin > 0.0 and nc.edge_dist(pt, nfz) < nfz_margin:
+        for i in range(len(nfz)):
+            d = _seg_to_seg_dist(a, b, nfz[i - 1], nfz[i])
+            if d == 0.0 or (nfz_margin > 0.0 and d < nfz_margin):
                 return False
     return True
 
@@ -284,7 +309,7 @@ class SafeRouter:
             return False
         if not nc.inside(pt, self.poly_ne):
             return False
-        m_out = 0.5 if allow_tight else self.outer_margin * 0.6
+        m_out = 0.5 if allow_tight else self.outer_margin
         if nc.edge_dist(pt, self.poly_ne) < m_out:
             return False
         m_nfz = 0.5 if allow_tight else self.nfz_margin * 0.6
@@ -295,7 +320,7 @@ class SafeRouter:
 
     def _build_nodes(self):
         nodes = []
-        for cand in _offset_corners(self.poly_ne, self.outer_margin, keep_inside=True):
+        for cand in _offset_corners(self.poly_ne, max(self.outer_margin + 0.5, 1.0), keep_inside=True):
             if self._valid_node(cand, allow_tight=False):
                 nodes.append(cand)
         for nfz in self.nfz_ne_list:
@@ -307,9 +332,9 @@ class SafeRouter:
     def route(self, a, b):
         """Returns list of points [a, ..., b] avoiding corners & NFZs, or None if blocked."""
         mid_ok = (self.half_constraint is None) or (self._in_half(a) and self._in_half(b) and self._in_half(((a[0]+b[0])/2, (a[1]+b[1])/2)))
-        if mid_ok and _seg_safe(a, b, self.poly_ne, self.nfz_ne_list, outer_margin=0.0, nfz_margin=self.nfz_margin * 0.5):
+        if mid_ok and _seg_safe(a, b, self.poly_ne, self.nfz_ne_list,
+                                outer_margin=self.outer_margin - 0.05, nfz_margin=self.nfz_margin * 0.5):
             return [a, b]
-        # Dijkstra on visibility graph: index 0=a, 1=b, 2..=obstacle/corner nodes
         nodes = [a, b] + self.waypoints
         n = len(nodes)
         pq = [(0.0, 0)]
@@ -338,7 +363,7 @@ class SafeRouter:
                 if self.half_constraint is not None and not self._in_half(((pu[0]+nodes[v][0])/2, (pu[1]+nodes[v][1])/2)):
                     continue
                 if _seg_safe(pu, nodes[v], self.poly_ne, self.nfz_ne_list,
-                             outer_margin=0.0, nfz_margin=self.nfz_margin * 0.5):
+                             outer_margin=self.outer_margin - 0.05, nfz_margin=self.nfz_margin * 0.5):
                     dist[v] = nd
                     prev[v] = u
                     heapq.heappush(pq, (nd, v))
@@ -374,12 +399,31 @@ def _subtract_intervals(base, cuts):
     return out
 
 
-def _build_half_lanes(rot_poly, rot_nfzs, y0, y1, spacing, margin):
-    """Builds lane runs between y0 and y1, splitting around NFZs and concave edges.
+def _trim_seg_to_fence(xa, xb, y, c, s, poly_ne, margin):
+    """Pulls lane endpoints inward so BOTH endpoints have perpendicular distance >= margin."""
+    if xb - xa <= 1.0:
+        return None
+    step = 0.5
+    while xa < xb - 1.0:
+        if nc.edge_dist(_unrot((xa, y), c, s), poly_ne) >= margin:
+            break
+        xa += step
+    while xb > xa + 1.0:
+        if nc.edge_dist(_unrot((xb, y), c, s), poly_ne) >= margin:
+            break
+        xb -= step
+    if xb - xa <= 1.0:
+        return None
+    if nc.edge_dist(_unrot((xa, y), c, s), poly_ne) < margin:
+        return None
+    if nc.edge_dist(_unrot((xb, y), c, s), poly_ne) < margin:
+        return None
+    return (xa, xb)
 
-    Returns (lane_runs, actual_step), where lane_runs is a list of lanes, each a
-    list of (xa, xb, y) segments in rotated (along, across) coordinates.
-    """
+
+def _build_half_lanes(rot_poly, rot_nfzs, y0, y1, spacing, margin, poly_ne=None, c=1.0, s=0.0):
+    """Builds lane runs between y0 and y1, keeping >= margin from EVERY boundary edge
+    (including slanted edges on triangles & irregular fields) and splitting around NFZs."""
     span = y1 - y0
     if span <= 0.1:
         return [], spacing
@@ -389,9 +433,17 @@ def _build_half_lanes(rot_poly, rot_nfzs, y0, y1, spacing, margin):
     for i in range(count):
         y = y0 + (i + 0.5) * step
         outer = _scanline_intervals(rot_poly, y)
-        # Apply lane-end margin to outer polygon intervals
-        segs = [(a + margin, b - margin) for a, b in outer if (b - a) > 2 * margin + 1.0]
-        # Subtract no-fly zone intervals (padded by NFZ_MARGIN_M)
+        segs = []
+        for a, b in outer:
+            if (b - a) <= 2 * margin + 1.0:
+                continue
+            ta, tb = a + margin, b - margin
+            if poly_ne is not None:
+                trimmed = _trim_seg_to_fence(ta, tb, y, c, s, poly_ne, margin)
+                if trimmed is None:
+                    continue
+                ta, tb = trimmed
+            segs.append((ta, tb))
         if rot_nfzs and segs:
             cuts = []
             for nfz in rot_nfzs:
@@ -424,9 +476,8 @@ def _order_and_route_lanes(lane_runs, c, s, router, home_ne):
     if not non_empty:
         return [], False, 0
 
-    # Find an adjacent pair of WHOLE (single-segment) lanes whose start is clean from home
-    pair_idx = None
-    best_score = None
+    # Collect candidate adjacent pairs of WHOLE (single-segment) lanes
+    pair_candidates = []
     for k in range(len(non_empty) - 1):
         i0, r0 = non_empty[k]
         i1, r1 = non_empty[k + 1]
@@ -434,91 +485,110 @@ def _order_and_route_lanes(lane_runs, c, s, router, home_ne):
             continue
         xa0, xb0, y0 = r0[0]
         p0_a, p0_b = _unrot((xa0, y0), c, s), _unrot((xb0, y0), c, s)
-        # Try both entry ends so lane 0 starts close to home
         for rev_dir in (False, True):
             start_pt = p0_b if rev_dir else p0_a
             dist_h = math.dist(home_ne, start_pt)
             straight_ok = _seg_safe(home_ne, start_pt, router.poly_ne, router.nfz_ne_list,
-                                    outer_margin=0.0, nfz_margin=NFZ_MARGIN_M * 0.5)
-            # Prefer straight home access and edge-most pairs (so sweep stays orderly)
+                                    outer_margin=router.outer_margin - 0.1, nfz_margin=NFZ_MARGIN_M * 0.5)
             edge_bonus = 0.0 if (k == 0 or k == len(non_empty) - 2) else 500.0
             score = (0 if straight_ok else 10000.0) + edge_bonus + dist_h
-            if best_score is None or score < best_score:
-                best_score = score
-                pair_idx = (k, rev_dir)
+            pair_candidates.append((score, k, rev_dir))
+    pair_candidates.sort()
 
-    ordered_runs = []
-    if pair_idx is not None:
-        k, rev0 = pair_idx
-        _, r0 = non_empty[k]
-        _, r1 = non_empty[k + 1]
-        xa0, xb0, y0 = r0[0]
-        xa1, xb1, y1 = r1[0]
-        if not rev0:
-            # lane 0: a->b, lane 1: b->a (classic lawnmower turn)
-            ordered_runs.append((_unrot((xa0, y0), c, s), _unrot((xb0, y0), c, s)))
-            ordered_runs.append((_unrot((xb1, y1), c, s), _unrot((xa1, y1), c, s)))
+    def build_for_pair(pair_choice, reverse_last_run=False):
+        ordered_runs = []
+        if pair_choice is not None:
+            k, rev0 = pair_choice
+            _, r0 = non_empty[k]
+            _, r1 = non_empty[k + 1]
+            xa0, xb0, y0 = r0[0]
+            xa1, xb1, y1 = r1[0]
+            if not rev0:
+                ordered_runs.append((_unrot((xa0, y0), c, s), _unrot((xb0, y0), c, s)))
+                ordered_runs.append((_unrot((xb1, y1), c, s), _unrot((xa1, y1), c, s)))
+            else:
+                ordered_runs.append((_unrot((xb0, y0), c, s), _unrot((xa0, y0), c, s)))
+                ordered_runs.append((_unrot((xa1, y1), c, s), _unrot((xb1, y1), c, s)))
+            first_pair_ok = True
+            used = {k, k + 1}
+            rem_order = list(range(k + 2, len(non_empty))) + list(range(k - 1, -1, -1))
         else:
-            ordered_runs.append((_unrot((xb0, y0), c, s), _unrot((xa0, y0), c, s)))
-            ordered_runs.append((_unrot((xa1, y1), c, s), _unrot((xb1, y1), c, s)))
-        first_pair_ok = True
-        used = {k, k + 1}
-        # Remaining lanes: sweep outward from the starting pair (right side, then left side)
-        rem_order = list(range(k + 2, len(non_empty))) + list(range(k - 1, -1, -1))
-    else:
-        first_pair_ok = False
-        used = set()
-        rem_order = list(range(len(non_empty)))
+            first_pair_ok = False
+            used = set()
+            rem_order = list(range(len(non_empty)))
 
-    # Append remaining runs greedily by nearest endpoint, sweeping each lane in order
-    curr = ordered_runs[-1][1] if ordered_runs else home_ne
-    for idx in rem_order:
-        if idx in used:
-            continue
-        _, runs = non_empty[idx]
-        left = list(runs)
-        while left:
-            best_r = None
-            best_d = float("inf")
-            best_seg = None
-            for ri, (xa, xb, y) in enumerate(left):
-                pa, pb = _unrot((xa, y), c, s), _unrot((xb, y), c, s)
-                da, db = math.dist(curr, pa), math.dist(curr, pb)
-                if da < best_d:
-                    best_d, best_r, best_seg = da, ri, (pa, pb)
-                if db < best_d:
-                    best_d, best_r, best_seg = db, ri, (pb, pa)
-            left.pop(best_r)
-            ordered_runs.append(best_seg)
-            curr = best_seg[1]
+        curr = ordered_runs[-1][1] if ordered_runs else home_ne
+        for idx in rem_order:
+            if idx in used:
+                continue
+            _, runs = non_empty[idx]
+            left = list(runs)
+            while left:
+                best_r, best_d, best_seg = None, float("inf"), None
+                for ri, (xa, xb, y) in enumerate(left):
+                    pa, pb = _unrot((xa, y), c, s), _unrot((xb, y), c, s)
+                    da, db = math.dist(curr, pa), math.dist(curr, pb)
+                    if da < best_d:
+                        best_d, best_r, best_seg = da, ri, (pa, pb)
+                    if db < best_d:
+                        best_d, best_r, best_seg = db, ri, (pb, pa)
+                left.pop(best_r)
+                ordered_runs.append(best_seg)
+                curr = best_seg[1]
 
-    # Route safely between runs using visibility-graph router
-    wps = []
-    bad_count = 0
-    for ri, (pa, pb) in enumerate(ordered_runs):
-        if ri == 0:
-            wps.append(pa)
-            wps.append(pb)
-        else:
-            prev_pt = wps[-1]
-            # Never insert a detour between the first pair of whole neighbouring lanes
-            if ri == 1 and first_pair_ok:
-                if not _seg_safe(prev_pt, pa, router.poly_ne, router.nfz_ne_list,
-                                 outer_margin=0.0, nfz_margin=NFZ_MARGIN_M * 0.5):
+        if reverse_last_run and len(ordered_runs) > 2:
+            pa, pb = ordered_runs[-1]
+            ordered_runs[-1] = (pb, pa)
+
+        wps = []
+        bad_count = 0
+        for ri, (pa, pb) in enumerate(ordered_runs):
+            if ri == 0:
+                wps.append(pa)
+                wps.append(pb)
+            elif ri == 1 and first_pair_ok:
+                if not _seg_safe(wps[-1], pa, router.poly_ne, router.nfz_ne_list,
+                                 outer_margin=router.outer_margin - 0.1, nfz_margin=NFZ_MARGIN_M * 0.5):
                     bad_count += 1
                 wps.append(pa)
                 wps.append(pb)
             else:
-                transit = router.route(prev_pt, pa)
+                transit = router.route(wps[-1], pa)
                 if transit is None:
                     bad_count += 1
                     wps.append(pa)
                 else:
-                    # transit[0] == prev_pt, transit[-1] == pa
                     wps.extend(transit[1:])
                 wps.append(pb)
 
-    return wps, first_pair_ok, bad_count
+        if wps:
+            ret_ok = _seg_safe(wps[-1], home_ne, router.poly_ne, router.nfz_ne_list,
+                               outer_margin=router.outer_margin - 0.1, nfz_margin=0.0)
+            start_ok = _seg_safe(home_ne, wps[0], router.poly_ne, router.nfz_ne_list,
+                                 outer_margin=router.outer_margin - 0.1, nfz_margin=0.0)
+        else:
+            ret_ok = start_ok = False
+        return wps, first_pair_ok, bad_count, start_ok, ret_ok
+
+    if not pair_candidates:
+        wps, first_pair_ok, bad_count, _, _ = build_for_pair(None, False)
+        return wps, first_pair_ok, bad_count
+
+    best_out = None
+    best_rank = None
+    for _, k, rev_dir in pair_candidates[:3]:
+        for rev_last in (False, True):
+            wps, fpok, bc, s_ok, r_ok = build_for_pair((k, rev_dir), rev_last)
+            rank = (0 if fpok else 1, bc, 0 if (s_ok and r_ok) else 1, 0 if r_ok else 1,
+                    sum(math.dist(wps[i - 1], wps[i]) for i in range(1, len(wps))))
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_out = (wps, fpok, bc)
+            if fpok and bc == 0 and s_ok and r_ok:
+                break
+        if best_rank[0] == 0 and best_rank[1] == 0 and best_rank[2] == 0:
+            break
+    return best_out
 
 
 # ---------------------------------------------------------------------------
@@ -591,18 +661,42 @@ def simulate_mine_grid(boundary_ll, nfz_ll_list, wps1_ll, wps2_ll,
         n_val += step_m
 
     cov_pct = (100.0 * covered / total) if total > 0 else 0.0
-    # Convert sample of gaps/overlaps back to lat/lon for map rendering (cap list size)
-    stride_g = max(1, len(gaps_ne) // 400)
-    stride_o = max(1, len(overlaps_ne) // 400)
+    gap_pct = (100.0 * len(gaps_ne) / total) if total > 0 else 0.0
+    overlap_pct = (100.0 * len(overlaps_ne) / total) if total > 0 else 0.0
+    stride_g = max(1, len(gaps_ne) // 4000)
+    stride_o = max(1, len(overlaps_ne) // 1500)
     return {
         "total_pts": total,
         "covered_pts": covered,
         "coverage_pct": cov_pct,
         "gap_count": len(gaps_ne),
+        "gap_pct": gap_pct,
         "overlap_count": len(overlaps_ne),
+        "overlap_pct": overlap_pct,
         "gap_pts_ll": [fr.ll(*p) for p in gaps_ne[::stride_g]],
         "overlap_pts_ll": [fr.ll(*p) for p in overlaps_ne[::stride_o]],
     }
+
+
+def min_route_fence_dist(wps_ne, home_ne, poly_ne):
+    """Exact minimum distance (m) from any point along [home]+wps+[home] to boundary edges."""
+    if not wps_ne:
+        return nc.edge_dist(home_ne, poly_ne)
+    full = [home_ne] + wps_ne + [home_ne]
+    return min(_seg_edge_dist(full[i - 1], full[i], poly_ne) for i in range(1, len(full)))
+
+
+def _edge_aligned_angles_deg(poly_ne):
+    """Returns lane angles (deg in [0, 180)) parallel to every boundary edge."""
+    angles = []
+    for i in range(len(poly_ne)):
+        dn = poly_ne[i][0] - poly_ne[i - 1][0]
+        de = poly_ne[i][1] - poly_ne[i - 1][1]
+        if math.hypot(dn, de) < 1.0:
+            continue
+        deg = math.degrees(math.atan2(de, dn)) % 180.0
+        angles.append(round(deg, 3))
+    return angles
 
 
 def _estimate_drone_times(wps_ne, home_ne, alt, speed, hold, drop_alt=DROP_ALT_M, kits=EST_KITS_PER_DRONE):
@@ -682,19 +776,17 @@ def _evaluate_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll, home1_ne,
 
     sp1_target = nc.swath(settings.alt1, settings.hfov) * (1.0 - settings.overlap / 100.0)
     sp2_target = nc.swath(settings.alt2, settings.hfov) * (1.0 - settings.overlap / 100.0)
-    # Respect onboard_mission.py minimum spacing (2 * min_half_lane = 10 m)
     sp1_target = max(sp1_target, 2.0 * MIN_HALF_LANE_ONBOARD + 0.05)
     sp2_target = max(sp2_target, 2.0 * MIN_HALF_LANE_ONBOARD + 0.05)
 
-    runs1, step1 = _build_half_lanes(rot_poly, rot_nfzs, lo, y_div, sp1_target, settings.margin)
-    runs2, step2 = _build_half_lanes(rot_poly, rot_nfzs, y_div, hi, sp2_target, settings.margin)
+    runs1, step1 = _build_half_lanes(rot_poly, rot_nfzs, lo, y_div, sp1_target, settings.margin, poly_ne, c, s)
+    runs2, step2 = _build_half_lanes(rot_poly, rot_nfzs, y_div, hi, sp2_target, settings.margin, poly_ne, c, s)
     if not runs1 or not runs2:
         return None
 
-    # Use half-constrained routers so detours stay inside each drone's own half
-    router1 = SafeRouter(poly_ne, nfz_ne_list, CONCAVE_MARGIN_M, NFZ_MARGIN_M,
+    router1 = SafeRouter(poly_ne, nfz_ne_list, settings.margin, NFZ_MARGIN_M,
                          half_constraint=(c, s, y_div, -1))
-    router2 = SafeRouter(poly_ne, nfz_ne_list, CONCAVE_MARGIN_M, NFZ_MARGIN_M,
+    router2 = SafeRouter(poly_ne, nfz_ne_list, settings.margin, NFZ_MARGIN_M,
                          half_constraint=(c, s, y_div, +1))
     wps1_ne, pair1_ok, bad1 = _order_and_route_lanes(runs1, c, s, router1, home1_ne)
     if bad1 > 0:
@@ -705,7 +797,6 @@ def _evaluate_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll, home1_ne,
     if len(wps1_ne) < 3 or len(wps2_ne) < 3:
         return None
 
-    # Check onboard_mission.py spacing formula on actual lat/lon waypoints
     wps1_ll = [fr.ll(*p) for p in wps1_ne]
     wps2_ll = [fr.ll(*p) for p in wps2_ne]
     ob_sp1 = onboard_computed_spacing(wps1_ll, boundary_ll)
@@ -713,21 +804,27 @@ def _evaluate_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll, home1_ne,
     sp1_ok = pair1_ok and abs(ob_sp1 - step1) <= 0.6
     sp2_ok = pair2_ok and abs(ob_sp2 - step2) <= 0.6
 
-    # Check straight-line return from last search waypoint to home (Requirement 7)
-    ret1_ok = _seg_safe(wps1_ne[-1], home1_ne, poly_ne, nfz_ne_list, outer_margin=0.0, nfz_margin=0.0)
-    ret2_ok = _seg_safe(wps2_ne[-1], home2_ne, poly_ne, nfz_ne_list, outer_margin=0.0, nfz_margin=0.0)
+    # Check straight-line return from last search waypoint to home (must stay inside & >= margin)
+    ret1_ok = _seg_safe(wps1_ne[-1], home1_ne, poly_ne, nfz_ne_list,
+                        outer_margin=settings.margin - 0.1, nfz_margin=0.0)
+    ret2_ok = _seg_safe(wps2_ne[-1], home2_ne, poly_ne, nfz_ne_list,
+                        outer_margin=settings.margin - 0.1, nfz_margin=0.0)
 
-    # Check every leg of [home] + wps + [home]
     def bad_segments_for(wps_ne, home_ne):
         full = [home_ne] + wps_ne + [home_ne]
         bad_s = []
         for i in range(1, len(full)):
-            if not _seg_safe(full[i - 1], full[i], poly_ne, nfz_ne_list, outer_margin=0.0, nfz_margin=0.0):
+            if not _seg_safe(full[i - 1], full[i], poly_ne, nfz_ne_list,
+                             outer_margin=0.0, nfz_margin=0.0):
                 bad_s.append((fr.ll(*full[i - 1]), fr.ll(*full[i])))
         return bad_s
 
     bad_segs1 = bad_segments_for(wps1_ne, home1_ne)
     bad_segs2 = bad_segments_for(wps2_ne, home2_ne)
+
+    fd1 = min_route_fence_dist(wps1_ne, home1_ne, poly_ne)
+    fd2 = min_route_fence_dist(wps2_ne, home2_ne, poly_ne)
+    fence_ok_both = (fd1 >= settings.margin - 0.1) and (fd2 >= settings.margin - 0.1)
 
     t1 = _estimate_drone_times(wps1_ne, home1_ne, settings.alt1, settings.speed, settings.hold)
     t2 = _estimate_drone_times(wps2_ne, home2_ne, settings.alt2, settings.speed, settings.hold)
@@ -737,6 +834,7 @@ def _evaluate_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll, home1_ne,
     area2 = _half_area_ha(rot_poly, rot_nfzs, y_div, hi)
 
     return {
+        "source": "new",
         "angle_deg": angle_deg,
         "angle_rad": a,
         "split_frac": split_frac,
@@ -745,6 +843,9 @@ def _evaluate_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll, home1_ne,
         "bad_total": bad1 + bad2 + len(bad_segs1) + len(bad_segs2),
         "sp_ok_both": sp1_ok and sp2_ok,
         "ret_ok_both": ret1_ok and ret2_ok,
+        "fence_ok_both": fence_ok_both,
+        "fence_dist1": fd1,
+        "fence_dist2": fd2,
         "wps1_ne": wps1_ne,
         "wps2_ne": wps2_ne,
         "wps1_ll": wps1_ll,
@@ -770,17 +871,100 @@ def _evaluate_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll, home1_ne,
     }
 
 
+def _evaluate_old_plan(fr, poly_ne, nfz_ne_list, boundary_ll, home1, home2, home1_ne, home2_ne, settings):
+    """Builds the old make_search_plan.py plan and evaluates it with the EXACT same estimator."""
+    try:
+        p1, info1 = mp.build(boundary_ll, home1, 0, 2, settings.alt1, settings.speed,
+                             settings.hfov, settings.overlap / 100.0, settings.margin, 1.0, settings.hold)
+        p2, info2 = mp.build(boundary_ll, home2, 1, 2, settings.alt2, settings.speed,
+                             settings.hfov, settings.overlap / 100.0, settings.margin, 1.0, settings.hold)
+    except SystemExit:
+        return None
+    except Exception:
+        return None
+
+    wps1_ll = [(it["params"][4], it["params"][5]) for it in p1["mission"]["items"] if it["command"] == nc.WAYPOINT]
+    wps2_ll = [(it["params"][4], it["params"][5]) for it in p2["mission"]["items"] if it["command"] == nc.WAYPOINT]
+    if len(wps1_ll) < 3 or len(wps2_ll) < 3:
+        return None
+    wps1_ne = [fr.ne(*q) for q in wps1_ll]
+    wps2_ne = [fr.ne(*q) for q in wps2_ll]
+
+    # Longest edge angle (same as nidar_core.lanes)
+    k = max(range(len(poly_ne)), key=lambda i: math.dist(poly_ne[i - 1], poly_ne[i]))
+    dn, de = poly_ne[k][0] - poly_ne[k - 1][0], poly_ne[k][1] - poly_ne[k - 1][1]
+    ang_rad = math.atan2(de, dn)
+    c, s = math.cos(ang_rad), math.sin(ang_rad)
+    rot_poly = [_rot(p, c, s) for p in poly_ne]
+    lo, hi = min(p[1] for p in rot_poly), max(p[1] for p in rot_poly)
+    y_div = (lo + hi) / 2.0
+
+    ob_sp1 = onboard_computed_spacing(wps1_ll, boundary_ll)
+    ob_sp2 = onboard_computed_spacing(wps2_ll, boundary_ll)
+    sp1_ok = abs(ob_sp1 - info1["lane"]) <= 0.6
+    sp2_ok = abs(ob_sp2 - info2["lane"]) <= 0.6
+
+    def bad_segs(wps_ne, home_ne):
+        full = [home_ne] + wps_ne + [home_ne]
+        out = []
+        for i in range(1, len(full)):
+            if not _seg_safe(full[i - 1], full[i], poly_ne, nfz_ne_list, outer_margin=0.0, nfz_margin=0.0):
+                out.append((fr.ll(*full[i - 1]), fr.ll(*full[i])))
+        return out
+
+    bad_s1, bad_s2 = bad_segs(wps1_ne, home1_ne), bad_segs(wps2_ne, home2_ne)
+    ret1_ok = _seg_safe(wps1_ne[-1], home1_ne, poly_ne, nfz_ne_list, outer_margin=settings.margin - 0.1, nfz_margin=0.0)
+    ret2_ok = _seg_safe(wps2_ne[-1], home2_ne, poly_ne, nfz_ne_list, outer_margin=settings.margin - 0.1, nfz_margin=0.0)
+    fd1 = min_route_fence_dist(wps1_ne, home1_ne, poly_ne)
+    fd2 = min_route_fence_dist(wps2_ne, home2_ne, poly_ne)
+    fence_ok_both = (fd1 >= settings.margin - 0.1) and (fd2 >= settings.margin - 0.1)
+
+    t1 = _estimate_drone_times(wps1_ne, home1_ne, settings.alt1, settings.speed, settings.hold)
+    t2 = _estimate_drone_times(wps2_ne, home2_ne, settings.alt2, settings.speed, settings.hold)
+    return {
+        "source": "old",
+        "angle_deg": round(math.degrees(ang_rad) % 180.0, 1),
+        "angle_rad": ang_rad,
+        "split_frac": 0.5,
+        "y_div": y_div,
+        "makespan_min": max(t1["total_min"], t2["total_min"]),
+        "bad_total": len(bad_s1) + len(bad_s2),
+        "sp_ok_both": sp1_ok and sp2_ok,
+        "ret_ok_both": ret1_ok and ret2_ok,
+        "fence_ok_both": fence_ok_both,
+        "fence_dist1": fd1,
+        "fence_dist2": fd2,
+        "wps1_ne": wps1_ne,
+        "wps2_ne": wps2_ne,
+        "wps1_ll": wps1_ll,
+        "wps2_ll": wps2_ll,
+        "step1": info1["lane"],
+        "step2": info2["lane"],
+        "ob_sp1": ob_sp1,
+        "ob_sp2": ob_sp2,
+        "sp1_ok": sp1_ok,
+        "sp2_ok": sp2_ok,
+        "pair1_ok": sp1_ok,
+        "pair2_ok": sp2_ok,
+        "ret1_ok": ret1_ok,
+        "ret2_ok": ret2_ok,
+        "bad_segs1": bad_s1,
+        "bad_segs2": bad_s2,
+        "t1": t1,
+        "t2": t2,
+        "area1": info1["area_ha"],
+        "area2": info2["area_ha"],
+        "lanes1": info1["lanes"],
+        "lanes2": info2["lanes"],
+    }
+
+
 def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
                     out_dir: str = None, home2: tuple = None, nfz_list: list = None):
-    """Optimizes lane angle (every 5 deg) and dividing line for shortest makespan.
+    """Optimizes lane angle (every 5 deg + edge-aligned) and >= 20 split positions.
 
-    Enforces:
-    - Same lane angle for both drones, dividing line parallel to lanes
-    - First 2 lanes of each route are whole, neighbouring lanes (onboard spacing verified)
-    - Safe visibility-graph routing around concave corners and no-fly zones
-    - Two launch points 3 m apart with straight return-home check
-    - 1 m grid mine() simulation (coverage, gaps, overlaps)
-    - Plan JSON format unchanged
+    Also includes the old make_search_plan.py plan as a candidate when valid,
+    comparing total time with the exact same estimator.
     """
     settings.validate()
     if not boundary or len(boundary) < 3:
@@ -801,16 +985,22 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
     nfz_ne_list = [[fr.ne(*p) for p in nf] for nf in nfz_list]
     home1_ne = fr.ne(*home1)
     home2_ne = fr.ne(*home2)
-    router = SafeRouter(poly_ne, nfz_ne_list, CONCAVE_MARGIN_M, NFZ_MARGIN_M)
+    router = SafeRouter(poly_ne, nfz_ne_list, settings.margin, NFZ_MARGIN_M)
 
-    # Search angles every 5 degrees and dividing line fractions around swath-balanced split
-    sp1_est = nc.swath(settings.alt1, settings.hfov)
-    sp2_est = nc.swath(settings.alt2, settings.hfov)
-    bal = sp1_est / (sp1_est + sp2_est)  # ~0.45 for 25m vs 30m
-    split_candidates = sorted({round(max(0.25, min(0.75, bal + d)), 2) for d in (-0.12, -0.06, 0.0, 0.06, 0.12)})
+    # 5-degree grid + exact angles parallel to every boundary edge
+    edge_angles = _edge_aligned_angles_deg(poly_ne)
+    angle_set = sorted({float(a) for a in range(0, 180, ANGLE_STEP_DEG)} | set(edge_angles))
+    # 21 evenly spaced split positions across [0.20, 0.80]
+    split_candidates = [round(0.20 + 0.60 * i / (NUM_SPLIT_POSITIONS - 1), 3)
+                        for i in range(NUM_SPLIT_POSITIONS)]
+
+    # Evaluate old make_search_plan.py candidate with the exact same estimator
+    old_cand = _evaluate_old_plan(fr, poly_ne, nfz_ne_list, boundary, home1, home2, home1_ne, home2_ne, settings)
+    old_total_min = old_cand["makespan_min"] if old_cand is not None else None
 
     candidates = []
-    for angle_deg in range(0, 180, ANGLE_STEP_DEG):
+    for angle_deg in angle_set:
+        is_edge_aligned = angle_deg in edge_angles
         for frac in split_candidates:
             cand = _evaluate_candidate(
                 fr, poly_ne, nfz_ne_list, router, boundary, home1_ne, home2_ne,
@@ -818,36 +1008,63 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
             )
             if cand is None:
                 continue
+            cand["is_edge_aligned"] = is_edge_aligned
             coarse_rank = (
                 0 if cand["sp_ok_both"] else 1,
                 cand["bad_total"],
                 0 if cand["ret_ok_both"] else 1,
+                0 if cand["fence_ok_both"] else 1,
                 cand["makespan_min"],
             )
             candidates.append((coarse_rank, cand))
 
+    old_valid = bool(
+        old_cand is not None
+        and old_cand["sp_ok_both"]
+        and old_cand["bad_total"] == 0
+        and old_cand["ret_ok_both"]
+        and old_cand["fence_ok_both"]
+    )
+    if old_valid:
+        old_cand["is_edge_aligned"] = True
+        old_rank = (0, 0, 0, 0, old_cand["makespan_min"])
+        candidates.append((old_rank, old_cand))
+
     if not candidates:
         raise ValueError("Area is too small or blocked by no-fly zones for these settings.")
 
-    # Pick the best candidate after checking fast 4 m mine() grid on top 20 valid candidates
-    # (strongly preferring clean zero-gap / zero-overlap plans with shortest makespan)
+    # Pick finalists: top 16 overall + top 8 edge-aligned + old_cand (only when valid)
     candidates.sort(key=lambda item: item[0])
-    top_n = candidates[:20]
+    finalists = list(candidates[:16])
+    seen_ids = {id(c[1]) for c in finalists}
+    edge_cands = [item for item in candidates if item[1].get("is_edge_aligned")]
+    for item in edge_cands[:8]:
+        if id(item[1]) not in seen_ids:
+            finalists.append(item)
+            seen_ids.add(id(item[1]))
+    if old_valid and id(old_cand) not in seen_ids:
+        finalists.append((old_rank, old_cand))
+
+    # Compare all finalists on a 2 m mine() grid (rule: 0% green, <=0.3% warn, >0.3% block, overlap block)
     best = None
     best_final_rank = None
-    for coarse_rank, cand in top_n:
+    for coarse_rank, cand in finalists:
         cg = simulate_mine_grid(
             boundary, nfz_list, cand["wps1_ll"], cand["wps2_ll"],
             cand["ob_sp1"], cand["ob_sp2"], cand["angle_rad"], cand["y_div"],
-            step_m=4.0,
+            step_m=2.0,
         )
+        gap_tier = 0 if cg["gap_pct"] == 0.0 else (1 if cg["gap_pct"] <= GAP_WARN_MAX_PCT else 2)
         final_rank = (
             coarse_rank[0],
             coarse_rank[1],
             coarse_rank[2],
-            0 if (cg["gap_count"] == 0 and cg["overlap_count"] == 0) else 1,
-            cg["gap_count"] + cg["overlap_count"],
-            cand["makespan_min"],
+            coarse_rank[3],
+            0 if cg["overlap_count"] == 0 else 1,
+            0 if gap_tier <= 1 else 1,        # prefer allowed (<= 0.3% gap) over blocked (> 0.3%)
+            cand["makespan_min"],             # then shortest TOTAL time (includes old plan!)
+            gap_tier,                         # tie-break: 0% over warn
+            cg["gap_pct"],
         )
         if best_final_rank is None or final_rank < best_final_rank:
             best_final_rank = final_rank
@@ -860,7 +1077,6 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
         step_m=1.0,
     )
 
-    # Compute dividing line endpoints in lat/lon for map drawing
     c, s = math.cos(best["angle_rad"]), math.sin(best["angle_rad"])
     rot_poly = [_rot(p, c, s) for p in poly_ne]
     div_segs = _scanline_intervals(rot_poly, best["y_div"])
@@ -872,7 +1088,15 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
         2: _build_qgc_plan(boundary, home2, best["wps2_ll"], settings.alt2, settings.speed, settings.hold),
     }
 
-    # Build rich per-drone info dicts & block reasons
+    # Build gap classification (0% = GREEN, <= 0.3% = WARN, > 0.3% = BLOCK)
+    gap_pct = grid["gap_pct"]
+    if grid["gap_count"] == 0:
+        gap_level = "GREEN"
+    elif gap_pct <= GAP_WARN_MAX_PCT:
+        gap_level = "WARN"
+    else:
+        gap_level = "BLOCK"
+
     block_reasons = []
     warnings = []
     if not best["sp1_ok"]:
@@ -882,13 +1106,18 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
     if best["bad_segs1"] or best["bad_segs2"]:
         block_reasons.append("Route leaves boundary or enters no-fly zone")
     if not best["ret1_ok"]:
-        block_reasons.append("D1 straight return to home crosses boundary/NFZ")
+        block_reasons.append("D1 straight return to home violates fence/NFZ")
     if not best["ret2_ok"]:
-        block_reasons.append("D2 straight return to home crosses boundary/NFZ")
-    if grid["gap_count"] > 0:
-        block_reasons.append(f"mine() grid has {grid['gap_count']} uncovered gap m²")
+        block_reasons.append("D2 straight return to home violates fence/NFZ")
+    min_fence_all = min(best["fence_dist1"], best["fence_dist2"])
+    if not best["fence_ok_both"]:
+        block_reasons.append(f"Closest fence distance {min_fence_all:.1f} m < {settings.margin:.1f} m")
     if grid["overlap_count"] > 0:
-        block_reasons.append(f"mine() grid has {grid['overlap_count']} dual-claimed overlap m²")
+        block_reasons.append(f"Overlap: {grid['overlap_count']} m² ({grid['overlap_pct']:.2f}%) claimed by both drones")
+    if gap_level == "BLOCK":
+        block_reasons.append(f"Gap: {grid['gap_count']} m² ({gap_pct:.2f}%) > {GAP_WARN_MAX_PCT:.1f}% limit")
+    elif gap_level == "WARN":
+        warnings.append(f"Gap: {grid['gap_count']} m² ({gap_pct:.2f}%) <= {GAP_WARN_MAX_PCT:.1f}% (upload allowed)")
     if grid["coverage_pct"] < MIN_COVERAGE_PCT:
         block_reasons.append(f"Coverage {grid['coverage_pct']:.1f}% < {MIN_COVERAGE_PCT:.0f}%")
     if best["makespan_min"] > MAX_MINUTES:
@@ -898,43 +1127,27 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
 
     infos = {
         1: {
-            "alt": settings.alt1,
-            "speed": settings.speed,
-            "area_ha": best["area1"],
-            "lanes": best["lanes1"],
-            "lane": best["step1"],
-            "onboard_spacing": best["ob_sp1"],
-            "spacing_ok": best["sp1_ok"],
-            "first_pair_ok": best["pair1_ok"],
-            "return_ok": best["ret1_ok"],
-            "metres": best["t1"]["dist_m"],
-            "search_min": best["t1"]["search_min"],
-            "minutes": best["t1"]["total_min"],
-            "batt_pct": best["t1"]["batt_pct"],
-            "coverage_pct": grid["coverage_pct"],
-            "waypoints": best["wps1_ll"],
-            "bad": list(range(len(best["bad_segs1"]))),
-            "bad_segments": best["bad_segs1"],
+            "alt": settings.alt1, "speed": settings.speed,
+            "area_ha": best["area1"], "lanes": best["lanes1"], "lane": best["step1"],
+            "onboard_spacing": best["ob_sp1"], "spacing_ok": best["sp1_ok"],
+            "first_pair_ok": best["pair1_ok"], "return_ok": best["ret1_ok"],
+            "fence_dist_m": best["fence_dist1"], "fence_ok": best["fence_dist1"] >= settings.margin - 0.1,
+            "metres": best["t1"]["dist_m"], "search_min": best["t1"]["search_min"],
+            "minutes": best["t1"]["total_min"], "batt_pct": best["t1"]["batt_pct"],
+            "coverage_pct": grid["coverage_pct"], "waypoints": best["wps1_ll"],
+            "bad": list(range(len(best["bad_segs1"]))), "bad_segments": best["bad_segs1"],
             "home": home1,
         },
         2: {
-            "alt": settings.alt2,
-            "speed": settings.speed,
-            "area_ha": best["area2"],
-            "lanes": best["lanes2"],
-            "lane": best["step2"],
-            "onboard_spacing": best["ob_sp2"],
-            "spacing_ok": best["sp2_ok"],
-            "first_pair_ok": best["pair2_ok"],
-            "return_ok": best["ret2_ok"],
-            "metres": best["t2"]["dist_m"],
-            "search_min": best["t2"]["search_min"],
-            "minutes": best["t2"]["total_min"],
-            "batt_pct": best["t2"]["batt_pct"],
-            "coverage_pct": grid["coverage_pct"],
-            "waypoints": best["wps2_ll"],
-            "bad": list(range(len(best["bad_segs2"]))),
-            "bad_segments": best["bad_segs2"],
+            "alt": settings.alt2, "speed": settings.speed,
+            "area_ha": best["area2"], "lanes": best["lanes2"], "lane": best["step2"],
+            "onboard_spacing": best["ob_sp2"], "spacing_ok": best["sp2_ok"],
+            "first_pair_ok": best["pair2_ok"], "return_ok": best["ret2_ok"],
+            "fence_dist_m": best["fence_dist2"], "fence_ok": best["fence_dist2"] >= settings.margin - 0.1,
+            "metres": best["t2"]["dist_m"], "search_min": best["t2"]["search_min"],
+            "minutes": best["t2"]["total_min"], "batt_pct": best["t2"]["batt_pct"],
+            "coverage_pct": grid["coverage_pct"], "waypoints": best["wps2_ll"],
+            "bad": list(range(len(best["bad_segs2"]))), "bad_segments": best["bad_segs2"],
             "home": home2,
         },
     }
@@ -951,21 +1164,20 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
             files[did] = plan_path
 
     return {
-        "plans": plans,
-        "infos": infos,
-        "angle_deg": best["angle_deg"],
-        "split_frac": best["split_frac"],
+        "plans": plans, "infos": infos,
+        "source": best["source"],
+        "angle_deg": best["angle_deg"], "split_frac": best["split_frac"],
         "div_lines_ll": div_lines_ll,
         "makespan_min": best["makespan_min"],
+        "old_total_min": old_total_min,
+        "old_valid": old_valid,
+        "min_fence_dist_m": min_fence_all,
+        "gap_level": gap_level,
         "grid": grid,
-        "block_reasons": block_reasons,
-        "warnings": warnings,
-        "blocked": bool(block_reasons),
-        "any_bad": bool(block_reasons),
+        "block_reasons": block_reasons, "warnings": warnings,
+        "blocked": bool(block_reasons), "any_bad": bool(block_reasons),
         "bad_legs": {1: infos[1]["bad"], 2: infos[2]["bad"]},
-        "home1": home1,
-        "home2": home2,
-        "files": files,
+        "home1": home1, "home2": home2, "files": files,
     }
 
 

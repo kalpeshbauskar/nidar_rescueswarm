@@ -6,6 +6,7 @@ import threading
 from PyQt5.QtCore import QPointF, Qt, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -347,17 +348,21 @@ class PlanPage(QWidget):
         self.spin_speed = self._make_spin(*logic.LIMITS["speed"], 5.0, " m/s", 0.5)
         self.spin_overlap = self._make_spin(*logic.LIMITS["overlap"], 20.0, " %", 5.0)
         self.spin_hfov = self._make_spin(*logic.LIMITS["hfov"], 53.0, " deg", 1.0)
-        self.spin_margin = self._make_spin(*logic.LIMITS["margin"], 5.0, " m", 1.0)
+        self.spin_margin = self._make_spin(logic.MIN_FENCE_DIST_NO_RTK, logic.LIMITS["margin"][1], 5.0, " m", 0.5)
         for row, (label, widget) in enumerate([
             ("D1 height:", self.spin_alt1), ("D2 height:", self.spin_alt2),
             ("Speed:", self.spin_speed), ("Overlap:", self.spin_overlap),
-            ("Camera HFOV:", self.spin_hfov), ("Margin:", self.spin_margin),
+            ("Camera HFOV:", self.spin_hfov), ("Distance from fence:", self.spin_margin),
         ]):
             kl = QLabel(label)
             kl.setStyleSheet("color: #cbd5e1; font-size: 10px;")
             g3.addWidget(kl, row, 0)
             g3.addWidget(widget, row, 1)
         l3.addLayout(g3)
+        self.chk_rtk = QCheckBox("RTK FIXED on both drones (allows 3 m from fence)")
+        self.chk_rtk.setStyleSheet("color: #94a3b8; font-size: 9px;")
+        self.chk_rtk.toggled.connect(self._on_rtk_toggled)
+        l3.addWidget(self.chk_rtk)
         r_lay.addWidget(c3)
 
         # 4. Make Routes
@@ -427,6 +432,16 @@ class PlanPage(QWidget):
         )
         return sb
 
+    def _on_rtk_toggled(self, checked: bool):
+        if checked:
+            self.spin_margin.setMinimum(logic.MIN_FENCE_DIST_RTK)
+            self.chk_rtk.setStyleSheet("color: #34d399; font-size: 9px; font-weight: bold;")
+        else:
+            if self.spin_margin.value() < logic.MIN_FENCE_DIST_NO_RTK:
+                self.spin_margin.setValue(logic.MIN_FENCE_DIST_NO_RTK)
+            self.spin_margin.setMinimum(logic.MIN_FENCE_DIST_NO_RTK)
+            self.chk_rtk.setStyleSheet("color: #94a3b8; font-size: 9px;")
+
     def current_settings(self) -> logic.PlanSettings:
         return logic.PlanSettings(
             alt1=self.spin_alt1.value(),
@@ -435,6 +450,7 @@ class PlanPage(QWidget):
             overlap=self.spin_overlap.value(),
             hfov=self.spin_hfov.value(),
             margin=self.spin_margin.value(),
+            rtk_confirmed=self.chk_rtk.isChecked(),
         )
 
     def _on_toggle_nfz(self, checked: bool):
@@ -605,13 +621,20 @@ class PlanPage(QWidget):
         self.map_widget.overlap_pts = res["grid"]["overlap_pts_ll"]
         self.map_widget.update()
 
-        lines = [f"Best angle: {res['angle_deg']}°  |  Split: {res['split_frac']*100:.0f}%  |  Last finish: {res['makespan_min']:.1f} min"]
+        g = res["grid"]
+        src_tag = "OLD plan faster!" if res["source"] == "old" else f"NEW ({res['angle_deg']:.1f}°, split {res['split_frac']*100:.0f}%)"
+        old_t = f"{res['old_total_min']:.1f}m" if res["old_total_min"] is not None else "--"
+        gap_txt = f"{g['gap_count']} m² ({g['gap_pct']:.2f}%)"
+        lines = [
+            f"Plan: {src_tag} | Old={old_t} -> New={res['makespan_min']:.1f}m | Fence min={res['min_fence_dist_m']:.1f}m",
+            f"Gap: {gap_txt} [{res['gap_level']}] | Overlap: {g['overlap_count']} m²",
+        ]
         for did in (1, 2):
             i = self.infos[did]
             lines.append(
-                f"D{did} ({i['alt']:.0f}m): {i['area_ha']:.2f}ha, {i['lanes']}L ({i['lane']:.1f}m/ob={i['onboard_spacing']:.1f}m), "
+                f"D{did} ({i['alt']:.0f}m): {i['area_ha']:.2f}ha, {i['lanes']}L ({i['lane']:.1f}/ob={i['onboard_spacing']:.1f}m), "
                 f"{i['metres']:.0f}m, srch {i['search_min']:.1f}m, tot {i['minutes']:.1f}m, "
-                f"batt~{i['batt_pct']:.0f}%, cov {i['coverage_pct']:.1f}%, ret={'OK' if i['return_ok'] else 'BAD'}"
+                f"batt~{i['batt_pct']:.0f}%, fnc>={i['fence_dist_m']:.1f}m"
             )
         if res["warnings"]:
             lines.append("WARN: " + "; ".join(res["warnings"]))
@@ -619,6 +642,7 @@ class PlanPage(QWidget):
             lines.append("BLOCKED: " + "; ".join(res["block_reasons"]))
             self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
         elif res["warnings"]:
+            lines.append("UPLOAD ALLOWED (with warning)")
             self.lbl_routes.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
         else:
             lines.append(f"OK — ready to upload (saved to {self.out_dir})")
