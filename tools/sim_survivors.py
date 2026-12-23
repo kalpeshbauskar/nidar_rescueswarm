@@ -322,6 +322,8 @@ def main():
     if a.fps <= 0:
         raise SystemExit('STOP: --fps must be > 0.')
 
+    a.survivors = os.path.expanduser(a.survivors)
+    a.log = os.path.expanduser(a.log)
     true_survivors = read_survivors(a.survivors)
     rng = random.Random(a.seed)
     log_dir = new_log(a.log)

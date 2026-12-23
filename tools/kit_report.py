@@ -23,7 +23,7 @@ def clock(s):
     return f'{int(s // 60)} min {int(s % 60):02d} s'
 
 
-def read(path, first, open_pwm, closed_pwm):
+def read(path, first, open_pwm, closed_pwm, sysid=None):
     """Splits the log into flights (armed to disarmed)."""
     log = mavutil.mavlink_connection(path)
     flights, f, pos, last = [], None, None, {}
@@ -33,6 +33,8 @@ def read(path, first, open_pwm, closed_pwm):
         m = log.recv_match(type=['HEARTBEAT', 'GLOBAL_POSITION_INT', 'SERVO_OUTPUT_RAW'])
         if m is None:
             break
+        if sysid is not None and m.get_srcSystem() != sysid:
+            continue
         t, kind = m._timestamp, m.get_type()
         if kind == 'HEARTBEAT':
             if m.get_srcComponent() != 1 or m.type == 6:
@@ -69,11 +71,12 @@ def main():
     ap.add_argument('--first-servo', type=int, default=9)
     ap.add_argument('--open', type=int, default=2000)
     ap.add_argument('--closed', type=int, default=1000)
+    ap.add_argument('--sysid', type=int, default=None, help='optional MAVLink system ID filter')
     a = ap.parse_args()
     with open(os.path.expanduser(a.survivors)) as fh:
         people = [tuple(float(v) for v in ln.split(',')[:2]) for ln in fh
                   if ln.strip() and not ln.startswith('#')]
-    flights = read(os.path.expanduser(a.log), a.first_servo, a.open, a.closed)
+    flights = read(os.path.expanduser(a.log), a.first_servo, a.open, a.closed, a.sysid)
     if not flights:
         raise SystemExit('No flight found in this log.')
     f = next((x for x in reversed(flights) if x['drops']), flights[-1])
