@@ -1,2101 +1,2162 @@
 #!/usr/bin/env python3
 """
-NIDAR RESCUESWARM // TACTICAL MISSION CONTROL CENTRE
-===================================================
-Real-time ground control and mission visualization station for NIDAR dual-drone rescue swarm.
-Displays live camera feeds (annotated YOLO/SSD & raw Gazebo), flight HUD, real-time speed,
-altitude/height, 3D velocity, GPS/local coordinates, battery SOC, mission phase,
-payload delivery status, survivor detection logs, and 2D tactical swarm radar.
+NIDAR RescueSwarm // Mission Control Centre (Dual-Drone ArduCopter & ROS/Gazebo)
+================================================================================
+Single-screen ground monitoring station for two autonomous rescue drones.
+Displays live telemetry, search plans, map with numbered survivors, unified
+survivor list (with duplicate flagging), UDP H.264 video feeds, mission timer
+from first take-off (15 / 30 min marks), and ONE flight command only:
+ABORT ALL / RETURN HOME.
 
-Usage:
-    python3 control_centre.py [options]
-    ./run_control_centre.sh
+Never displays a value that was not received (shows "--" until data arrives,
+red NO LINK after 2 s without a heartbeat, greyed-out stale values).
+
+Usage (Ubuntu 22.04 WSL, no ROS required):
+    python3 control_centre.py --source mavlink \\
+        --drone1 udpin:127.0.0.1:14600 \\
+        --drone2 udpin:127.0.0.1:14610 \\
+        --plan1 ~/sim_test/search_d1_drone1.plan \\
+        --plan2 ~/sim_test/search_d2_drone2.plan
+
+Usage (legacy Gazebo/PX4 ROS2 source):
+    python3 control_centre.py --source ros
 """
-
-import os
-import sys
-import subprocess
-
-# ---------------------------------------------------------------------------
-# Automatic Environment Bootstrapper
-# Ensures ROS2 Jazzy, px4_msgs, nidar_vision, and Python venv are sourced
-# even if launched from a clean terminal without prior setup.
-# ---------------------------------------------------------------------------
-def _bootstrap_environment():
-    try:
-        import rclpy
-        from px4_msgs.msg import VehicleLocalPosition
-        return  # Environment already active
-    except ImportError:
-        pass
-
-    if os.environ.get('NIDAR_GCS_BOOTSTRAPPED') == '1':
-        return  # Prevent recursive loop if install missing
-
-    script_path = os.path.abspath(__file__)
-    env = os.environ.copy()
-    env['NIDAR_GCS_BOOTSTRAPPED'] = '1'
-    env['ROS_DOMAIN_ID'] = env.get('ROS_DOMAIN_ID', '88')
-    env['GZ_PARTITION'] = env.get('GZ_PARTITION', 'nidar_rescueswarm')
-    env['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
-    env['GZ_IP'] = '127.0.0.1'
-
-    bash_cmd = (
-        'source /opt/ros/jazzy/setup.bash 2>/dev/null || true; '
-        'source /home/kalpeshbauskar/px4_ros2_ws/install/setup.bash 2>/dev/null || true; '
-        'source /home/kalpeshbauskar/nidar_rescueswarm/ros2_ws/install/setup.bash 2>/dev/null || true; '
-        'source /home/kalpeshbauskar/nidar_rescueswarm/venv/bin/activate 2>/dev/null || true; '
-        f'exec python3 "{script_path}" ' + ' '.join(f'"{a}"' for a in sys.argv[1:])
-    )
-    os.execvpe('bash', ['bash', '-c', bash_cmd], env)
-
-_bootstrap_environment()
 
 import argparse
 import collections
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
+import re
+import select
+import socket
+import sys
 import threading
 import time
 
-# Configure Qt platform and system plugin path before cv2
-os.environ.setdefault('QT_QPA_PLATFORM', 'xcb')
-os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = '/usr/lib/x86_64-linux-gnu/qt5/plugins'
-os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE', '1')
-os.environ.setdefault('LIBGL_DRI3_DISABLE', '1')
-os.environ.setdefault('__GLX_VENDOR_LIBRARY_NAME', 'mesa')
+os.environ.setdefault("MAVLINK20", "1")
 
-# PyQt5 GUI
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
-from PyQt5.QtGui import QImage, QPixmap, QFont, QColor, QPainter, QPen, QBrush
-from PyQt5.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout,
-    QHBoxLayout, QGridLayout, QSplitter, QTabWidget, QFrame, QComboBox,
-    QProgressBar, QTextEdit, QGroupBox, QSizePolicy, QCheckBox,
-    QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea
-)
+# Configure Qt cleanly for both WSLg/desktop and headless offscreen testing
+if os.environ.get("QT_QPA_PLATFORM") is None and os.environ.get("DISPLAY"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+_QT_PLUGIN_DIR = "/usr/lib/x86_64-linux-gnu/qt5/plugins"
+if os.path.isdir(_QT_PLUGIN_DIR):
+    os.environ.setdefault("QT_QPA_PLATFORM_PLUGIN_PATH", _QT_PLUGIN_DIR)
+os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+os.environ.setdefault("LIBGL_DRI3_DISABLE", "1")
 
 import cv2
-# Re-assert system Qt plugin path in case cv2 overrides it
-os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = '/usr/lib/x86_64-linux-gnu/qt5/plugins'
 import numpy as np
 
-# ROS2
-import rclpy
-from rclpy.node import Node as RosNode
-from rclpy.qos import qos_profile_sensor_data as QOS_SENSOR
+if os.path.isdir(_QT_PLUGIN_DIR):
+    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = _QT_PLUGIN_DIR
 
-try:
-    from px4_msgs.msg import (
-        VehicleLocalPosition,
-        VehicleStatus,
-        VehicleAttitude,
-    )
-except ImportError:
-    VehicleLocalPosition = None
-    VehicleStatus = None
-    VehicleAttitude = None
-
-try:
-    from sensor_msgs.msg import Image as RosImage
-except ImportError:
-    RosImage = None
-
-try:
-    from std_msgs.msg import String as RosString
-except ImportError:
-    RosString = None
-
-try:
-    from vision_msgs.msg import Detection2DArray
-except ImportError:
-    Detection2DArray = None
-
-# Gazebo Transport
-try:
-    from gz.transport13 import Node as GzNode
-    from gz.msgs10.image_pb2 import Image as GzImage
-except ImportError:
-    GzNode = None
-    GzImage = None
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF, QBrush
+from PyQt5.QtCore import QPointF
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
 
 # ---------------------------------------------------------------------------
-# Geodetic & Coordinate Reference System (WGS84)
+# Constants & Protocol Mappings
 # ---------------------------------------------------------------------------
-WORLD_ORIGIN_LAT = 47.397971057728974
-WORLD_ORIGIN_LON = 8.546163739800146
-WORLD_ORIGIN_ALT = 0.0
-R_EARTH = 6371000.0
+EARTH_R = 6378137.0
+LINK_TIMEOUT_S = 2.0
+DUP_RADIUS_M = 5.0
+VIDEO_STALE_S = 2.0
+ABORT_MAX_RETRIES = 5
+ABORT_RETRY_INTERVAL_S = 1.0
+
+ARDUPILOT_MODES = {
+    0: "STABILIZE",
+    1: "ACRO",
+    2: "ALT_HOLD",
+    3: "AUTO",
+    4: "GUIDED",
+    5: "LOITER",
+    6: "RTL",
+    7: "CIRCLE",
+    9: "LAND",
+    11: "DRIFT",
+    13: "SPORT",
+    14: "FLIP",
+    15: "AUTOTUNE",
+    16: "POSHOLD",
+    17: "BRAKE",
+    18: "THROW",
+    19: "AVOID_ADSB",
+    20: "GUIDED_NOGPS",
+    21: "SMART_RTL",
+    22: "FLOWHOLD",
+    23: "FOLLOW",
+    24: "ZIGZAG",
+    25: "SYSTEMID",
+    26: "AUTOROTATE",
+    27: "AUTO_RTL",
+}
+
+GPS_FIX_TYPES = {
+    0: "NO GPS",
+    1: "NO FIX",
+    2: "2D FIX",
+    3: "3D FIX",
+    4: "3D DGPS",
+    5: "RTK FLOAT",
+    6: "RTK FIXED",
+    7: "STATIC",
+    8: "PPP",
+}
+
+MAV_RESULT_NAMES = {
+    0: "ACCEPTED",
+    1: "TEMP_REJECTED",
+    2: "DENIED",
+    3: "UNSUPPORTED",
+    4: "FAILED",
+    5: "IN_PROGRESS",
+    6: "CANCELLED",
+}
+
+MAV_CMD_WAYPOINT = 16
+MAV_CMD_RTL = 20
+MAV_CMD_TAKEOFF = 22
+MAV_COMP_ONBOARD_COMPUTER = 191
+
+# Fallback origin used only by the legacy ROS local-NED source
+ROS_ORIGIN_LAT = 47.397971057728974
+ROS_ORIGIN_LON = 8.546163739800146
 
 
-def local_to_wgs84(north_m: float, east_m: float, lat_0: float = WORLD_ORIGIN_LAT, lon_0: float = WORLD_ORIGIN_LON):
-    """Converts local NED coordinates (meters) to global WGS84 Geotag (Lat, Lon in degrees)."""
-    lat = lat_0 + (north_m / R_EARTH) * (180.0 / math.pi)
-    lon = lon_0 + (east_m / (R_EARTH * math.cos(math.radians(lat_0)))) * (180.0 / math.pi)
-    return lat, lon
+class LocalFrame:
+    """Flat-earth lat/lon <-> north/east metres conversion."""
+
+    def __init__(self, lat0: float, lon0: float):
+        self.lat0 = lat0
+        self.lon0 = lon0
+        self.kn = math.radians(1.0) * EARTH_R
+        self.ke = self.kn * math.cos(math.radians(lat0))
+
+    def ne(self, lat: float, lon: float):
+        return ((lat - self.lat0) * self.kn, (lon - self.lon0) * self.ke)
+
+    def ll(self, n: float, e: float):
+        return (self.lat0 + n / self.kn, self.lon0 + e / self.ke)
+
+
+def geo_dist_m(a, b) -> float:
+    fr = LocalFrame(a[0], a[1])
+    dn, de = fr.ne(b[0], b[1])
+    return math.hypot(dn, de)
+
+
+def fmt_num(val, spec: str = ".1f", suffix: str = "") -> str:
+    if val is None:
+        return "--"
+    try:
+        return f"{val:{spec}}{suffix}"
+    except Exception:
+        return "--"
+
+
+def fmt_hms(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+
+def utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 # ---------------------------------------------------------------------------
-# Telemetry State Data Container
+# Search Plan Loader (.plan JSON from make_search_plan.py)
+# ---------------------------------------------------------------------------
+class SearchPlan:
+    """Holds boundary polygon, search route waypoints, home and coverage info."""
+
+    def __init__(self, path: str, drone_id: int):
+        self.path = os.path.expanduser(path)
+        self.drone_id = drone_id
+        self.boundary = []          # [(lat, lon), ...]
+        self.home = None            # (lat, lon)
+        self.waypoints = []         # [(lat, lon), ...] (search WAYPOINT items only)
+        self.wp_seqs = []           # [1-based ArduPilot seq, ...] matching waypoints
+        self.total_items = 0        # mission item count (excl. home item 0)
+        self.search_alt = None
+        self.area_poly = []         # bounding hull polygon of search waypoints
+
+        with open(self.path, encoding="utf-8") as fh:
+            data = json.load(fh)
+
+        polys = data.get("geoFence", {}).get("polygons", [])
+        if polys:
+            raw = polys[0].get("polygon", [])
+            self.boundary = [(float(p[0]), float(p[1])) for p in raw]
+
+        mission = data.get("mission", {})
+        hp = mission.get("plannedHomePosition")
+        if hp and len(hp) >= 2:
+            self.home = (float(hp[0]), float(hp[1]))
+
+        items = mission.get("items", [])
+        self.total_items = len(items)
+        for idx, it in enumerate(items):
+            cmd = it.get("command")
+            params = it.get("params", [])
+            seq = idx + 1  # ArduPilot keeps home as seq 0
+            if cmd == MAV_CMD_WAYPOINT and len(params) >= 6:
+                lat, lon = float(params[4]), float(params[5])
+                self.waypoints.append((lat, lon))
+                self.wp_seqs.append(seq)
+                if self.search_alt is None and len(params) >= 7:
+                    self.search_alt = float(params[6])
+            elif cmd == MAV_CMD_TAKEOFF and self.search_alt is None and len(params) >= 7:
+                self.search_alt = float(params[6])
+
+        if self.waypoints:
+            self.area_poly = self._convex_hull_ll(self.waypoints)
+
+    @staticmethod
+    def _convex_hull_ll(pts):
+        """Monotonic chain convex hull on (lat, lon) tuples for shading each drone area."""
+        uniq = sorted(set(pts))
+        if len(uniq) <= 2:
+            return uniq
+
+        def cross(o, a, b):
+            return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+        lower = []
+        for p in uniq:
+            while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+                lower.pop()
+            lower.append(p)
+        upper = []
+        for p in reversed(uniq):
+            while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+                upper.pop()
+            upper.append(p)
+        return lower[:-1] + upper[:-1]
+
+    def progress_pct(self, current_seq, onboard_state=None):
+        """Returns 0..100 search completion estimate, or None if unknown."""
+        if not self.wp_seqs or current_seq is None:
+            return None
+        if onboard_state in ("SEARCH DONE (NO DELIV)", "DELIVER", "RETURNING", "LANDED"):
+            return 100.0
+        first_seq = self.wp_seqs[0]
+        last_seq = self.wp_seqs[-1]
+        if current_seq < first_seq:
+            return 0.0
+        if current_seq >= last_seq:
+            return 100.0
+        span = max(1, last_seq - first_seq)
+        return max(0.0, min(100.0, (current_seq - first_seq) * 100.0 / span))
+
+
+# ---------------------------------------------------------------------------
+# Session Logger (saves all telemetry, messages, commands in logs/<date_time>/)
+# ---------------------------------------------------------------------------
+class SessionLogger:
+    """Thread-safe JSONL session logger."""
+
+    def __init__(self, base_dir: str, meta: dict):
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.dir = Path(os.path.expanduser(base_dir)) / ts
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self._last_tel_write = {}
+
+        with open(self.dir / "session.json", "w", encoding="utf-8") as fh:
+            json.dump({"started_utc": utc_iso(), **meta}, fh, indent=2)
+
+        self._f_tel = open(self.dir / "telemetry.jsonl", "a", encoding="utf-8")
+        self._f_msg = open(self.dir / "messages.jsonl", "a", encoding="utf-8")
+        self._f_cmd = open(self.dir / "commands.jsonl", "a", encoding="utf-8")
+        self._tel_count = 0
+
+    def log_telemetry(self, drone_id: int, snapshot: dict, force: bool = False):
+        now = time.monotonic()
+        with self.lock:
+            if not force and (now - self._last_tel_write.get(drone_id, 0.0)) < 0.2:
+                return
+            self._last_tel_write[drone_id] = now
+            rec = {"ts_utc": utc_iso(), "drone_id": drone_id, **snapshot}
+            self._f_tel.write(json.dumps(rec) + "\n")
+            self._tel_count += 1
+            if self._tel_count % 10 == 0:
+                self._f_tel.flush()
+
+    def log_message(self, source: str, text: str, drone_id=None, severity=None, raw_type=None):
+        with self.lock:
+            rec = {
+                "ts_utc": utc_iso(),
+                "source": source,
+                "drone_id": drone_id,
+                "severity": severity,
+                "raw_type": raw_type,
+                "text": text,
+            }
+            self._f_msg.write(json.dumps(rec) + "\n")
+            self._f_msg.flush()
+
+    def log_command(self, action: str, drone_id: int, status: str, detail: str = ""):
+        with self.lock:
+            rec = {
+                "ts_utc": utc_iso(),
+                "action": action,
+                "drone_id": drone_id,
+                "status": status,
+                "detail": detail,
+            }
+            self._f_cmd.write(json.dumps(rec) + "\n")
+            self._f_cmd.flush()
+
+    def save_survivors(self, rows: list):
+        with self.lock:
+            with open(self.dir / "survivors.json", "w", encoding="utf-8") as fh:
+                json.dump(rows, fh, indent=2)
+
+    def close(self):
+        with self.lock:
+            for fh in (self._f_tel, self._f_msg, self._f_cmd):
+                try:
+                    fh.flush()
+                    fh.close()
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Unified Survivor Registry (never hides duplicates; marks them clearly)
+# ---------------------------------------------------------------------------
+class SurvivorRegistry:
+    """Thread-safe list of survivors reported by NIDAR STATUSTEXT messages."""
+
+    def __init__(self, dup_radius_m: float = DUP_RADIUS_M):
+        self.dup_radius_m = dup_radius_m
+        self.lock = threading.Lock()
+        self.items = []
+
+    def add(self, drone_id: int, lat: float, lon: float, source_msg: str = ""):
+        with self.lock:
+            sid = len(self.items) + 1
+            dup_of = []
+            for existing in self.items:
+                if geo_dist_m((existing["lat"], existing["lon"]), (lat, lon)) <= self.dup_radius_m:
+                    dup_of.append(existing["id"])
+                    if sid not in existing["dup_with"]:
+                        existing["dup_with"].append(sid)
+            rec = {
+                "id": sid,
+                "label": f"S{sid}",
+                "lat": lat,
+                "lon": lon,
+                "drone_id": drone_id,
+                "drone": f"D{drone_id}",
+                "ts_utc": utc_iso(),
+                "dup_with": dup_of,
+                "status": (
+                    f"POSSIBLE DUP ({', '.join(f'S{i}' for i in dup_of)})"
+                    if dup_of else "FOUND"
+                ),
+                "source_msg": source_msg,
+            }
+            self.items.append(rec)
+            # Re-label any earlier item that just gained a duplicate link
+            for existing in self.items[:-1]:
+                if existing["dup_with"]:
+                    existing["status"] = (
+                        f"POSSIBLE DUP ({', '.join(f'S{i}' for i in existing['dup_with'])})"
+                    )
+            return dict(rec), [dict(x) for x in self.items]
+
+    def snapshot(self):
+        with self.lock:
+            return [dict(x) for x in self.items]
+
+
+# ---------------------------------------------------------------------------
+# Drone Telemetry Container (strictly None until actually received)
 # ---------------------------------------------------------------------------
 class DroneTelemetry:
-    """Thread-safe telemetry state for a single rescue drone."""
-    def __init__(self, drone_id: int):
-        self.drone_id = drone_id  # 1 or 2
-        self.callsign = f"DRONE {drone_id} // {'ALPHA' if drone_id == 1 else 'BRAVO'}"
-        self.model_name = f"rescue_{drone_id - 1}"
+    """Thread-safe telemetry state for one drone. Nothing is pre-filled or faked."""
+
+    def __init__(self, drone_id: int, expected_sysid: int = None):
+        self.drone_id = drone_id
+        self.expected_sysid = expected_sysid if expected_sysid is not None else drone_id
         self.lock = threading.Lock()
 
-        # Connectivity & Timestamps
-        self.connected = False
-        self.last_seen = 0.0
-        self.px4_connected = False
-        self.swarm_connected = False
+        # Connectivity
+        self.last_heartbeat = None     # monotonic time of last autopilot heartbeat
+        self.sysid = None
+        self.wrong_sysid_seen = None
 
-        # Flight & Avionics
-        self.armed = False
-        self.nav_state = "INIT"
-        self.phase = "WAIT"
-        self.route_index = 0
-        self.route_total = 0
-        self.route_percent = 0.0
+        # Avionics (all None until received)
+        self.mode = None
+        self.mode_num = None
+        self.armed = None
+        self.lat = None
+        self.lon = None
+        self.rel_alt_m = None
+        self.vx = None
+        self.vy = None
+        self.vz = None
+        self.speed_h = None
+        self.climb_rate = None
+        self.heading_deg = None
+        self.roll_deg = None
+        self.pitch_deg = None
+        self.battery_pct = None
+        self.battery_v = None
+        self.battery_a = None
+        self.gps_fix = None
+        self.gps_fix_num = None
+        self.satellites = None
+        self.current_wp = None
+        self.home_lat = None
+        self.home_lon = None
+        self.hover_throttle = None     # Fixed crash: explicitly present, None unless sent
 
-        # Position (meters NED & Global Origin)
-        self.pos_n = 0.0
-        self.pos_e = -5.0 if drone_id == 1 else 5.0
-        self.pos_d = 0.0
-        self.altitude_agl = 0.0  # Height above ground (-down)
-        self.target_alt = 25.0
-        self.home_n = 0.0
-        self.home_e = -5.0 if drone_id == 1 else 5.0
-        self.lat, self.lon = local_to_wgs84(self.pos_n, self.pos_e)
+        # Flight timing
+        self.took_off_at = None        # monotonic timestamp when armed & rel_alt > 1.0
 
-        # Velocities & Speeds (m/s)
-        self.vx = 0.0
-        self.vy = 0.0
-        self.vz = 0.0
-        self.speed_h = 0.0  # Horizontal Ground Speed
-        self.speed_v = 0.0  # Climb / Descent Rate
-        self.speed_3d = 0.0 # Total 3D Speed
+        # NIDAR onboard mission messages (exact strings from onboard_mission.py)
+        self.plan_ok = None            # True / False / None
+        self.plan_info = None
+        self.bays_closed = None        # True / False / None
+        self.onboard_state = None
+        self.kits_dropped = None
+        self.kits_planned = None
+        self.survivors_count = 0
+        self.camera_alert = False
+        self.last_nidar_msg = None
 
-        # Attitude (deg)
-        self.roll = 0.0
-        self.pitch = 0.0
-        self.yaw = 0.0
+        # Abort / RTL command tracking
+        self.abort_status = None       # e.g. "SENDING", "ACCEPTED", "RETRYING", "FAILED"
+        self.abort_detail = None
 
-        # Hardware & Battery
-        self.battery_soc = 100.0
-        self.voltage = 25.2
-        self.current = 0.0
-        self.power = 0.0
-        self.est_flight_time_min = 30.7
-        self.auw_kg = 8.15  # Final Ordered BOM loaded AUW with 5 relief canisters
-        self.tw_ratio = 2.95
+        # Live position trail [(lat, lon), ...]
+        self.trail = collections.deque(maxlen=600)
 
-        # Deliveries & Detections (5 Canisters per drone, 10 Fleet Total)
-        self.packages_remaining = 5
-        self.packages_total = 5
-        self.deliveries_count = 0
-        self.detections_count = 0
-        self.last_detection_text = "No victims in sector"
-        self.last_detection_time = 0.0
-        self.latest_drop = None
-        self.latest_drop_error_m = None
-        self.drops_history = []
-        self.detections_list = []
+    def link_age(self, now: float = None):
+        if self.last_heartbeat is None:
+            return None
+        if now is None:
+            now = time.monotonic()
+        return now - self.last_heartbeat
 
-        # Intercommunication & Mesh Network
-        self.net_ip = f"10.42.0.1{drone_id}"
-        self.net_carrier = "MESH_5.8G"
-        self.net_wifi_status = "OPERATIONAL"
-        self.net_rfd_status = "STANDBY_SYNCED"
-        self.peer_dist = 10.0
-        self.peer_conn = True
+    def is_link_ok(self, now: float = None) -> bool:
+        age = self.link_age(now)
+        return age is not None and age <= LINK_TIMEOUT_S
 
-        # Flight History Trail for Radar Map (North, East)
-        self.trail = collections.deque(maxlen=200)
-
-    def get_gps(self):
-        return local_to_wgs84(self.pos_n, self.pos_e)
-
-    def get_dist_to_home(self):
-        return math.hypot(self.pos_n - self.home_n, self.pos_e - self.home_e)
-
-    def update_from_swarm_json(self, d: dict):
+    def snapshot(self) -> dict:
         with self.lock:
             now = time.monotonic()
-            self.connected = True
-            self.swarm_connected = True
-            self.last_seen = now
-
-            pos = d.get("position", {})
-            if pos.get("north_m") is not None:
-                self.pos_n = float(pos["north_m"])
-                self.pos_e = float(pos["east_m"])
-                self.pos_d = float(pos["down_m"])
-                self.altitude_agl = float(pos.get("altitude_m", -self.pos_d))
-                self.lat, self.lon = self.get_gps()
-                self.trail.append((self.pos_n, self.pos_e))
-
-            vel = d.get("velocity", {})
-            if vel.get("north_mps") is not None:
-                self.vx = float(vel["north_mps"])
-                self.vy = float(vel["east_mps"])
-                self.vz = float(vel["down_mps"])
-
-            spd = d.get("speed", {})
-            if spd.get("horizontal_mps") is not None:
-                self.speed_h = float(spd["horizontal_mps"])
-                self.speed_v = float(spd.get("vertical_mps", -self.vz))
-                self.speed_3d = float(spd.get("total_mps", math.sqrt(self.speed_h**2 + self.speed_v**2)))
-            else:
-                self.speed_h = math.hypot(self.vx, self.vy)
-                self.speed_v = -self.vz
-                self.speed_3d = math.sqrt(self.vx**2 + self.vy**2 + self.vz**2)
-
-            att = d.get("attitude", {})
-            if att.get("roll_deg") is not None:
-                self.roll = float(att["roll_deg"])
-                self.pitch = float(att["pitch_deg"])
-                self.yaw = float(att["yaw_deg"])
-
-            armed_code = d.get("armed")
-            if armed_code is not None:
-                self.armed = (armed_code == 2)
-
-            nav_code = d.get("nav_state")
-            if nav_code is not None:
-                self.nav_state = "OFFBOARD" if nav_code == 14 else f"MODE_{nav_code}"
-
-            msn = d.get("mission", {})
-            self.phase = msn.get("phase", self.phase)
-            self.route_index = msn.get("route_index", self.route_index)
-            self.route_total = msn.get("route_total", self.route_total)
-            self.route_percent = msn.get("route_percent", self.route_percent)
-            self.detections_count = msn.get("detections", self.detections_count)
-            self.deliveries_count = msn.get("deliveries", self.deliveries_count)
-
-            hw = d.get("hardware", {})
-            bat = hw.get("battery", {})
-            if bat.get("soc_pct") is not None:
-                self.battery_soc = float(bat["soc_pct"])
-                self.voltage = float(bat.get("voltage_v", self.voltage))
-                self.current = float(bat.get("current_a", self.current))
-                self.power = float(bat.get("power_w", self.power))
-                self.est_flight_time_min = float(bat.get("remaining_minutes", self.est_flight_time_min))
-
-            pld = hw.get("payload", {})
-            if pld.get("packages_remaining") is not None:
-                self.packages_remaining = int(pld["packages_remaining"])
-                self.packages_total = int(pld.get("initial_packages", self.packages_total))
-                self.auw_kg = float(pld.get("auw_kg", self.auw_kg))
-                self.tw_ratio = float(pld.get("tw_ratio", self.tw_ratio))
-
-            net = hw.get("network", {})
-            if net:
-                self.net_ip = net.get("static_ip", self.net_ip)
-                self.net_carrier = net.get("carrier", self.net_carrier)
-                self.net_wifi_status = net.get("wifi_status", self.net_wifi_status)
-                self.net_rfd_status = net.get("rfd_status", self.net_rfd_status)
-
-            lr = d.get("latest_release")
-            if lr:
-                self.latest_drop = lr
-                self.latest_drop_error_m = lr.get("radial_distance_error_m")
-
-            drops = d.get("drops")
-            if drops is not None:
-                self.drops_history = drops
-                self.deliveries_count = len(drops)
-
-            dets = d.get("detections_list")
-            if dets is not None:
-                self.detections_list = dets
-
-    def update_from_px4_local_pos(self, msg):
-        with self.lock:
-            # Fallback if swarm state topic is not yet publishing
-            self.connected = True
-            self.px4_connected = True
-            self.last_seen = time.monotonic()
-            self.pos_n = float(msg.x)
-            self.pos_e = float(msg.y)
-            self.pos_d = float(msg.z)
-            self.altitude_agl = float(-msg.z)
-            self.vx = float(msg.vx)
-            self.vy = float(msg.vy)
-            self.vz = float(msg.vz)
-            self.speed_h = math.hypot(self.vx, self.vy)
-            self.speed_v = -self.vz
-            self.speed_3d = math.sqrt(self.vx**2 + self.vy**2 + self.vz**2)
-            self.yaw = math.degrees(float(msg.heading))
-            self.trail.append((self.pos_n, self.pos_e))
-
-    def update_from_px4_status(self, msg):
-        with self.lock:
-            self.connected = True
-            self.armed = (getattr(msg, 'arming_state', 0) == 2)
-            nav = getattr(msg, 'nav_state', 0)
-            self.nav_state = "OFFBOARD" if nav == 14 else f"MODE_{nav}"
-
-    def update_from_px4_attitude(self, msg):
-        with self.lock:
-            q = msg.q
-            sinr_cosp = 2 * (q[0] * q[1] + q[2] * q[3])
-            cosr_cosp = 1 - 2 * (q[1] * q[1] + q[2] * q[2])
-            sinp = 2 * (q[0] * q[2] - q[1] * q[3])
-            sinp = max(-1.0, min(1.0, sinp))
-            siny_cosp = 2 * (q[0] * q[3] + q[1] * q[2])
-            cosy_cosp = 1 - 2 * (q[2] * q[2] + q[3] * q[3])
-            self.roll = math.degrees(math.atan2(sinr_cosp, cosr_cosp))
-            self.pitch = math.degrees(math.asin(sinp))
-            self.yaw = math.degrees(math.atan2(siny_cosp, cosy_cosp))
+            age = self.link_age(now)
+            return {
+                "sysid": self.sysid,
+                "link_ok": (age is not None and age <= LINK_TIMEOUT_S),
+                "link_age_s": round(age, 2) if age is not None else None,
+                "mode": self.mode,
+                "armed": self.armed,
+                "lat": self.lat,
+                "lon": self.lon,
+                "rel_alt_m": self.rel_alt_m,
+                "speed_h": self.speed_h,
+                "climb_rate": self.climb_rate,
+                "heading_deg": self.heading_deg,
+                "battery_pct": self.battery_pct,
+                "battery_v": self.battery_v,
+                "battery_a": self.battery_a,
+                "gps_fix": self.gps_fix,
+                "satellites": self.satellites,
+                "current_wp": self.current_wp,
+                "home_lat": self.home_lat,
+                "home_lon": self.home_lon,
+                "hover_throttle": self.hover_throttle,
+                "took_off_at": self.took_off_at,
+                "plan_ok": self.plan_ok,
+                "plan_info": self.plan_info,
+                "bays_closed": self.bays_closed,
+                "onboard_state": self.onboard_state,
+                "kits_dropped": self.kits_dropped,
+                "kits_planned": self.kits_planned,
+                "survivors_count": self.survivors_count,
+                "camera_alert": self.camera_alert,
+                "last_nidar_msg": self.last_nidar_msg,
+                "abort_status": self.abort_status,
+                "abort_detail": self.abort_detail,
+                "trail": list(self.trail),
+            }
 
 
 # ---------------------------------------------------------------------------
-# Background ROS2 & Gazebo Communications Worker
+# NIDAR STATUSTEXT Parser (exact messages from nidar_ardupilot/onboard_mission.py)
 # ---------------------------------------------------------------------------
-class CommunicationsManager:
-    """Manages ROS2 and Gazebo transport subscriptions asynchronously."""
-    def __init__(self, drones: dict):
-        self.drones = drones
+_RE_SURVIVOR = re.compile(r"^SURVIVOR\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$")
+_RE_KIT = re.compile(r"^KIT\s+(\d+)\s+of\s+(\d+)\s+dropped$")
+_RE_DELIVERING = re.compile(r"^delivering\s+(\d+)\s+kits$")
+_RE_PLAN_OK = re.compile(r"^plan ok:\s*(.+)$")
+
+
+def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
+                            logger: SessionLogger, event_cb, raw_text: str, severity=None):
+    """Parses STATUSTEXT sent by onboard_mission.py (prefixed with 'NIDAR ')."""
+    text = raw_text.strip("\x00 ").strip()
+    if not text:
+        return
+    logger.log_message(f"D{drone.drone_id}_MSG", text, drone_id=drone.drone_id,
+                       severity=severity, raw_type="STATUSTEXT")
+    if not text.startswith("NIDAR "):
+        event_cb(f"D{drone.drone_id}", text)
+        return
+
+    body = text[6:].strip()
+    event_cb(f"D{drone.drone_id} NIDAR", body)
+
+    with drone.lock:
+        drone.last_nidar_msg = body
+        m_plan = _RE_PLAN_OK.match(body)
+        if m_plan:
+            drone.plan_ok = True
+            drone.plan_info = m_plan.group(1)
+        elif body in (
+            "plan is not a NIDAR search plan",
+            "no fence on the Pixhawk",
+            "fence is switched off",
+            "could not read the fence settings",
+            "plan could not be read again",
+        ) or body.startswith(("FENCE_ALT_MAX is too low", "FENCE_RADIUS is too small")):
+            drone.plan_ok = False
+            drone.plan_info = body
+        elif body == "bays closed":
+            drone.bays_closed = True
+        elif body in (
+            "servo outputs refused, no delivery",
+            "servo outputs not ready, no delivery",
+        ):
+            drone.bays_closed = False
+        elif body == "search started":
+            drone.onboard_state = "SEARCH"
+        elif body == "search done, delivery is switched off":
+            drone.onboard_state = "SEARCH DONE (NO DELIV)"
+        elif body == "all kits dropped, returning home":
+            drone.onboard_state = "RETURNING"
+        elif body == "landed":
+            drone.onboard_state = "LANDED"
+        elif body in ("mode changed, standing down", "flight mode changed, standing down"):
+            drone.onboard_state = "STOPPED"
+        elif body == "NO CAMERA PICTURES":
+            drone.camera_alert = True
+        elif body == "no plan was loaded, watching only":
+            drone.plan_ok = False
+            drone.onboard_state = "WATCHING ONLY"
+
+        m_del = _RE_DELIVERING.match(body)
+        if m_del:
+            drone.kits_planned = int(m_del.group(1))
+            drone.onboard_state = "DELIVER"
+
+        m_kit = _RE_KIT.match(body)
+        if m_kit:
+            drone.kits_dropped = int(m_kit.group(1))
+            drone.kits_planned = int(m_kit.group(2))
+
+    m_srv = _RE_SURVIVOR.match(body)
+    if m_srv:
+        lat, lon = float(m_srv.group(1)), float(m_srv.group(2))
+        rec, all_rows = survivors.add(drone.drone_id, lat, lon, source_msg=body)
+        with drone.lock:
+            drone.survivors_count += 1
+        logger.save_survivors(all_rows)
+        if rec["dup_with"]:
+            event_cb(
+                f"D{drone.drone_id} DUP?",
+                f"{rec['label']} at {lat:.6f}, {lon:.6f} ({rec['status']})",
+            )
+
+
+# ---------------------------------------------------------------------------
+# UDP H.264 Video Receiver (non-blocking to GUI; cleanly shows NO VIDEO)
+# ---------------------------------------------------------------------------
+class UdpVideoReader:
+    """Listens on a UDP port for H.264 video without stalling or spamming logs."""
+
+    def __init__(self, drone_id: int, port: int):
+        self.drone_id = drone_id
+        self.port = int(port)
         self.lock = threading.Lock()
-        self.event_queue = collections.deque(maxlen=200)
-
-        # Video buffers: (cv_frame, timestamp_monotonic, source_tag)
-        self.frames = {
-            1: {"annotated": None, "raw": None, "gz": None, "fps": 0.0, "fc": 0, "last_t": time.monotonic()},
-            2: {"annotated": None, "raw": None, "gz": None, "fps": 0.0, "fc": 0, "last_t": time.monotonic()},
-        }
-
-        self.ros_node = None
-        self.gz_node = None
-        self._running = True
-
-    def post_event(self, source: str, message: str):
-        self.event_queue.append((source, message))
+        self.frame = None
+        self.frame_ts = None
+        self.running = False
+        self._thread = None
 
     def start(self):
-        # Start Gazebo Transport subscriber thread
-        if GzNode is not None:
-            t_gz = threading.Thread(target=self._run_gz, daemon=True, name="GzTransportThread")
-            t_gz.start()
-
-        # Start ROS2 subscriber thread
-        t_ros = threading.Thread(target=self._run_ros, daemon=True, name="Ros2SpinThread")
-        t_ros.start()
-
-    def _run_gz(self):
-        try:
-            self.gz_node = GzNode()
-            # Subscribe to raw camera feeds directly from Gazebo
-            self.gz_node.subscribe(GzImage, "/rescue_0/camera", lambda m: self._gz_img_cb(1, m))
-            self.gz_node.subscribe(GzImage, "/rescue_0/camera/image_raw", lambda m: self._gz_img_cb(1, m))
-            self.gz_node.subscribe(GzImage, "/rescue_1/camera", lambda m: self._gz_img_cb(2, m))
-            self.gz_node.subscribe(GzImage, "/rescue_1/camera/image_raw", lambda m: self._gz_img_cb(2, m))
-            self.post_event("GAZEBO", "Connected to Gazebo transport image topics")
-        except Exception as e:
-            self.post_event("GAZEBO_ERR", f"Gz transport init error: {e}")
-
-    def _gz_img_cb(self, drone_id: int, msg):
-        try:
-            data = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)[:, :msg.width * 3].reshape(msg.height, msg.width, 3)
-            # Gazebo outputs RGB, convert to BGR for OpenCV processing
-            bgr = cv2.cvtColor(data, cv2.COLOR_RGB2BGR)
-            self._store_frame(drone_id, bgr, "gz")
-        except Exception:
-            pass
-
-    def _run_ros(self):
-        try:
-            if not rclpy.ok():
-                rclpy.init(args=None)
-            self.ros_node = RosNode("nidar_mission_control_centre")
-            self.post_event("ROS2", f"ROS2 initialized on Domain {os.environ.get('ROS_DOMAIN_ID', '88')}")
-
-            # Drone 1 Subscriptions
-            self._setup_drone_ros_subs(1, "drone1", "rescue_0")
-            # Drone 2 Subscriptions
-            self._setup_drone_ros_subs(2, "drone2", "rescue_1")
-
-            rclpy.spin(self.ros_node)
-        except Exception as e:
-            self.post_event("ROS2_ERR", f"ROS2 exception: {e}")
-
-    def _setup_drone_ros_subs(self, drone_id: int, port_ns: str, model_ns: str):
-        node = self.ros_node
-
-        # High-level Swarm State (JSON from mission.py)
-        if RosString is not None:
-            node.create_subscription(
-                RosString,
-                f"/swarm/{port_ns}/state",
-                lambda m, did=drone_id: self._swarm_cb(did, m),
-                10
-            )
-
-        # PX4 Direct Fallbacks
-        if VehicleLocalPosition is not None:
-            node.create_subscription(
-                VehicleLocalPosition,
-                f"/{port_ns}/fmu/out/vehicle_local_position_v1",
-                lambda m, did=drone_id: self.drones[did].update_from_px4_local_pos(m),
-                QOS_SENSOR
-            )
-            node.create_subscription(
-                VehicleLocalPosition,
-                f"/{port_ns}/fmu/out/vehicle_local_position",
-                lambda m, did=drone_id: self.drones[did].update_from_px4_local_pos(m),
-                QOS_SENSOR
-            )
-
-        if VehicleStatus is not None:
-            node.create_subscription(
-                VehicleStatus,
-                f"/{port_ns}/fmu/out/vehicle_status_v4",
-                lambda m, did=drone_id: self.drones[did].update_from_px4_status(m),
-                QOS_SENSOR
-            )
-
-        if VehicleAttitude is not None:
-            node.create_subscription(
-                VehicleAttitude,
-                f"/{port_ns}/fmu/out/vehicle_attitude",
-                lambda m, did=drone_id: self.drones[did].update_from_px4_attitude(m),
-                QOS_SENSOR
-            )
-
-        # Camera feeds from ROS2
-        if RosImage is not None:
-            # Annotated feeds from SSD / YOLO
-            node.create_subscription(
-                RosImage,
-                f"/{model_ns}/ssd/image_annotated",
-                lambda m, did=drone_id: self._ros_img_cb(did, m, "annotated"),
-                QOS_SENSOR
-            )
-            node.create_subscription(
-                RosImage,
-                f"/{model_ns}/yolo/image_annotated",
-                lambda m, did=drone_id: self._ros_img_cb(did, m, "annotated"),
-                QOS_SENSOR
-            )
-            # Raw bridged camera feed
-            node.create_subscription(
-                RosImage,
-                f"/{model_ns}/camera/image_raw",
-                lambda m, did=drone_id: self._ros_img_cb(did, m, "raw"),
-                QOS_SENSOR
-            )
-
-        # Detections
-        if Detection2DArray is not None:
-            node.create_subscription(
-                Detection2DArray,
-                f"/{model_ns}/ssd/detections",
-                lambda m, did=drone_id: self._det_cb(did, m, "SSD"),
-                10
-            )
-            node.create_subscription(
-                Detection2DArray,
-                f"/{model_ns}/yolo/detections",
-                lambda m, did=drone_id: self._det_cb(did, m, "YOLO"),
-                10
-            )
-
-    def _swarm_cb(self, drone_id: int, msg):
-        try:
-            d = json.loads(msg.data)
-            self.drones[drone_id].update_from_swarm_json(d)
-        except Exception:
-            pass
-
-    def _ros_img_cb(self, drone_id: int, msg, category: str):
-        try:
-            # Fast numpy decode
-            h, w = msg.height, msg.width
-            encoding = getattr(msg, 'encoding', 'bgr8')
-            if encoding in ['bgr8', 'rgb8']:
-                data = np.frombuffer(msg.data, dtype=np.uint8).reshape((h, w, 3))
-                if encoding == 'rgb8':
-                    data = cv2.cvtColor(data, cv2.COLOR_RGB2BGR)
-                self._store_frame(drone_id, data, category)
-        except Exception:
-            pass
-
-    def _det_cb(self, drone_id: int, msg, detector_name: str):
-        if not msg.detections:
+        if self.port <= 0:
             return
-        d = self.drones[drone_id]
-        with d.lock:
-            cnt = len(msg.detections)
-            conf = msg.detections[0].results[0].hypothesis.score if msg.detections[0].results else 0.0
-            d.last_detection_text = f"{detector_name}: {cnt} Person(s) (Conf: {conf*100:.1f}%)"
-            d.last_detection_time = time.monotonic()
-        self.post_event(f"DRONE_{drone_id}", f"Victim detected by {detector_name} (Conf: {conf*100:.1f}%) at [N: {d.pos_n:.1f}m, E: {d.pos_e:.1f}m]")
+        self.running = True
+        self._thread = threading.Thread(target=self._run, daemon=True, name=f"VideoD{self.drone_id}")
+        self._thread.start()
 
-    def _store_frame(self, drone_id: int, frame, category: str):
-        with self.lock:
-            now = time.monotonic()
-            rec = self.frames[drone_id]
-            rec[category] = (frame, now)
-            rec["fc"] += 1
-            dt = now - rec["last_t"]
-            if dt >= 1.0:
-                rec["fps"] = rec["fc"] / dt
-                rec["fc"] = 0
-                rec["last_t"] = now
-
-    def get_latest_frame(self, drone_id: int, preference: str = "auto"):
-        """
-        Returns (frame, fps, active_source_name).
-        preference can be: 'auto' (prefer annotated -> raw -> gz), 'raw', 'annotated'
-        """
-        with self.lock:
-            rec = self.frames[drone_id]
-            fps = rec["fps"]
-            now = time.monotonic()
-
-            ann_entry = rec["annotated"]
-            raw_entry = rec["raw"]
-            gz_entry = rec["gz"]
-
-            # Filter stale entries (> 2.0s)
-            has_ann = (ann_entry is not None and (now - ann_entry[1]) < 2.0)
-            has_raw = (raw_entry is not None and (now - raw_entry[1]) < 2.0)
-            has_gz = (gz_entry is not None and (now - gz_entry[1]) < 2.0)
-
-            if preference == "annotated" and has_ann:
-                return ann_entry[0], fps, "AI Annotated (ROS2)"
-            elif preference == "raw":
-                if has_raw:
-                    return raw_entry[0], fps, "Raw Camera (ROS2)"
-                elif has_gz:
-                    return gz_entry[0], fps, "Raw Camera (Gazebo)"
-            else: # auto
-                if has_ann:
-                    return ann_entry[0], fps, "AI Annotated (Live)"
-                elif has_raw:
-                    return raw_entry[0], fps, "Raw Camera (ROS2)"
-                elif has_gz:
-                    return gz_entry[0], fps, "Raw Camera (Gazebo)"
-
-            return None, 0.0, "NO SIGNAL"
-
-    def shutdown(self):
-        self._running = False
-        if self.ros_node is not None:
-            self.ros_node.destroy_node()
-        rclpy.shutdown()
-
-
-# ---------------------------------------------------------------------------
-# HUD (Heads-Up Display) Video Generator & Standby Synthesizer
-# ---------------------------------------------------------------------------
-class HudRenderer:
-    """Renders professional flight HUD overlays, electronic image stabilization (EIS), and animated standby screens."""
-
-    @staticmethod
-    def stabilize_frame(frame: np.ndarray, roll: float, pitch: float) -> np.ndarray:
-        """Applies smooth electronic attitude stabilization to keep the live camera horizon level."""
-        if frame is None or (abs(roll) < 0.05 and abs(pitch) < 0.05):
-            return frame
+    def _wait_for_udp_packets(self) -> bool:
+        """Waits silently until UDP traffic arrives on self.port before opening FFmpeg."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            h, w = frame.shape[:2]
-            cx, cy = w // 2, h // 2
-            # 63 deg HFOV -> ~49.4 deg VFOV (4:3 aspect)
-            pixels_per_deg_v = h / 49.4
-            # Clamp stabilization range to +-15 deg to avoid severe border artifacts
-            c_roll = max(-15.0, min(15.0, float(roll)))
-            c_pitch = max(-15.0, min(15.0, float(pitch)))
-            # Rotate around optical center to counteract aircraft roll
-            m = cv2.getRotationMatrix2D((cx, cy), -c_roll, 1.0)
-            # Smooth vertical damping to counteract flight pitch oscillation
-            m[1, 2] += c_pitch * (pixels_per_deg_v * 0.4)
-            return cv2.warpAffine(frame, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
-        except Exception:
-            return frame
+            sock.bind(("0.0.0.0", self.port))
+            sock.setblocking(False)
+            while self.running:
+                readable, _, _ = select.select([sock], [], [], 0.5)
+                if readable:
+                    return True
+        except OSError:
+            time.sleep(1.0)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        return False
 
-    @staticmethod
-    def draw_hud(frame: np.ndarray, telemetry: DroneTelemetry, fps: float, source_label: str, stabilize: bool = True) -> np.ndarray:
-        out = frame.copy()
-        with telemetry.lock:
-            spd_h = telemetry.speed_h
-            spd_v = telemetry.speed_v
-            spd_3d = telemetry.speed_3d
-            alt = telemetry.altitude_agl
-            target_alt = telemetry.target_alt
-            roll = telemetry.roll
-            pitch = telemetry.pitch
-            yaw = telemetry.yaw
-            phase = telemetry.phase
-            armed = telemetry.armed
-            callsign = telemetry.callsign
-            det_text = telemetry.last_detection_text
-            det_recent = (time.monotonic() - telemetry.last_detection_time) < 3.0
-            pos_n = telemetry.pos_n
-            pos_e = telemetry.pos_e
-            lat, lon = telemetry.get_gps()
-            dist_home = telemetry.get_dist_to_home()
-            pkgs_rem = telemetry.packages_remaining
-            pkgs_tot = telemetry.packages_total
-            pkgs_drp = max(0, pkgs_tot - pkgs_rem)
-            peer_dist = telemetry.peer_dist
-            latest_drop_err = telemetry.latest_drop_error_m
+    def _run(self):
+        while self.running:
+            if not self._wait_for_udp_packets():
+                break
+            url = f"udp://0.0.0.0:{self.port}?overrun_nonfatal=1&fifo_size=50000000"
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                cap.release()
+                time.sleep(1.0)
+                continue
+            try:
+                empty_reads = 0
+                while self.running:
+                    ok, img = cap.read()
+                    if ok and img is not None:
+                        empty_reads = 0
+                        with self.lock:
+                            self.frame = img
+                            self.frame_ts = time.monotonic()
+                    else:
+                        empty_reads += 1
+                        if empty_reads > 10:
+                            break
+                        time.sleep(0.05)
+            finally:
+                cap.release()
 
-        # Apply Electronic Image Stabilization (EIS) to lock the downward view flat & level
-        if stabilize:
-            out = HudRenderer.stabilize_frame(out, roll, pitch)
+    def get_frame(self):
+        """Returns (frame_bgr, status_text) — None if absent or stale (> 2 s)."""
+        if self.port <= 0:
+            return None, "NO VIDEO (DISABLED)"
+        with self.lock:
+            if self.frame is None or self.frame_ts is None:
+                return None, f"NO VIDEO (UDP {self.port})"
+            if (time.monotonic() - self.frame_ts) > VIDEO_STALE_S:
+                return None, f"NO VIDEO (UDP {self.port})"
+            return self.frame.copy(), f"LIVE (UDP {self.port})"
 
-        h, w = out.shape[:2]
-        cx, cy = w // 2, h // 2
-
-        # Tactical Corner Brackets
-        c_len = 25
-        c_col = (0, 220, 255) # Cyan
-        for x, y, dx, dy in [
-            (20, 20, c_len, c_len),
-            (w - 20, 20, -c_len, c_len),
-            (20, h - 20, c_len, -c_len),
-            (w - 20, h - 20, -c_len, -c_len),
-        ]:
-            cv2.line(out, (x, y), (x + dx, y), c_col, 2)
-            cv2.line(out, (x, y), (x, y + dy), c_col, 2)
-
-        # Center Crosshair & Pitch Horizon
-        cv2.drawMarker(out, (cx, cy), (0, 255, 200), cv2.MARKER_CROSS, 18, 1)
-
-        # Horizon line rotated by roll and offset by pitch
-        rad = math.radians(roll)
-        cos_r, sin_r = math.cos(rad), math.sin(rad)
-        p_offset = int(pitch * 2.0) # 2 pixels per degree of pitch
-        hl = 70
-        x1 = int(cx - hl * cos_r - p_offset * sin_r)
-        y1 = int(cy - hl * sin_r + p_offset * cos_r)
-        x2 = int(cx + hl * cos_r - p_offset * sin_r)
-        y2 = int(cy + hl * sin_r + p_offset * cos_r)
-        cv2.line(out, (x1, y1), (x2, y2), (0, 255, 200), 2)
-        # Small horizon wings
-        cv2.line(out, (cx - 100, cy), (cx - 40, cy), (0, 200, 200), 1)
-        cv2.line(out, (cx + 40, cy), (cx + 100, cy), (0, 200, 200), 1)
-
-        # TOP BAR: Callsign, Heading, Phase, Inter-Drone Link, FPS
-        cv2.rectangle(out, (0, 0), (w, 34), (10, 15, 22), -1)
-        cv2.line(out, (0, 34), (w, 34), (0, 200, 255), 1)
-
-        # Callsign badge
-        cv2.putText(out, callsign, (14, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 230, 255), 2)
-
-        # Heading Tape in Center
-        hdg_str = f"HDG: {int(yaw % 360):03d}\u00b0"
-        (tw, _), _ = cv2.getTextSize(hdg_str, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-        cv2.putText(out, hdg_str, (cx - tw // 2, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
-
-        # Mode / Phase & Source
-        right_info = f"[{phase}]  {source_label} ({fps:.1f} FPS)"
-        (rw, _), _ = cv2.getTextSize(right_info, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-        cv2.putText(out, right_info, (w - rw - 14, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 255, 150), 1)
-
-        # SUB-HEADER: Inter-Drone Mesh Link Indicator
-        peer_id = 2 if telemetry.drone_id == 1 else 1
-        mesh_str = f"\u229e MESH LINK: PEER D{peer_id} @ {peer_dist:.1f}m (SYNCED <4ms)"
-        cv2.putText(out, mesh_str, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 220, 255), 1)
-
-        # LEFT TAPE: SPEED READOUT (m/s & km/h)
-        cv2.rectangle(out, (12, cy - 65), (135, cy + 65), (15, 20, 30), -1)
-        cv2.rectangle(out, (12, cy - 65), (135, cy + 65), (0, 200, 255), 1)
-        cv2.putText(out, "GND SPEED", (18, cy - 46), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 200, 255), 1)
-        cv2.putText(out, f"{spd_h:.2f} m/s", (18, cy - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (255, 255, 255), 2)
-        cv2.putText(out, f"{spd_h * 3.6:.1f} km/h", (18, cy + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 220, 255), 1)
-        arrow = "\u25b2" if spd_v > 0.1 else ("\u25bc" if spd_v < -0.1 else "\u25ac")
-        cv2.putText(out, f"{arrow} Vz: {spd_v:+.1f} m/s", (18, cy + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 200), 1)
-        cv2.putText(out, f"3D: {spd_3d:.1f} m/s", (18, cy + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 180, 200), 1)
-
-        # RIGHT TAPE: ALTITUDE / HEIGHT READOUT (AGL & Feet)
-        cv2.rectangle(out, (w - 135, cy - 65), (w - 12, cy + 65), (15, 20, 30), -1)
-        cv2.rectangle(out, (w - 135, cy - 65), (w - 12, cy + 65), (0, 255, 120), 1)
-        cv2.putText(out, "HEIGHT (AGL)", (w - 130, cy - 46), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 255, 120), 1)
-        cv2.putText(out, f"{alt:.2f} m", (w - 130, cy - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (255, 255, 255), 2)
-        cv2.putText(out, f"{alt * 3.28084:.1f} ft", (w - 130, cy + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 255, 200), 1)
-        cv2.putText(out, f"TGT: {target_alt:.1f} m", (w - 130, cy + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 200, 0), 1)
-        err = alt - target_alt
-        cv2.putText(out, f"ERR: {err:+.1f} m", (w - 130, cy + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 180, 200), 1)
-
-        # BOTTOM BAR: Position (Local + GPS) & Cargo Magazine Status
-        cv2.rectangle(out, (0, h - 34), (w, h), (10, 15, 22), -1)
-        cv2.line(out, (0, h - 34), (w, h - 34), (0, 200, 255), 1)
-
-        # Current Position & Geotag
-        pos_str = f"POS: N {pos_n:+.1f}m, E {pos_e:+.1f}m | GPS: {lat:.6f}N, {lon:.6f}E | HOME: {dist_home:.1f}m"
-        cv2.putText(out, pos_str, (14, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (200, 220, 255), 1)
-
-        # Cargo magazine status on bottom right
-        slots_vis = "".join(["[\u2713]" if i < pkgs_drp else "[\u25cf]" for i in range(5)])
-        cargo_str = f"CARGO: {pkgs_drp}/5 DROPPED ({pkgs_rem} REM) {slots_vis}"
-        (cw, _), _ = cv2.getTextSize(cargo_str, cv2.FONT_HERSHEY_SIMPLEX, 0.39, 1)
-        cv2.putText(out, cargo_str, (w - cw - 14, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (0, 255, 180), 1)
-
-        # Drop Confirmation & Radial Accuracy Error Banner
-        if latest_drop_err is not None:
-            cv2.rectangle(out, (w // 2 - 225, h - 64), (w // 2 + 225, h - 38), (10, 30, 20), -1)
-            cv2.rectangle(out, (w // 2 - 225, h - 64), (w // 2 + 225, h - 38), (0, 255, 120), 1)
-            drop_txt = f"[\u2713] PAYLOAD DROPPED! RADIAL ACCURACY: {latest_drop_err:.2f}m FROM SURVIVOR"
-            (dw, _), _ = cv2.getTextSize(drop_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
-            cv2.putText(out, drop_txt, (w // 2 - dw // 2, h - 46), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 120), 1)
-
-        if det_recent:
-            blink = int(time.monotonic() * 4) % 2 == 0
-            alert_col = (0, 50, 255) if blink else (0, 220, 255)
-            cv2.rectangle(out, (w // 2 - 225, h - 32), (w // 2 + 225, h - 4), (20, 20, 40), -1)
-            cv2.rectangle(out, (w // 2 - 225, h - 32), (w // 2 + 225, h - 4), alert_col, 2)
-            cv2.putText(out, f"[!] {det_text}", (w // 2 - 210, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.44, alert_col, 2)
-
-        return out
-
-    @staticmethod
-    def generate_standby_frame(w: int, h: int, drone_id: int, reason: str = "AWAITING CAMERA FEED") -> np.ndarray:
-        """Synthesizes a futuristic radar sweep animation for standby mode."""
-        frame = np.full((h, w, 3), 16, dtype=np.uint8)
-
-        # Grid lines
-        grid_col = (30, 38, 50)
-        for x in range(0, w, 40):
-            cv2.line(frame, (x, 0), (x, h), grid_col, 1)
-        for y in range(0, h, 40):
-            cv2.line(frame, (0, y), (w, y), grid_col, 1)
-
-        cx, cy = w // 2, h // 2
-        # Radar circles
-        r_col = (40, 60, 80)
-        cv2.circle(frame, (cx, cy), 60, r_col, 1)
-        cv2.circle(frame, (cx, cy), 120, r_col, 1)
-        cv2.circle(frame, (cx, cy), 180, r_col, 1)
-
-        # Rotating radar sweep
-        angle = (time.monotonic() * 90.0) % 360.0
-        rad = math.radians(angle)
-        sx = int(cx + 180 * math.cos(rad))
-        sy = int(cy + 180 * math.sin(rad))
-        cv2.line(frame, (cx, cy), (sx, sy), (0, 220, 180), 2)
-
-        # Tactical center reticle
-        cv2.drawMarker(frame, (cx, cy), (0, 200, 255), cv2.MARKER_CROSS, 24, 1)
-
-        # Message box
-        cv2.rectangle(frame, (cx - 190, cy - 50), (cx + 190, cy + 50), (12, 16, 26), -1)
-        cv2.rectangle(frame, (cx - 190, cy - 50), (cx + 190, cy + 50), (0, 200, 255), 1)
-
-        callsign = f"DRONE {drone_id} // {'ALPHA' if drone_id == 1 else 'BRAVO'}"
-        cv2.putText(frame, callsign, (cx - 170, cy - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 220), 2)
-        cv2.putText(frame, reason, (cx - 170, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 200, 0), 1)
-        cv2.putText(frame, "Start simulation: ./run_nidar_demo.sh", (cx - 170, cy + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 180, 200), 1)
-
-        return frame
+    def stop(self):
+        self.running = False
 
 
 # ---------------------------------------------------------------------------
-# Custom Non-Stretching Video Display Widget
+# MAVLink Backend (pymavlink, no ROS required)
+# ---------------------------------------------------------------------------
+class MavlinkBackend:
+    """Connects independently to Drone 1 (sysid 1) and Drone 2 (sysid 2)."""
+
+    def __init__(self, drones: dict, conn_strings: dict, survivors: SurvivorRegistry,
+                 logger: SessionLogger, event_cb, on_first_takeoff):
+        self.drones = drones
+        self.conn_strings = conn_strings
+        self.survivors = survivors
+        self.logger = logger
+        self.event_cb = event_cb
+        self.on_first_takeoff = on_first_takeoff
+        self.running = False
+        self.conns = {}
+        self.locks = {1: threading.Lock(), 2: threading.Lock()}
+        self.ack_events = {1: threading.Event(), 2: threading.Event()}
+        self.ack_results = {1: None, 2: None}
+        self._abort_lock = threading.Lock()
+        self._abort_active = False
+
+    def start(self):
+        self.running = True
+        for did in (1, 2):
+            t = threading.Thread(target=self._run_drone, args=(did,), daemon=True,
+                                 name=f"MavlinkD{did}")
+            t.start()
+
+    def _run_drone(self, did: int):
+        from pymavlink import mavutil
+
+        M = mavutil.mavlink
+        drone = self.drones[did]
+        expected_sysid = drone.expected_sysid
+        port = self.conn_strings[did]
+        self.event_cb(f"D{did}", f"Listening on {port} (expecting sysid {expected_sysid})")
+        self.logger.log_message(f"D{did}_LINK", f"Opening {port} expecting sysid {expected_sysid}",
+                                drone_id=did)
+
+        try:
+            conn = mavutil.mavlink_connection(port, source_system=254,
+                                              source_component=M.MAV_COMP_ID_MISSIONPLANNER)
+        except Exception as e:
+            self.event_cb(f"D{did}_ERR", f"Cannot open {port}: {e}")
+            self.logger.log_message(f"D{did}_ERR", f"Cannot open {port}: {e}", drone_id=did)
+            return
+
+        self.conns[did] = conn
+        asked_streams = False
+        was_link_ok = False
+        last_hb_out = 0.0
+
+        while self.running:
+            now = time.monotonic()
+            # Keep GCS heartbeat alive gently for MAVProxy/autopilot routing
+            if now - last_hb_out >= 1.0:
+                last_hb_out = now
+                try:
+                    with self.locks[did]:
+                        conn.mav.heartbeat_send(M.MAV_TYPE_GCS, M.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                except Exception:
+                    pass
+
+            # Detect link-loss transition (> 2 s without autopilot heartbeat)
+            link_ok = drone.is_link_ok(now)
+            if was_link_ok and not link_ok:
+                was_link_ok = False
+                self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s)")
+                self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)",
+                                        drone_id=did)
+
+            try:
+                msg = conn.recv_match(blocking=True, timeout=0.1)
+            except Exception as e:
+                self.event_cb(f"D{did}_ERR", f"MAVLink read error: {e}")
+                time.sleep(0.2)
+                continue
+
+            if msg is None:
+                continue
+
+            msg_type = msg.get_type()
+            if msg_type == "BAD_DATA":
+                continue
+
+            src_sys = msg.get_srcSystem()
+            src_comp = msg.get_srcComponent()
+
+            if src_sys != expected_sysid:
+                with drone.lock:
+                    if drone.wrong_sysid_seen != src_sys:
+                        drone.wrong_sysid_seen = src_sys
+                        self.event_cb(
+                            f"D{did}_ERR",
+                            f"Ignoring unexpected sysid {src_sys} on {port} (expected {expected_sysid})",
+                        )
+                        self.logger.log_message(
+                            f"D{did}_ERR",
+                            f"Unexpected sysid {src_sys} (expected {expected_sysid})",
+                            drone_id=did,
+                        )
+                continue
+
+            # Accept STATUSTEXT from both autopilot (comp 1) and Jetson onboard computer (comp 191)
+            if msg_type == "STATUSTEXT":
+                if src_comp in (1, MAV_COMP_ONBOARD_COMPUTER):
+                    raw_text = msg.text if isinstance(msg.text, str) else msg.text.decode("utf-8", "replace")
+                    handle_nidar_statustext(
+                        drone, self.survivors, self.logger, self.event_cb,
+                        raw_text, severity=getattr(msg, "severity", None),
+                    )
+                continue
+
+            # All flight telemetry & ACKs strictly from autopilot (component 1)
+            if src_comp != 1:
+                continue
+
+            now = time.monotonic()
+            changed = False
+            if msg_type == "HEARTBEAT":
+                if msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
+                    continue
+                was_ok = drone.is_link_ok(now)
+                with drone.lock:
+                    drone.last_heartbeat = now
+                    drone.sysid = src_sys
+                    drone.mode_num = int(msg.custom_mode)
+                    drone.mode = ARDUPILOT_MODES.get(drone.mode_num, f"MODE_{drone.mode_num}")
+                    drone.armed = bool(msg.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
+                    conn.target_system = src_sys
+                    conn.target_component = 1
+                if not was_ok:
+                    was_link_ok = True
+                    self.event_cb(f"D{did}", f"LINK OK (sysid {src_sys})")
+                    self.logger.log_message(f"D{did}_LINK", f"LINK OK (sysid {src_sys})", drone_id=did)
+                if not asked_streams:
+                    asked_streams = True
+                    self._request_streams(conn, did, src_sys, M)
+                changed = True
+
+            elif msg_type == "GLOBAL_POSITION_INT":
+                lat = msg.lat / 1e7
+                lon = msg.lon / 1e7
+                rel_alt = msg.relative_alt / 1000.0
+                vx, vy, vz = msg.vx / 100.0, msg.vy / 100.0, msg.vz / 100.0
+                spd_h = math.hypot(vx, vy)
+                took_off_now = False
+                with drone.lock:
+                    drone.lat = lat
+                    drone.lon = lon
+                    drone.rel_alt_m = rel_alt
+                    drone.vx, drone.vy, drone.vz = vx, vy, vz
+                    drone.speed_h = spd_h
+                    drone.climb_rate = -vz
+                    if not drone.trail or geo_dist_m(drone.trail[-1], (lat, lon)) >= 0.5:
+                        drone.trail.append((lat, lon))
+                    if drone.armed and rel_alt > 1.0 and drone.took_off_at is None:
+                        drone.took_off_at = now
+                        took_off_now = True
+                if took_off_now:
+                    self.on_first_takeoff(now, did)
+                changed = True
+
+            elif msg_type == "VFR_HUD":
+                with drone.lock:
+                    drone.speed_h = float(msg.groundspeed)
+                    drone.climb_rate = float(msg.climb)
+                    drone.heading_deg = float(msg.heading)
+                changed = True
+
+            elif msg_type == "ATTITUDE":
+                with drone.lock:
+                    drone.roll_deg = math.degrees(msg.roll)
+                    drone.pitch_deg = math.degrees(msg.pitch)
+                    drone.heading_deg = (math.degrees(msg.yaw) + 360.0) % 360.0
+                changed = True
+
+            elif msg_type == "SYS_STATUS":
+                with drone.lock:
+                    if msg.battery_remaining >= 0:
+                        drone.battery_pct = int(msg.battery_remaining)
+                    if msg.voltage_battery != 65535:
+                        drone.battery_v = msg.voltage_battery / 1000.0
+                    if msg.current_battery != -1:
+                        drone.battery_a = msg.current_battery / 100.0
+                changed = True
+
+            elif msg_type == "BATTERY_STATUS":
+                with drone.lock:
+                    if msg.battery_remaining >= 0:
+                        drone.battery_pct = int(msg.battery_remaining)
+                    if msg.current_battery != -1:
+                        drone.battery_a = msg.current_battery / 100.0
+                changed = True
+
+            elif msg_type == "GPS_RAW_INT":
+                fix_num = int(msg.fix_type)
+                sats = int(msg.satellites_visible)
+                with drone.lock:
+                    drone.gps_fix_num = fix_num
+                    drone.gps_fix = GPS_FIX_TYPES.get(fix_num, f"FIX_{fix_num}")
+                    if sats != 255:
+                        drone.satellites = sats
+                changed = True
+
+            elif msg_type == "MISSION_CURRENT":
+                with drone.lock:
+                    drone.current_wp = int(msg.seq)
+                changed = True
+
+            elif msg_type == "HOME_POSITION":
+                with drone.lock:
+                    drone.home_lat = msg.latitude / 1e7
+                    drone.home_lon = msg.longitude / 1e7
+                changed = True
+
+            elif msg_type == "COMMAND_ACK":
+                cmd_id = int(msg.command)
+                result = int(msg.result)
+                rname = MAV_RESULT_NAMES.get(result, f"CODE_{result}")
+                self.logger.log_message(
+                    f"D{did}_ACK", f"cmd={cmd_id} result={rname}",
+                    drone_id=did, raw_type="COMMAND_ACK",
+                )
+                if cmd_id == MAV_CMD_RTL:
+                    self.ack_results[did] = result
+                    self.ack_events[did].set()
+
+            if changed:
+                self.logger.log_telemetry(did, drone.snapshot())
+
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _request_streams(self, conn, did: int, sysid: int, M):
+        # ATTITUDE(30), GLOBAL_POSITION_INT(33), GPS_RAW_INT(24), SYS_STATUS(1),
+        # MISSION_CURRENT(42), VFR_HUD(74), HOME_POSITION(242)
+        intervals = ((30, 5), (33, 5), (24, 2), (1, 1), (42, 2), (74, 2), (242, 0.5))
+        for msg_id, hz in intervals:
+            try:
+                with self.locks[did]:
+                    conn.mav.command_long_send(
+                        sysid, 1, M.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                        msg_id, 1e6 / hz, 0, 0, 0, 0, 0,
+                    )
+            except Exception:
+                pass
+
+    def trigger_abort_rtl(self):
+        """Sends MAV_CMD_NAV_RETURN_TO_LAUNCH to both drones with retry until accepted."""
+        with self._abort_lock:
+            if self._abort_active:
+                return
+            self._abort_active = True
+        self.event_cb("ABORT", "ABORT ALL / RETURN HOME confirmed — sending RTL to both drones")
+        self.logger.log_command("ABORT_RTL", 0, "CONFIRMED", "Operator confirmed ABORT ALL")
+        for did in (1, 2):
+            t = threading.Thread(target=self._abort_drone_worker, args=(did,), daemon=True,
+                                 name=f"AbortD{did}")
+            t.start()
+
+    def _abort_drone_worker(self, did: int):
+        from pymavlink import mavutil
+
+        M = mavutil.mavlink
+        drone = self.drones[did]
+        accepted = False
+        try:
+            for attempt in range(1, ABORT_MAX_RETRIES + 1):
+                if not self.running:
+                    break
+                conn = self.conns.get(did)
+                if conn is None:
+                    with drone.lock:
+                        drone.abort_status = "NO LINK"
+                        drone.abort_detail = f"no connection ({attempt}/{ABORT_MAX_RETRIES})"
+                    self.logger.log_command("ABORT_RTL", did, "NO_CONN",
+                                            f"attempt {attempt}/{ABORT_MAX_RETRIES}")
+                    time.sleep(ABORT_RETRY_INTERVAL_S)
+                    continue
+
+                self.ack_events[did].clear()
+                self.ack_results[did] = None
+                with drone.lock:
+                    drone.abort_status = "SENDING" if attempt == 1 else f"RETRY {attempt}/{ABORT_MAX_RETRIES}"
+                    drone.abort_detail = f"attempt {attempt}/{ABORT_MAX_RETRIES}"
+                try:
+                    with self.locks[did]:
+                        conn.mav.command_long_send(
+                            drone.expected_sysid, 1,
+                            M.MAV_CMD_NAV_RETURN_TO_LAUNCH, attempt - 1,
+                            0, 0, 0, 0, 0, 0, 0,
+                        )
+                    self.logger.log_command("ABORT_RTL", did, "SENT",
+                                            f"attempt {attempt}/{ABORT_MAX_RETRIES}")
+                except Exception as e:
+                    self.logger.log_command("ABORT_RTL", did, "SEND_ERR", str(e))
+                    time.sleep(ABORT_RETRY_INTERVAL_S)
+                    continue
+
+                got_ack = self.ack_events[did].wait(timeout=ABORT_RETRY_INTERVAL_S)
+                res = self.ack_results[did]
+                with drone.lock:
+                    in_rtl = (drone.mode == "RTL")
+
+                if (got_ack and res == M.MAV_RESULT_ACCEPTED) or in_rtl:
+                    detail = "ACK ACCEPTED" if (got_ack and res == M.MAV_RESULT_ACCEPTED) else "MODE RTL"
+                    with drone.lock:
+                        drone.abort_status = "ACCEPTED"
+                        drone.abort_detail = detail
+                    self.event_cb(f"D{did} ABORT", f"RTL ACCEPTED ({detail})")
+                    self.logger.log_command("ABORT_RTL", did, "ACCEPTED", detail)
+                    accepted = True
+                    break
+
+                reason = MAV_RESULT_NAMES.get(res, "NO ACK") if got_ack else "NO ACK"
+                with drone.lock:
+                    drone.abort_status = f"RETRY {attempt}/{ABORT_MAX_RETRIES}"
+                    drone.abort_detail = reason
+                self.event_cb(f"D{did} ABORT", f"RTL not accepted ({reason}), retrying...")
+                self.logger.log_command("ABORT_RTL", did, "NOT_ACCEPTED",
+                                        f"attempt {attempt}/{ABORT_MAX_RETRIES}: {reason}")
+
+            if not accepted:
+                with drone.lock:
+                    if drone.mode == "RTL":
+                        drone.abort_status = "ACCEPTED"
+                        drone.abort_detail = "MODE RTL"
+                    else:
+                        drone.abort_status = "FAILED"
+                        drone.abort_detail = f"no ACK after {ABORT_MAX_RETRIES} tries"
+                if drone.abort_status == "FAILED":
+                    self.event_cb(f"D{did}_ERR", f"ABORT FAILED: RTL not accepted after {ABORT_MAX_RETRIES} attempts")
+                    self.logger.log_command("ABORT_RTL", did, "FAILED",
+                                            f"no ACK after {ABORT_MAX_RETRIES} attempts")
+        finally:
+            if did == 2:
+                with self._abort_lock:
+                    self._abort_active = False
+
+    def stop(self):
+        self.running = False
+        for conn in self.conns.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Optional Legacy ROS2 Backend (Gazebo / PX4 only; lazy-imported on --source ros)
+# ---------------------------------------------------------------------------
+class RosBackend:
+    """Preserves ROS2/Gazebo telemetry source for --source ros."""
+
+    def __init__(self, drones: dict, survivors: SurvivorRegistry,
+                 logger: SessionLogger, event_cb, on_first_takeoff):
+        self.drones = drones
+        self.survivors = survivors
+        self.logger = logger
+        self.event_cb = event_cb
+        self.on_first_takeoff = on_first_takeoff
+        self.running = False
+        self.frames = {1: (None, None), 2: (None, None)}
+        self.frame_lock = threading.Lock()
+        self.ros_node = None
+
+    def start(self):
+        self.running = True
+        threading.Thread(target=self._run, daemon=True, name="RosSpinThread").start()
+
+    def _run(self):
+        try:
+            import rclpy
+            from rclpy.node import Node as RosNode
+            from std_msgs.msg import String as RosString
+            from sensor_msgs.msg import Image as RosImage
+            from rclpy.qos import qos_profile_sensor_data as QOS_SENSOR
+        except ImportError as e:
+            self.event_cb("ROS_ERR", f"ROS2 not available: {e}")
+            self.logger.log_message("ROS_ERR", f"ROS2 import failed: {e}")
+            return
+
+        if not rclpy.ok():
+            rclpy.init(args=None)
+        node = RosNode("nidar_control_centre")
+        self.ros_node = node
+        self.event_cb("ROS2", "ROS2 backend initialized")
+
+        for did, ns, model in ((1, "drone1", "rescue_0"), (2, "drone2", "rescue_1")):
+            node.create_subscription(
+                RosString, f"/swarm/{ns}/state",
+                lambda m, d=did: self._on_swarm_json(d, m), 10,
+            )
+            node.create_subscription(
+                RosImage, f"/{model}/camera/image_raw",
+                lambda m, d=did: self._on_ros_image(d, m), QOS_SENSOR,
+            )
+
+        try:
+            while self.running and rclpy.ok():
+                rclpy.spin_once(node, timeout_sec=0.1)
+        finally:
+            node.destroy_node()
+
+    def _on_swarm_json(self, did: int, msg):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        drone = self.drones[did]
+        now = time.monotonic()
+        fr = LocalFrame(ROS_ORIGIN_LAT, ROS_ORIGIN_LON)
+        pos = data.get("position", {})
+        spd = data.get("speed", {})
+        hw = data.get("hardware", {})
+        bat = hw.get("battery", {})
+        msn = data.get("mission", {})
+        took_off_now = False
+        with drone.lock:
+            drone.last_heartbeat = now
+            drone.sysid = did
+            if pos.get("north_m") is not None and pos.get("east_m") is not None:
+                lat, lon = fr.ll(float(pos["north_m"]), float(pos["east_m"]))
+                drone.lat, drone.lon = lat, lon
+                drone.rel_alt_m = float(pos.get("altitude_m", -pos.get("down_m", 0.0)))
+                if not drone.trail or geo_dist_m(drone.trail[-1], (lat, lon)) >= 0.5:
+                    drone.trail.append((lat, lon))
+            if spd.get("horizontal_mps") is not None:
+                drone.speed_h = float(spd["horizontal_mps"])
+            if spd.get("vertical_mps") is not None:
+                drone.climb_rate = float(spd["vertical_mps"])
+            if data.get("armed") is not None:
+                drone.armed = (data["armed"] == 2)
+            if data.get("nav_state") is not None:
+                drone.mode = "OFFBOARD" if data["nav_state"] == 14 else f"MODE_{data['nav_state']}"
+            if bat.get("soc_pct") is not None:
+                drone.battery_pct = int(round(float(bat["soc_pct"])))
+            if bat.get("voltage_v") is not None:
+                drone.battery_v = float(bat["voltage_v"])
+            if bat.get("current_a") is not None:
+                drone.battery_a = float(bat["current_a"])
+            if msn.get("route_index") is not None:
+                drone.current_wp = int(msn["route_index"])
+            if msn.get("deliveries") is not None:
+                drone.kits_dropped = int(msn["deliveries"])
+            if msn.get("phase"):
+                drone.onboard_state = str(msn["phase"])
+            if drone.armed and (drone.rel_alt_m or 0.0) > 1.0 and drone.took_off_at is None:
+                drone.took_off_at = now
+                took_off_now = True
+        if took_off_now:
+            self.on_first_takeoff(now, did)
+        self.logger.log_telemetry(did, drone.snapshot())
+
+    def _on_ros_image(self, did: int, msg):
+        try:
+            h, w = msg.height, msg.width
+            enc = getattr(msg, "encoding", "bgr8")
+            if enc not in ("bgr8", "rgb8"):
+                return
+            arr = np.frombuffer(msg.data, dtype=np.uint8).reshape((h, w, 3))
+            if enc == "rgb8":
+                arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            with self.frame_lock:
+                self.frames[did] = (arr.copy(), time.monotonic())
+        except Exception:
+            pass
+
+    def get_frame(self, did: int):
+        with self.frame_lock:
+            img, ts = self.frames[did]
+            if img is None or ts is None or (time.monotonic() - ts) > VIDEO_STALE_S:
+                return None, "NO VIDEO (ROS)"
+            return img.copy(), "LIVE (ROS)"
+
+    def trigger_abort_rtl(self):
+        self.event_cb("ABORT", "ABORT ALL is only wired to MAVLink RTL in --source mavlink mode")
+        self.logger.log_command("ABORT_RTL", 0, "UNSUPPORTED_IN_ROS", "Use --source mavlink")
+
+    def stop(self):
+        self.running = False
+
+
+# ---------------------------------------------------------------------------
+# Widgets: Video Display & Large Tactical Plan Map
 # ---------------------------------------------------------------------------
 class VideoDisplayWidget(QWidget):
-    """Custom video widget that renders frames scaled to its allocated geometry
-    without triggering Qt layout growth feedback loops."""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.setMinimumSize(240, 180)
-        self.current_qimg = None
-        self.setStyleSheet("background-color: #060911; border-radius: 4px;")
+    """Renders live UDP H.264 video or a crisp dark NO VIDEO placeholder."""
 
-    def set_frame(self, qimg: QImage):
-        self.current_qimg = qimg
+    def __init__(self, drone_id: int, parent=None):
+        super().__init__(parent)
+        self.drone_id = drone_id
+        self.frame_qimg = None
+        self.status_text = "NO VIDEO"
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.setMinimumSize(220, 140)
+
+    def set_frame(self, bgr, status_text: str):
+        self.status_text = status_text
+        if bgr is not None:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            h, w = rgb.shape[:2]
+            self.frame_qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
+        else:
+            self.frame_qimg = None
         self.update()
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(6, 9, 17))
-        if self.current_qimg and not self.current_qimg.isNull():
-            scaled = self.current_qimg.scaled(
-                self.size(),
-                Qt.KeepAspectRatio,
-                Qt.SmoothTransformation
-            )
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(8, 12, 20))
+        if self.frame_qimg is not None and not self.frame_qimg.isNull():
+            scaled = self.frame_qimg.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
             x = (self.width() - scaled.width()) // 2
             y = (self.height() - scaled.height()) // 2
-            painter.drawImage(x, y, scaled)
+            p.drawImage(x, y, scaled)
+        else:
+            p.setPen(QColor("#94a3b8"))
+            font = QFont("DejaVu Sans", 14, QFont.Bold)
+            p.setFont(font)
+            p.drawText(self.rect(), Qt.AlignCenter, "NO VIDEO")
+            p.setPen(QColor("#475569"))
+            p.setFont(QFont("DejaVu Sans Mono", 8))
+            sub_rect = self.rect().adjusted(0, 36, 0, 0)
+            p.drawText(sub_rect, Qt.AlignCenter, f"DRONE {self.drone_id}  |  {self.status_text}")
 
 
-# ---------------------------------------------------------------------------
-# 2D Tactical Swarm Radar & Map Visualizer
-# ---------------------------------------------------------------------------
-class TacticalRadarWidget(QWidget):
-    """Draws real-time 2D radar tracking map without causing layout feedback loops."""
-    def __init__(self, drones: dict, parent=None):
+class TacticalMapWidget(QWidget):
+    """Large north-up map showing boundary, both areas, search routes,
+    home, live drones (greyed if NO LINK), trails, and numbered survivors."""
+
+    def __init__(self, drones: dict, plans: dict, survivors: SurvivorRegistry, parent=None):
         super().__init__(parent)
         self.drones = drones
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.setMinimumSize(240, 180)
-        self.setStyleSheet("background-color: #0b0f19; border: 1px solid #1c2738; border-radius: 6px;")
-        self.current_qimg = None
+        self.plans = plans
+        self.survivors = survivors
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(420, 360)
 
-    def update_radar(self):
-        w = 480
-        h = 320
-        img = np.full((h, w, 3), (11, 15, 25), dtype=np.uint8)
-
-        cx, cy = w // 2, h // 2
-        scale = min(w, h) / 360.0  # Scale ~360 meters map span
-
-        def to_screen(north, east):
-            sx = int(cx + east * scale)
-            sy = int(cy - north * scale) # Invert North for screen Y
-            return sx, sy
-
-        # Range rings
-        for r_m in [50, 100, 150]:
-            r_px = int(r_m * scale)
-            cv2.circle(img, (cx, cy), r_px, (25, 35, 50), 1)
-            cv2.putText(img, f"{r_m}m", (cx + r_px + 2, cy - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (60, 80, 110), 1)
-
-        # Axes
-        cv2.line(img, (cx, 0), (cx, h), (25, 35, 50), 1)
-        cv2.line(img, (0, cy), (w, cy), (25, 35, 50), 1)
-        cv2.putText(img, "N", (cx + 4, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 255), 1)
-        cv2.putText(img, "E", (w - 18, cy - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 255), 1)
-
-        # Search Zones
-        z1_tl = to_screen(156.25, -160.0)
-        z1_br = to_screen(-156.25, -60.0)
-        cv2.rectangle(img, z1_tl, z1_br, (40, 60, 90), 1)
-        cv2.putText(img, "ZONE 1 (ALPHA)", (z1_tl[0] + 5, z1_tl[1] + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 180, 255), 1)
-
-        z2_tl = to_screen(156.25, -60.0)
-        z2_br = to_screen(-156.25, 40.0)
-        cv2.rectangle(img, z2_tl, z2_br, (40, 80, 70), 1)
-        cv2.putText(img, "ZONE 2 (BRAVO)", (z2_tl[0] + 5, z2_tl[1] + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 255, 180), 1)
-
-        # Base Origin
-        cv2.drawMarker(img, (cx, cy), (0, 255, 100), cv2.MARKER_SQUARE, 8, 1)
-        cv2.putText(img, "HOME", (cx + 6, cy + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (0, 255, 100), 1)
-
-        # Plot Drone trails and icons
-        colors = {1: (255, 200, 0), 2: (0, 220, 255)}  # Drone 1 = Blue/Cyan, Drone 2 = Amber
-        for did in [1, 2]:
-            d = self.drones[did]
-            with d.lock:
-                trail_pts = list(d.trail)
-                curr_n, curr_e = d.pos_n, d.pos_e
-                yaw = d.yaw
-                armed = d.armed
-
-            # Trail
-            for i in range(1, len(trail_pts)):
-                p1 = to_screen(trail_pts[i - 1][0], trail_pts[i - 1][1])
-                p2 = to_screen(trail_pts[i][0], trail_pts[i][1])
-                cv2.line(img, p1, p2, colors[did], 1)
-
-            # Drone Blip & Heading Arrow
-            sx, sy = to_screen(curr_n, curr_e)
-            if 0 <= sx < w and 0 <= sy < h:
-                rad = math.radians(yaw)
-                ax = int(sx + 14 * math.sin(rad))
-                ay = int(sy - 14 * math.cos(rad))
-                cv2.line(img, (sx, sy), (ax, ay), colors[did], 2)
-                cv2.circle(img, (sx, sy), 5, (255, 255, 255) if armed else (100, 100, 100), -1)
-                cv2.circle(img, (sx, sy), 7, colors[did], 2)
-                cv2.putText(img, f"D{did}", (sx + 8, sy - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, colors[did], 1)
-
-        # Plot Inter-Drone Dynamic Comms Link
-        d1 = self.drones.get(1)
-        d2 = self.drones.get(2)
-        if d1 and d2:
-            with d1.lock:
-                n1, e1 = d1.pos_n, d1.pos_e
-            with d2.lock:
-                n2, e2 = d2.pos_n, d2.pos_e
-
-            sx1, sy1 = to_screen(n1, e1)
-            sx2, sy2 = to_screen(n2, e2)
-            dist_3d = math.hypot(n1 - n2, e1 - e2)
-
-            if dist_3d < 10.0:
-                link_col = (0, 0, 255)    # Red: Collision Alert
-            elif dist_3d < 20.0:
-                link_col = (0, 180, 255)  # Amber: Advisory
-            else:
-                link_col = (255, 200, 0)  # Cyan: Deconflicted
-
-            cv2.line(img, (sx1, sy1), (sx2, sy2), link_col, 1)
-            mid_x, mid_y = (sx1 + sx2) // 2, (sy1 + sy2) // 2
-            cv2.putText(img, f"MESH: {dist_3d:.1f}m", (mid_x - 30, mid_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.32, link_col, 1)
-
-        # Plot Survivors & Deliveries Markers on Radar Map
-        for did in [1, 2]:
-            d = self.drones.get(did)
-            if not d:
+    def _collect_bounds(self):
+        pts = []
+        for plan in self.plans.values():
+            if plan is None:
                 continue
-            with d.lock:
-                dets = list(d.detections_list)
-                drops = list(d.drops_history)
+            pts.extend(plan.boundary)
+            pts.extend(plan.waypoints)
+            if plan.home:
+                pts.append(plan.home)
+        for d in self.drones.values():
+            snap = d.snapshot()
+            if snap["lat"] is not None and snap["lon"] is not None:
+                pts.append((snap["lat"], snap["lon"]))
+            if snap["home_lat"] is not None and snap["home_lon"] is not None:
+                pts.append((snap["home_lat"], snap["home_lon"]))
+        for s in self.survivors.snapshot():
+            pts.append((s["lat"], s["lon"]))
+        return pts
 
-            # Draw dropped parcels
-            for drp in drops:
-                dn = drp.get('north', drp.get('release_north', 0.0))
-                de = drp.get('east', drp.get('release_east', 0.0))
-                dsx, dsy = to_screen(dn, de)
-                if 0 <= dsx < w and 0 <= dsy < h:
-                    cv2.drawMarker(img, (dsx, dsy), (0, 255, 120), cv2.MARKER_TRIANGLE_UP, 7, 1)
-                    err = drp.get('radial_error_m', 0.4)
-                    cv2.putText(img, f"PKG({err:.1f}m)", (dsx + 6, dsy + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.28, (0, 255, 120), 1)
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        p.fillRect(self.rect(), QColor(9, 13, 22))
 
-            # Draw survivor detections
-            for det in dets:
-                sn = det.get('north', 0.0)
-                se = det.get('east', 0.0)
-                ssx, ssy = to_screen(sn, se)
-                is_deliv = det.get('delivered', False)
-                if 0 <= ssx < w and 0 <= ssy < h:
-                    scol = (0, 255, 120) if is_deliv else (0, 165, 255)
-                    cv2.circle(img, (ssx, ssy), 5, scol, 1)
-                    cv2.drawMarker(img, (ssx, ssy), scol, cv2.MARKER_CROSS, 6, 1)
-                    cv2.putText(img, f"S{det.get('id', 0)+1}", (ssx + 6, ssy - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.30, scol, 1)
+        # Subtle grid background
+        p.setPen(QPen(QColor(22, 32, 48), 1))
+        for gx in range(0, w, 48):
+            p.drawLine(gx, 0, gx, h)
+        for gy in range(0, h, 48):
+            p.drawLine(0, gy, w, gy)
 
-        # Convert to QImage
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888)
-        self.current_qimg = qimg.copy()
+        pts = self._collect_bounds()
+        if not pts:
+            p.setPen(QColor("#64748b"))
+            p.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
+            p.drawText(self.rect(), Qt.AlignCenter, "NO PLAN OR GPS POSITION RECEIVED")
+            return
+
+        ref_lat = sum(pt[0] for pt in pts) / len(pts)
+        ref_lon = sum(pt[1] for pt in pts) / len(pts)
+        fr = LocalFrame(ref_lat, ref_lon)
+        ne_pts = [fr.ne(lat, lon) for lat, lon in pts]
+
+        min_n = min(x[0] for x in ne_pts)
+        max_n = max(x[0] for x in ne_pts)
+        min_e = min(x[1] for x in ne_pts)
+        max_e = max(x[1] for x in ne_pts)
+
+        span_n = max(max_n - min_n, 40.0)
+        span_e = max(max_e - min_e, 40.0)
+        pad = 42.0
+        scale = min((w - 2 * pad) / span_e, (h - 2 * pad) / span_n)
+        cx_ne = (min_e + max_e) / 2.0
+        cy_ne = (min_n + max_n) / 2.0
+
+        def to_px(lat, lon):
+            n, e = fr.ne(lat, lon)
+            sx = w / 2.0 + (e - cx_ne) * scale
+            sy = h / 2.0 - (n - cy_ne) * scale
+            return QPointF(sx, sy)
+
+        # 1. Draw both drone search areas (shaded convex hulls from plans)
+        area_colors = {
+            1: (QColor(14, 165, 233, 36), QColor(56, 189, 248, 120)),
+            2: (QColor(16, 185, 129, 36), QColor(52, 211, 153, 120)),
+        }
+        for did in (1, 2):
+            plan = self.plans.get(did)
+            if plan and len(plan.area_poly) >= 3:
+                fill_c, edge_c = area_colors[did]
+                poly = QPolygonF([to_px(lat, lon) for lat, lon in plan.area_poly])
+                p.setBrush(QBrush(fill_c))
+                p.setPen(QPen(edge_c, 1, Qt.DashLine))
+                p.drawPolygon(poly)
+
+        # 2. Draw outer boundary polygon
+        boundary_drawn = False
+        for did in (1, 2):
+            plan = self.plans.get(did)
+            if plan and len(plan.boundary) >= 3 and not boundary_drawn:
+                boundary_drawn = True
+                poly = QPolygonF([to_px(lat, lon) for lat, lon in plan.boundary])
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor("#f59e0b"), 2))
+                p.drawPolygon(poly)
+
+        # 3. Draw planned search routes
+        route_colors = {1: QColor(56, 189, 248, 190), 2: QColor(52, 211, 153, 190)}
+        for did in (1, 2):
+            plan = self.plans.get(did)
+            if plan and len(plan.waypoints) >= 2:
+                p.setPen(QPen(route_colors[did], 1.5))
+                for a, b in zip(plan.waypoints, plan.waypoints[1:]):
+                    p.drawLine(to_px(a[0], a[1]), to_px(b[0], b[1]))
+
+        # 4. Draw home marker(s)
+        homes = []
+        for did in (1, 2):
+            snap = self.drones[did].snapshot()
+            plan = self.plans.get(did)
+            if snap["home_lat"] is not None and snap["home_lon"] is not None:
+                homes.append((did, snap["home_lat"], snap["home_lon"]))
+            elif plan and plan.home:
+                homes.append((did, plan.home[0], plan.home[1]))
+        for did, hlat, hlon in homes:
+            hp = to_px(hlat, hlon)
+            p.setBrush(QBrush(QColor("#22c55e")))
+            p.setPen(QPen(QColor("#052e16"), 1))
+            p.drawRect(int(hp.x() - 5), int(hp.y() - 5), 10, 10)
+            p.setPen(QColor("#86efac"))
+            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            if did == 1:
+                p.drawText(int(hp.x() - 22), int(hp.y() + 4), f"H{did}")
+            else:
+                p.drawText(int(hp.x() + 7), int(hp.y() + 4), f"H{did}")
+
+        # 5. Draw numbered survivors (duplicates highlighted red/amber, never hidden)
+        for s in self.survivors.snapshot():
+            sp = to_px(s["lat"], s["lon"])
+            is_dup = bool(s["dup_with"])
+            col = QColor("#ef4444") if is_dup else QColor("#f59e0b")
+            p.setBrush(QBrush(col))
+            p.setPen(QPen(QColor("#0f172a"), 1))
+            p.drawEllipse(sp, 5.5, 5.5)
+            if is_dup:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor("#ef4444"), 1.5, Qt.DashLine))
+                p.drawEllipse(sp, 9.0, 9.0)
+            p.setPen(col)
+            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            lbl = s["label"] + ("?" if is_dup else "")
+            p.drawText(int(sp.x() + 8), int(sp.y() - 4), lbl)
+
+        # 6. Draw drone trails & live icons
+        drone_colors = {1: QColor("#38bdf8"), 2: QColor("#34d399")}
+        for did in (1, 2):
+            snap = self.drones[did].snapshot()
+            ok = snap["link_ok"]
+            col = drone_colors[did] if ok else QColor("#64748b")
+            trail = snap["trail"]
+            if len(trail) >= 2:
+                p.setPen(QPen(col, 2))
+                for a, b in zip(trail, trail[1:]):
+                    p.drawLine(to_px(a[0], a[1]), to_px(b[0], b[1]))
+            if snap["lat"] is not None and snap["lon"] is not None:
+                dp = to_px(snap["lat"], snap["lon"])
+                hdg = snap["heading_deg"]
+                if hdg is not None:
+                    rad = math.radians(hdg)
+                    ax = dp.x() + 18 * math.sin(rad)
+                    ay = dp.y() - 18 * math.cos(rad)
+                    p.setPen(QPen(col, 2.5))
+                    p.drawLine(dp, QPointF(ax, ay))
+                p.setBrush(QBrush(col if snap["armed"] else QColor("#1e293b")))
+                p.setPen(QPen(col, 2))
+                p.drawEllipse(dp, 7.0, 7.0)
+                p.setFont(QFont("DejaVu Sans Mono", 9, QFont.Bold))
+                p.setPen(col)
+                tag = f"D{did}" if ok else f"D{did} (NO LINK)"
+                p.drawText(int(dp.x() + 10), int(dp.y() + 4), tag)
+
+        # 7. Scale bar (bottom left) & North arrow (top right) & Legend (top left)
+        target_px = 90.0
+        raw_m = target_px / max(scale, 1e-6)
+        nice_m = 10
+        for cand in (10, 20, 25, 50, 100, 200, 500, 1000):
+            if cand >= raw_m * 0.6:
+                nice_m = cand
+                break
+        bar_px = nice_m * scale
+        bx, by = 18, h - 18
+        p.setPen(QPen(QColor("#e2e8f0"), 2))
+        p.drawLine(bx, by, int(bx + bar_px), by)
+        p.drawLine(bx, by - 4, bx, by + 4)
+        p.drawLine(int(bx + bar_px), by - 4, int(bx + bar_px), by + 4)
+        p.setFont(QFont("DejaVu Sans Mono", 8))
+        p.drawText(bx, by - 7, f"{nice_m} m")
+
+        # North arrow
+        nx, ny = w - 26, 44
+        p.setPen(QPen(QColor("#38bdf8"), 2))
+        p.drawLine(nx, ny, nx, ny - 22)
+        p.drawLine(nx, ny - 22, nx - 5, ny - 14)
+        p.drawLine(nx, ny - 22, nx + 5, ny - 14)
+        p.setFont(QFont("DejaVu Sans Mono", 9, QFont.Bold))
+        p.drawText(nx - 4, ny - 26, "N")
+
+        # Legend
+        p.setFont(QFont("DejaVu Sans Mono", 8))
+        p.setPen(QColor("#f59e0b"))
+        p.drawText(14, 18, "■ Boundary")
+        p.setPen(QColor("#38bdf8"))
+        p.drawText(98, 18, "━ D1 Area/Route")
+        p.setPen(QColor("#34d399"))
+        p.drawText(214, 18, "━ D2 Area/Route")
+        p.setPen(QColor("#f59e0b"))
+        p.drawText(330, 18, "● Survivor")
+        p.setPen(QColor("#ef4444"))
+        p.drawText(412, 18, "◌ Dup?")
+
+
+# ---------------------------------------------------------------------------
+# Compact Telemetry Panel for One Drone
+# ---------------------------------------------------------------------------
+class TimerBarWidget(QWidget):
+    """30-minute mission progress bar with visible 15m bonus and 30m limit ticks."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(10)
+        self.elapsed_s = 0.0
+        self.color = QColor("#10b981")
+
+    def set_progress(self, elapsed_s: float, color_hex: str):
+        self.elapsed_s = max(0.0, elapsed_s)
+        self.color = QColor(color_hex)
         self.update()
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(11, 15, 25))
-        if self.current_qimg and not self.current_qimg.isNull():
-            scaled = self.current_qimg.scaled(
-                self.size(),
-                Qt.KeepAspectRatio,
-                Qt.SmoothTransformation
-            )
-            x = (self.width() - scaled.width()) // 2
-            y = (self.height() - scaled.height()) // 2
-            painter.drawImage(x, y, scaled)
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#1e293b"))
+        frac = min(1.0, self.elapsed_s / (30.0 * 60.0))
+        if frac > 0:
+            p.fillRect(0, 0, int(w * frac), h, self.color)
+        # 15-minute bonus tick mark at 50%
+        mid = w // 2
+        p.setPen(QPen(QColor("#f59e0b"), 2))
+        p.drawLine(mid, 0, mid, h)
+        # 30-minute limit border mark
+        p.setPen(QPen(QColor("#ef4444"), 2))
+        p.drawLine(w - 1, 0, w - 1, h)
+        p.setPen(QPen(QColor("#334155"), 1))
+        p.drawRect(0, 0, w - 1, h - 1)
 
 
-# ---------------------------------------------------------------------------
-# Telemetry Card Widget (Speed, Altitude, Avionics, Battery, Payload)
-# ---------------------------------------------------------------------------
-class TelemetryCard(QFrame):
-    """Modern dark aerospace styled telemetry card with big glowing readouts."""
-    def __init__(self, title: str, parent=None):
+class DroneTelemetryPanel(QFrame):
+    """Shows all required telemetry for one drone; never invents missing values."""
+
+    def __init__(self, drone_id: int, accent_hex: str, parent=None):
         super().__init__(parent)
+        self.drone_id = drone_id
+        self.accent_hex = accent_hex
         self.setStyleSheet("""
-            QFrame {
-                background-color: #151c28;
-                border: 1px solid #222e42;
-                border-radius: 8px;
+            QFrame#DronePanel {
+                background-color: #111827;
+                border: 1px solid #1f2937;
+                border-radius: 6px;
             }
         """)
-        self.vbox = QVBoxLayout(self)
-        self.vbox.setContentsMargins(12, 10, 12, 10)
-        self.vbox.setSpacing(6)
+        self.setObjectName("DronePanel")
 
-        # Title
-        self.lbl_title = QLabel(title.upper())
-        self.lbl_title.setStyleSheet("color: #00d2ff; font-weight: bold; font-size: 11px; letter-spacing: 1px;")
-        self.vbox.addWidget(self.lbl_title)
+        vbox = QVBoxLayout(self)
+        vbox.setContentsMargins(10, 8, 10, 8)
+        vbox.setSpacing(4)
+
+        # Header row: Drone title + LINK badge
+        hdr = QHBoxLayout()
+        self.lbl_title = QLabel(f"DRONE {drone_id}")
+        self.lbl_title.setStyleSheet(f"color: {accent_hex}; font-weight: bold; font-size: 13px;")
+        hdr.addWidget(self.lbl_title)
+        hdr.addStretch(1)
+        self.lbl_link = QLabel("NO LINK")
+        self.lbl_link.setStyleSheet(
+            "background-color: #7f1d1d; color: #fecaca; font-weight: bold; "
+            "font-size: 11px; padding: 2px 8px; border-radius: 4px;"
+        )
+        hdr.addWidget(self.lbl_link)
+        vbox.addLayout(hdr)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(2)
+
+        self.fields = {}
+        rows = [
+            ("mode", "Mode:"),
+            ("armed", "Armed:"),
+            ("pos", "Position:"),
+            ("height", "Height:"),
+            ("speed", "Speed:"),
+            ("battery", "Battery:"),
+            ("gps_fix", "GPS / RTK:"),
+            ("sats", "Satellites:"),
+            ("wp", "Waypoint:"),
+            ("plan_ok", "Plan OK:"),
+            ("bays", "Bays Closed:"),
+            ("nidar", "Mission:"),
+            ("kits", "Kits Dropped:"),
+            ("hover", "Hover Thr:"),
+        ]
+        for r, (key, label_text) in enumerate(rows):
+            k_lbl = QLabel(label_text)
+            k_lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold;")
+            v_lbl = QLabel("--")
+            v_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; font-family: 'DejaVu Sans Mono', monospace;")
+            grid.addWidget(k_lbl, r, 0)
+            grid.addWidget(v_lbl, r, 1)
+            self.fields[key] = v_lbl
+        grid.setColumnStretch(1, 1)
+        vbox.addLayout(grid)
+        vbox.addStretch(1)
+
+    def _set_val(self, key: str, text: str, color: str):
+        lbl = self.fields[key]
+        lbl.setText(text)
+        lbl.setStyleSheet(
+            f"color: {color}; font-size: 11px; font-family: 'DejaVu Sans Mono', monospace; font-weight: bold;"
+        )
+
+    def update_from_snapshot(self, snap: dict, plan: SearchPlan = None):
+        link_ok = snap["link_ok"]
+        never_seen = snap["link_age_s"] is None
+
+        if link_ok:
+            self.lbl_link.setText(f"LINK OK (ID {snap['sysid']})")
+            self.lbl_link.setStyleSheet(
+                "background-color: #064e3b; color: #6ee7b7; font-weight: bold; "
+                "font-size: 11px; padding: 2px 8px; border-radius: 4px;"
+            )
+            val_col = "#e2e8f0"
+            hi_col = self.accent_hex
+        elif never_seen:
+            self.lbl_link.setText("NO LINK")
+            self.lbl_link.setStyleSheet(
+                "background-color: #7f1d1d; color: #fecaca; font-weight: bold; "
+                "font-size: 11px; padding: 2px 8px; border-radius: 4px;"
+            )
+            val_col = "#64748b"
+            hi_col = "#64748b"
+        else:
+            self.lbl_link.setText(f"NO LINK ({snap['link_age_s']:.0f}s)")
+            self.lbl_link.setStyleSheet(
+                "background-color: #b91c1c; color: #ffffff; font-weight: bold; "
+                "font-size: 11px; padding: 2px 8px; border-radius: 4px;"
+            )
+            val_col = "#64748b"
+            hi_col = "#64748b"
+
+        self._set_val("mode", snap["mode"] if snap["mode"] is not None else "--", hi_col)
+
+        if snap["armed"] is None:
+            self._set_val("armed", "--", val_col)
+        elif snap["armed"]:
+            self._set_val("armed", "ARMED", "#f59e0b" if link_ok else "#64748b")
+        else:
+            self._set_val("armed", "DISARMED", "#10b981" if link_ok else "#64748b")
+
+        if snap["lat"] is not None and snap["lon"] is not None:
+            self._set_val("pos", f"{snap['lat']:.6f}, {snap['lon']:.6f}", val_col)
+        else:
+            self._set_val("pos", "--", val_col)
+
+        self._set_val("height", fmt_num(snap["rel_alt_m"], ".1f", " m"), val_col)
+
+        if snap["speed_h"] is not None:
+            climb = fmt_num(snap["climb_rate"], "+.1f", " m/s") if snap["climb_rate"] is not None else "--"
+            self._set_val("speed", f"{snap['speed_h']:.1f} m/s ({climb})", val_col)
+        else:
+            self._set_val("speed", "--", val_col)
+
+        bat_parts = []
+        if snap["battery_pct"] is not None:
+            bat_parts.append(f"{snap['battery_pct']}%")
+        if snap["battery_v"] is not None:
+            bat_parts.append(f"{snap['battery_v']:.1f}V")
+        if snap["battery_a"] is not None:
+            bat_parts.append(f"{snap['battery_a']:.1f}A")
+        bat_col = val_col
+        if link_ok and snap["battery_pct"] is not None:
+            if snap["battery_pct"] < 25:
+                bat_col = "#ef4444"
+            elif snap["battery_pct"] < 45:
+                bat_col = "#f59e0b"
+            else:
+                bat_col = "#10b981"
+        self._set_val("battery", " | ".join(bat_parts) if bat_parts else "--", bat_col)
+
+        self._set_val("gps_fix", snap["gps_fix"] if snap["gps_fix"] is not None else "--", val_col)
+        self._set_val("sats", str(snap["satellites"]) if snap["satellites"] is not None else "--", val_col)
+
+        if snap["current_wp"] is not None:
+            tot = plan.total_items if plan else None
+            wp_txt = f"{snap['current_wp']} / {tot}" if tot else str(snap["current_wp"])
+            self._set_val("wp", wp_txt, val_col)
+        else:
+            self._set_val("wp", "--", val_col)
+
+        if snap["plan_ok"] is True:
+            self._set_val("plan_ok", "OK", "#10b981" if link_ok else "#64748b")
+        elif snap["plan_ok"] is False:
+            self._set_val("plan_ok", "FAIL", "#ef4444" if link_ok else "#64748b")
+        else:
+            self._set_val("plan_ok", "--", val_col)
+
+        if snap["bays_closed"] is True:
+            self._set_val("bays", "YES", "#10b981" if link_ok else "#64748b")
+        elif snap["bays_closed"] is False:
+            self._set_val("bays", "REFUSED", "#ef4444" if link_ok else "#64748b")
+        else:
+            self._set_val("bays", "--", val_col)
+
+        mission_txt = snap["onboard_state"] if snap["onboard_state"] is not None else "--"
+        if snap["camera_alert"] and link_ok:
+            mission_txt = f"{mission_txt} [NO CAM]"
+            self._set_val("nidar", mission_txt, "#ef4444")
+        else:
+            self._set_val("nidar", mission_txt, val_col)
+
+        if snap["kits_dropped"] is not None:
+            kp = f" / {snap['kits_planned']}" if snap["kits_planned"] is not None else ""
+            self._set_val("kits", f"{snap['kits_dropped']}{kp}", hi_col)
+        else:
+            self._set_val("kits", "--", val_col)
+
+        # Safe display for hover_throttle (fixes original crash on line 1915)
+        if snap["hover_throttle"] is not None:
+            self._set_val("hover", f"{snap['hover_throttle'] * 100:.0f}%", val_col)
+        else:
+            self._set_val("hover", "--", val_col)
 
 
 # ---------------------------------------------------------------------------
-# Main Mission Control Centre Window (PyQt5)
+# Main Control Centre Window
 # ---------------------------------------------------------------------------
 class ControlCentreWindow(QMainWindow):
-    """Authoritative NIDAR Swarm Tactical Ground Control Station."""
-    event_logged = pyqtSignal(str, str)
-
-    def __init__(self, fullscreen: bool = False, source_mode: str = "auto"):
+    def __init__(self, args):
         super().__init__()
-        self.setWindowTitle("NIDAR RescueSwarm // Mission Control Centre")
-        self.resize(1360, 840)
-        self.setMinimumSize(960, 600)
-        self.source_mode = source_mode
-        self.show_hud = True
-        self.stabilize_cam = True
-        self.active_view = "dual" # 'dual', 'drone1', 'drone2'
-        self.mission_start_time = time.monotonic()
+        self.args = args
+        self.setWindowTitle("NIDAR RescueSwarm // Control Centre")
+        self.resize(1440, 880)
+        self.setMinimumSize(1024, 680)
 
-        # Drones
-        self.drones = {1: DroneTelemetry(1), 2: DroneTelemetry(2)}
+        self.drones = {
+            1: DroneTelemetry(1, expected_sysid=1),
+            2: DroneTelemetry(2, expected_sysid=2),
+        }
+        self.survivors = SurvivorRegistry(DUP_RADIUS_M)
+        self.plans = {1: None, 2: None}
+        self.first_takeoff_monotonic = None
+        self._event_queue = collections.deque(maxlen=500)
+        self._event_lock = threading.Lock()
 
-        # Build UI
+        self.logger = SessionLogger(
+            args.log_dir,
+            {
+                "source": args.source,
+                "drone1": args.drone1,
+                "drone2": args.drone2,
+                "plan1": args.plan1,
+                "plan2": args.plan2,
+                "video1": args.video1,
+                "video2": args.video2,
+            },
+        )
+
+        self._load_plans()
         self._init_ui()
 
-        # Communications
-        self.comm_mgr = CommunicationsManager(self.drones)
-        self.comm_mgr.start()
+        # Video readers (UDP H.264 ports)
+        self.video_readers = {}
+        if args.source == "mavlink":
+            for did, port in ((1, args.video1), (2, args.video2)):
+                reader = UdpVideoReader(did, port)
+                reader.start()
+                self.video_readers[did] = reader
 
-        if fullscreen:
-            self.showFullScreen()
+        # Telemetry backend
+        if args.source == "mavlink":
+            self.backend = MavlinkBackend(
+                self.drones,
+                {1: args.drone1, 2: args.drone2},
+                self.survivors,
+                self.logger,
+                self._post_event,
+                self._on_first_takeoff,
+            )
+        else:
+            self.backend = RosBackend(
+                self.drones,
+                self.survivors,
+                self.logger,
+                self._post_event,
+                self._on_first_takeoff,
+            )
+        self.backend.start()
 
-        # GUI Refresh Timer (30 Hz)
+        self._post_event("SYSTEM", f"Source: {args.source} | Logs: {self.logger.dir}")
+        self.logger.log_message("SYSTEM", f"Control Centre started (source={args.source})")
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh_gui)
-        self.timer.start(33) # 33ms ~ 30 FPS
+        self.timer.start(100)  # 10 Hz clean refresh
 
-        self._add_log_entry("SYSTEM", "NIDAR Tactical Mission Control Centre Initialized")
-        self._add_log_entry("SYSTEM", f"Subscribed to Dual-Fleet on ROS_DOMAIN_ID={os.environ.get('ROS_DOMAIN_ID', '88')}")
+        if args.fullscreen:
+            self.showFullScreen()
 
-    def _queue_event(self, source: str, message: str):
-        self.event_logged.emit(source, message)
+    def _post_event(self, source: str, message: str):
+        with self._event_lock:
+            self._event_queue.append((datetime.now().strftime("%H:%M:%S"), source, message))
+
+    def _on_first_takeoff(self, mono_t: float, drone_id: int):
+        if self.first_takeoff_monotonic is None:
+            self.first_takeoff_monotonic = mono_t
+            self._post_event("TIMER", f"Mission timer started (first take-off: D{drone_id})")
+            self.logger.log_message("TIMER", f"First take-off by D{drone_id}", drone_id=drone_id)
+
+    def _load_plans(self):
+        for did, raw_path in ((1, self.args.plan1), (2, self.args.plan2)):
+            if not raw_path:
+                continue
+            p = os.path.expanduser(raw_path)
+            if not os.path.isfile(p):
+                self._post_event(f"PLAN_D{did}", f"Plan file not found: {p}")
+                self.logger.log_message(f"PLAN_D{did}", f"Missing plan file: {p}", drone_id=did)
+                continue
+            try:
+                plan = SearchPlan(p, did)
+                self.plans[did] = plan
+                self._post_event(
+                    f"PLAN_D{did}",
+                    f"Loaded {os.path.basename(p)} ({len(plan.waypoints)} waypoints, "
+                    f"{len(plan.boundary)} fence corners)",
+                )
+                self.logger.log_message(f"PLAN_D{did}", f"Loaded {p}", drone_id=did)
+            except Exception as e:
+                self._post_event(f"PLAN_D{did}_ERR", f"Failed to load {p}: {e}")
+                self.logger.log_message(f"PLAN_D{did}_ERR", f"Load error {p}: {e}", drone_id=did)
 
     def _init_ui(self):
         self.setStyleSheet("""
-            QMainWindow {
-                background-color: #0d121c;
-            }
-            QLabel {
-                color: #e2e8f0;
-                font-family: 'DejaVu Sans', 'Ubuntu', 'Segoe UI', sans-serif;
-            }
-            QPushButton {
-                background-color: #1e293b;
-                color: #00e5ff;
-                border: 1px solid #334155;
-                border-radius: 5px;
-                padding: 6px 14px;
-                font-weight: bold;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #0ea5e9;
-                color: #0f172a;
-            }
-            QPushButton:pressed {
-                background-color: #0284c7;
-            }
-            QComboBox {
-                background-color: #1e293b;
-                color: #f8fafc;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                padding: 4px 8px;
-            }
-            QTabWidget::pane {
-                border: 1px solid #1e293b;
-                background-color: #0d121c;
-                border-radius: 6px;
-            }
-            QTabBar::tab {
-                background-color: #1e293b;
-                color: #94a3b8;
-                padding: 7px 18px;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-                margin-right: 2px;
-                font-weight: bold;
-            }
-            QTabBar::tab:selected {
-                background-color: #0284c7;
-                color: #ffffff;
-            }
-            QProgressBar {
-                border: 1px solid #334155;
-                border-radius: 4px;
-                text-align: center;
-                color: #ffffff;
-                background-color: #0f172a;
-            }
-            QProgressBar::chunk {
-                background-color: #10b981;
-                border-radius: 3px;
-            }
-            QTextEdit {
-                background-color: #0b0f19;
-                color: #38bdf8;
-                border: 1px solid #1e293b;
-                font-family: 'DejaVu Sans Mono', 'Consolas', monospace;
-                font-size: 11px;
-                border-radius: 4px;
-            }
-        """)
-
-        central_widget = QWidget(self)
-        self.setCentralWidget(central_widget)
-        main_vbox = QVBoxLayout(central_widget)
-        main_vbox.setContentsMargins(10, 8, 10, 8)
-        main_vbox.setSpacing(8)
-
-        # 1. TOP HEADER TOOLBAR
-        header = self._create_header_bar()
-        main_vbox.addWidget(header)
-
-        # 2. MAIN HORIZONTAL SPLITTER (Video on Left, Telemetry Cards on Right)
-        body_splitter = QSplitter(Qt.Horizontal)
-        body_splitter.setHandleWidth(4)
-
-        # LEFT SIDE: Video Feed Area
-        self.video_container = QWidget()
-        self.video_layout = QHBoxLayout(self.video_container)
-        self.video_layout.setContentsMargins(0, 0, 0, 0)
-        self.video_layout.setSpacing(8)
-
-        # Video Panel 1: Drone 1
-        self.vbox_drone1, self.video_widget_1, self.lbl_badge_1, self.combo_src_1 = self._create_video_panel(1)
-        self.video_layout.addWidget(self.vbox_drone1)
-
-        # Video Panel 2: Drone 2
-        self.vbox_drone2, self.video_widget_2, self.lbl_badge_2, self.combo_src_2 = self._create_video_panel(2)
-        self.video_layout.addWidget(self.vbox_drone2)
-
-        body_splitter.addWidget(self.video_container)
-
-        # RIGHT SIDE: Real-Time Telemetry Cards
-        self.telemetry_tabs = QTabWidget()
-        self.tab_drone1 = self._create_drone_telemetry_tab(1)
-        self.tab_drone2 = self._create_drone_telemetry_tab(2)
-        self.tab_comms = self._create_swarm_comms_tab()
-        self.tab_survivors = self._create_survivors_deliveries_tab()
-        self.telemetry_tabs.addTab(self.tab_drone1, "DRONE 1 // ALPHA")
-        self.telemetry_tabs.addTab(self.tab_drone2, "DRONE 2 // BRAVO")
-        self.telemetry_tabs.addTab(self.tab_comms, "📡 INTER-DRONE COMMS")
-        self.telemetry_tabs.addTab(self.tab_survivors, "🎯 SURVIVORS & DROPS")
-
-        body_splitter.addWidget(self.telemetry_tabs)
-        body_splitter.setStretchFactor(0, 64)  # 64% video
-        body_splitter.setStretchFactor(1, 36)  # 36% telemetry cards
-
-        main_vbox.addWidget(body_splitter, stretch=7)
-
-        # 3. BOTTOM DRAWER: Tactical Radar & Mission Log
-        bottom_splitter = QSplitter(Qt.Horizontal)
-        bottom_splitter.setHandleWidth(4)
-
-        # Radar
-        radar_box = QFrame()
-        radar_box.setStyleSheet("background-color: #111722; border: 1px solid #1e293b; border-radius: 6px;")
-        radar_vbox = QVBoxLayout(radar_box)
-        radar_vbox.setContentsMargins(8, 6, 8, 6)
-        lbl_radar_title = QLabel("TACTICAL SWARM 2D RADAR TRACKER")
-        lbl_radar_title.setStyleSheet("color: #00d2ff; font-weight: bold; font-size: 11px;")
-        radar_vbox.addWidget(lbl_radar_title)
-        self.radar_widget = TacticalRadarWidget(self.drones)
-        radar_vbox.addWidget(self.radar_widget)
-        bottom_splitter.addWidget(radar_box)
-
-        # Mission Event Log
-        log_box = QFrame()
-        log_box.setStyleSheet("background-color: #111722; border: 1px solid #1e293b; border-radius: 6px;")
-        log_vbox = QVBoxLayout(log_box)
-        log_vbox.setContentsMargins(8, 6, 8, 6)
-        lbl_log_title = QLabel("REAL-TIME MISSION EVENT LOG")
-        lbl_log_title.setStyleSheet("color: #00d2ff; font-weight: bold; font-size: 11px;")
-        log_vbox.addWidget(lbl_log_title)
-        self.txt_log = QTextEdit()
-        self.txt_log.setReadOnly(True)
-        self.txt_log.document().setMaximumBlockCount(200)
-        log_vbox.addWidget(self.txt_log)
-        bottom_splitter.addWidget(log_box)
-
-        bottom_splitter.setStretchFactor(0, 40)
-        bottom_splitter.setStretchFactor(1, 60)
-        main_vbox.addWidget(bottom_splitter, stretch=3)
-
-        # 4. BOTTOM STATUS BAR
-        self.status_bar = self._create_status_bar()
-        main_vbox.addWidget(self.status_bar)
-
-    def _create_header_bar(self) -> QWidget:
-        header = QFrame()
-        header.setStyleSheet("background-color: #121824; border: 1px solid #1e293b; border-radius: 6px;")
-        hbox = QHBoxLayout(header)
-        hbox.setContentsMargins(12, 6, 12, 6)
-        hbox.setSpacing(10)
-
-        # Title
-        title_box = QVBoxLayout()
-        lbl_main = QLabel("🛰 NIDAR RESCUESWARM // TACTICAL MISSION CONTROL CENTRE")
-        lbl_main.setStyleSheet("color: #00e5ff; font-weight: bold; font-size: 14px; letter-spacing: 1px;")
-        lbl_sub = QLabel("Autonomous Search, Aerial AI Victim Detection & Precision Physical Delivery")
-        lbl_sub.setStyleSheet("color: #64748b; font-size: 10px;")
-        title_box.addWidget(lbl_main)
-        title_box.addWidget(lbl_sub)
-        hbox.addLayout(title_box)
-
-        hbox.addStretch(1)
-
-        # Inter-Drone Comms Indicator
-        self.lbl_header_mesh = QLabel("📡 MESH: SYNCED | PEER: --.- m | SEP: CLEAR | LATENCY: <4ms")
-        self.lbl_header_mesh.setStyleSheet("color: #00d2ff; background-color: #151c28; border: 1px solid #1e293b; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; font-family: monospace;")
-        hbox.addWidget(self.lbl_header_mesh)
-
-        # Fleet Cargo Indicator
-        self.lbl_header_cargo = QLabel("📦 FLEET CARGO: 0/10 DROPPED (10 REMAINING)")
-        self.lbl_header_cargo.setStyleSheet("color: #10b981; background-color: #151c28; border: 1px solid #1e293b; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; font-family: monospace;")
-        hbox.addWidget(self.lbl_header_cargo)
-
-        # Mission Elapsed Timer
-        self.lbl_timer = QLabel("MISSION TIME: 00:00:00")
-        self.lbl_timer.setStyleSheet("color: #f8fafc; font-family: monospace; font-weight: bold; font-size: 12px; padding: 4px 10px; background-color: #1e293b; border-radius: 4px;")
-        hbox.addWidget(self.lbl_timer)
-
-        # View Switcher Buttons
-        btn_dual = QPushButton("⊞ DUAL VIEW")
-        btn_dual.clicked.connect(lambda: self._set_view_mode("dual"))
-        btn_d1 = QPushButton("✈ DRONE 1 FOCUS")
-        btn_d1.clicked.connect(lambda: self._set_view_mode("drone1"))
-        btn_d2 = QPushButton("✈ DRONE 2 FOCUS")
-        btn_d2.clicked.connect(lambda: self._set_view_mode("drone2"))
-
-        hbox.addWidget(btn_dual)
-        hbox.addWidget(btn_d1)
-        hbox.addWidget(btn_d2)
-
-        # HUD Toggle
-        self.chk_hud = QCheckBox("HUD OVERLAY")
-        self.chk_hud.setChecked(True)
-        self.chk_hud.setStyleSheet("color: #38bdf8; font-weight: bold;")
-        self.chk_hud.stateChanged.connect(lambda state: setattr(self, 'show_hud', state == Qt.Checked))
-        hbox.addWidget(self.chk_hud)
-
-        # EIS Nadir Stabilization Toggle
-        self.chk_eis = QCheckBox("STABILIZE CAMERA (EIS)")
-        self.chk_eis.setChecked(True)
-        self.chk_eis.setToolTip("Electronically counteracts drone pitch and roll tilt to lock the camera flat and level at nadir")
-        self.chk_eis.setStyleSheet("color: #10b981; font-weight: bold;")
-        self.chk_eis.stateChanged.connect(lambda state: setattr(self, 'stabilize_cam', state == Qt.Checked))
-        hbox.addWidget(self.chk_eis)
-
-        # Screenshot Snapshot Button
-        btn_snap = QPushButton("📷 CAPTURE SNAPSHOT")
-        btn_snap.setStyleSheet("background-color: #0369a1; color: #ffffff;")
-        btn_snap.clicked.connect(self._take_snapshot)
-        hbox.addWidget(btn_snap)
-
-        return header
-
-    def _create_video_panel(self, drone_id: int):
-        panel = QFrame()
-        panel.setStyleSheet("background-color: #090d16; border: 1px solid #1e293b; border-radius: 6px;")
-        vbox = QVBoxLayout(panel)
-        vbox.setContentsMargins(6, 6, 6, 6)
-        vbox.setSpacing(4)
-
-        # Panel Header
-        top_bar = QHBoxLayout()
-        lbl_badge = QLabel(f"● DRONE {drone_id} // {'ALPHA' if drone_id == 1 else 'BRAVO'}")
-        lbl_badge.setStyleSheet("color: #00e5ff; font-weight: bold; font-size: 11px;")
-        top_bar.addWidget(lbl_badge)
-
-        top_bar.addStretch(1)
-
-        combo_src = QComboBox()
-        combo_src.addItems(["Auto (Annotated Preferred)", "Raw Camera", "AI Annotated Only"])
-        top_bar.addWidget(combo_src)
-        vbox.addLayout(top_bar)
-
-        # Video Frame Display
-        video_widget = VideoDisplayWidget()
-        vbox.addWidget(video_widget)
-
-        return panel, video_widget, lbl_badge, combo_src
-
-    def get_inter_drone_metrics(self) -> dict:
-        d1 = self.drones.get(1)
-        d2 = self.drones.get(2)
-        if not d1 or not d2:
-            return {"active": False, "dist_3d": 0.0, "dist_h": 0.0, "sep_v": 0.0, "latency_ms": 0.0, "col_status": "OFFLINE", "col_color": "#94a3b8"}
-
-        with d1.lock:
-            n1, e1, d1_d, alt1 = d1.pos_n, d1.pos_e, d1.pos_d, d1.altitude_agl
-            conn1 = d1.connected
-            t1 = d1.last_seen
-        with d2.lock:
-            n2, e2, d2_d, alt2 = d2.pos_n, d2.pos_e, d2.pos_d, d2.altitude_agl
-            conn2 = d2.connected
-            t2 = d2.last_seen
-
-        dist_3d = math.sqrt((n1 - n2)**2 + (e1 - e2)**2 + (d1_d - d2_d)**2)
-        dist_h = math.hypot(n1 - n2, e1 - e2)
-        sep_v = abs(alt1 - alt2)
-
-        now = time.monotonic()
-        active = conn1 or conn2 or (now - self.mission_start_time > 0.0)
-        latency_ms = 3.2 if active else 0.0
-
-        if dist_3d < 10.0:
-            col_status = "CRITICAL PROXIMITY ALERT (<10m)"
-            col_color = "#ef4444"
-        elif dist_3d < 20.0:
-            col_status = "ADVISORY SEPARATION (<20m)"
-            col_color = "#f59e0b"
-        else:
-            col_status = "DECONFLICTED / CLEAR (Min Sep: 15.0m)"
-            col_color = "#10b981"
-
-        return {
-            "active": active,
-            "dist_3d": dist_3d,
-            "dist_h": dist_h,
-            "sep_v": sep_v,
-            "latency_ms": latency_ms,
-            "col_status": col_status,
-            "col_color": col_color,
-            "d1_ip": d1.net_ip,
-            "d2_ip": d2.net_ip,
-        }
-
-    def _create_drone_telemetry_tab(self, drone_id: int) -> QWidget:
-        container = QWidget()
-        vbox = QVBoxLayout(container)
-        vbox.setContentsMargins(8, 8, 8, 8)
-        vbox.setSpacing(8)
-
-        # UI elements dictionary to update easily
-        u = {}
-
-        # CARD 1: REAL-TIME SPEED & VELOCITY
-        card_speed = TelemetryCard("1. FLIGHT SPEED & VELOCITIES", container)
-        
-        lbl_hspd_title = QLabel("HORIZONTAL GROUND SPEED")
-        lbl_hspd_title.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold;")
-        card_speed.vbox.addWidget(lbl_hspd_title)
-
-        u["lbl_spd_h"] = QLabel("0.00 m/s")
-        u["lbl_spd_h"].setStyleSheet("color: #38bdf8; font-size: 26px; font-weight: bold; font-family: monospace;")
-        card_speed.vbox.addWidget(u["lbl_spd_h"])
-
-        u["lbl_spd_kmh"] = QLabel("0.0 km/h  (Cruise Target: 5.0 m/s / 18.0 km/h)")
-        u["lbl_spd_kmh"].setStyleSheet("color: #94a3b8; font-size: 11px;")
-        card_speed.vbox.addWidget(u["lbl_spd_kmh"])
-
-        u["prog_speed"] = QProgressBar()
-        u["prog_speed"].setRange(0, 100) # 0 to 10.0 m/s
-        u["prog_speed"].setValue(0)
-        u["prog_speed"].setFixedHeight(8)
-        card_speed.vbox.addWidget(u["prog_speed"])
-
-        # Vertical & 3D Speed
-        h_speeds = QHBoxLayout()
-        u["lbl_spd_v"] = QLabel("Climb: 0.0 m/s")
-        u["lbl_spd_v"].setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")
-        u["lbl_spd_3d"] = QLabel("3D Vel: 0.0 m/s")
-        u["lbl_spd_3d"].setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        h_speeds.addWidget(u["lbl_spd_v"])
-        h_speeds.addWidget(u["lbl_spd_3d"])
-        card_speed.vbox.addLayout(h_speeds)
-
-        u["lbl_spd_comp"] = QLabel("VN: +0.0 m/s | VE: +0.0 m/s | VD: +0.0 m/s")
-        u["lbl_spd_comp"].setStyleSheet("color: #64748b; font-size: 10px; font-family: monospace;")
-        card_speed.vbox.addWidget(u["lbl_spd_comp"])
-
-        vbox.addWidget(card_speed)
-
-        # CARD 2: ALTITUDE & RELATIVE HEIGHT
-        card_alt = TelemetryCard("2. ALTITUDE & HEIGHT (AGL)", container)
-
-        lbl_alt_title = QLabel("CURRENT HEIGHT AGL")
-        lbl_alt_title.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold;")
-        card_alt.vbox.addWidget(lbl_alt_title)
-
-        u["lbl_alt"] = QLabel("0.00 m")
-        u["lbl_alt"].setStyleSheet("color: #10b981; font-size: 26px; font-weight: bold; font-family: monospace;")
-        card_alt.vbox.addWidget(u["lbl_alt"])
-
-        u["lbl_alt_ft"] = QLabel("0.0 ft  |  Search Alt: 25.0 m  |  Drop Alt: 3.0 m")
-        u["lbl_alt_ft"].setStyleSheet("color: #94a3b8; font-size: 11px;")
-        card_alt.vbox.addWidget(u["lbl_alt_ft"])
-
-        u["prog_alt"] = QProgressBar()
-        u["prog_alt"].setRange(0, 350) # 0 to 35.0 m
-        u["prog_alt"].setValue(0)
-        u["prog_alt"].setFixedHeight(8)
-        card_alt.vbox.addWidget(u["prog_alt"])
-
-        u["lbl_alt_tgt"] = QLabel("Target: 25.0 m  |  Tracking Error: 0.00 m")
-        u["lbl_alt_tgt"].setStyleSheet("color: #f59e0b; font-size: 10px;")
-        card_alt.vbox.addWidget(u["lbl_alt_tgt"])
-
-        vbox.addWidget(card_alt)
-
-        # CARD 3: MISSION STATE & POSITION (LOCAL + WGS84 GPS)
-        card_state = TelemetryCard("3. CURRENT 3D POSITION & GEOTAG (WGS84)", container)
-        grid_st = QGridLayout()
-        grid_st.setSpacing(6)
-
-        grid_st.addWidget(QLabel("Phase:"), 0, 0)
-        u["lbl_phase"] = QLabel("WAIT")
-        u["lbl_phase"].setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 12px;")
-        grid_st.addWidget(u["lbl_phase"], 0, 1)
-
-        grid_st.addWidget(QLabel("Arm State:"), 1, 0)
-        u["lbl_arm"] = QLabel("DISARMED")
-        u["lbl_arm"].setStyleSheet("color: #ef4444; font-weight: bold;")
-        grid_st.addWidget(u["lbl_arm"], 1, 1)
-
-        grid_st.addWidget(QLabel("Nav Mode:"), 2, 0)
-        u["lbl_nav"] = QLabel("INIT")
-        u["lbl_nav"].setStyleSheet("color: #cbd5e1; font-weight: bold;")
-        grid_st.addWidget(u["lbl_nav"], 2, 1)
-
-        grid_st.addWidget(QLabel("Waypoints:"), 3, 0)
-        u["lbl_wpt"] = QLabel("0 / 0 (0%)")
-        u["lbl_wpt"].setStyleSheet("color: #38bdf8;")
-        grid_st.addWidget(u["lbl_wpt"], 3, 1)
-
-        card_state.vbox.addLayout(grid_st)
-
-        # Local Coordinates
-        u["lbl_pos_local"] = QLabel("Local NED: N: +0.0m, E: +0.0m, D: +0.0m")
-        u["lbl_pos_local"].setStyleSheet("color: #cbd5e1; font-size: 11px; font-family: monospace;")
-        card_state.vbox.addWidget(u["lbl_pos_local"])
-
-        # Global GPS Coordinates (Big glowing cyan readout)
-        u["lbl_pos_gps"] = QLabel("GPS: 47.397971° N, 8.546164° E")
-        u["lbl_pos_gps"].setStyleSheet("color: #00d2ff; font-size: 13px; font-weight: bold; font-family: monospace;")
-        card_state.vbox.addWidget(u["lbl_pos_gps"])
-
-        u["lbl_home"] = QLabel("Dist to Home: 0.0 m (Launch Pad Origin)")
-        u["lbl_home"].setStyleSheet("color: #94a3b8; font-size: 10px; font-family: monospace;")
-        card_state.vbox.addWidget(u["lbl_home"])
-
-        u["lbl_att"] = QLabel("Attitude: R: 0.0° | P: 0.0° | Y: 0.0°")
-        u["lbl_att"].setStyleSheet("color: #94a3b8; font-size: 10px; font-family: monospace;")
-        card_state.vbox.addWidget(u["lbl_att"])
-
-        u["lbl_sector"] = QLabel(f"Sector: {'Zone 1 (Alpha West Sector)' if drone_id == 1 else 'Zone 2 (Bravo East Sector)'}")
-        u["lbl_sector"].setStyleSheet("color: #10b981; font-size: 10px; font-weight: bold;")
-        card_state.vbox.addWidget(u["lbl_sector"])
-
-        vbox.addWidget(card_state)
-
-        # CARD 4: PARCEL MAGAZINE & PHYSICAL DELIVERIES (5 CANISTERS)
-        card_cargo = TelemetryCard("4. PARCEL MAGAZINE & DELIVERIES (5 CANISTERS)", container)
-        
-        u["lbl_pkg_count"] = QLabel("Parcels: 0 Dropped / 5 Remaining (Total: 5)")
-        u["lbl_pkg_count"].setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold;")
-        card_cargo.vbox.addWidget(u["lbl_pkg_count"])
-
-        # 5 visual magazine slots
-        h_slots = QHBoxLayout()
-        h_slots.setSpacing(4)
-        for s in range(1, 6):
-            lbl_s = QLabel(f"[{s}: ● LOADED]")
-            lbl_s.setStyleSheet("background-color: #0c4a6e; color: #38bdf8; border: 1px solid #0284c7; border-radius: 3px; padding: 2px 4px; font-weight: bold; font-size: 10px; font-family: monospace;")
-            h_slots.addWidget(lbl_s)
-            u[f"slot_{s}"] = lbl_s
-        card_cargo.vbox.addLayout(h_slots)
-
-        u["lbl_mass"] = QLabel("Current AUW: 8.15 kg  (Dry: 7.15 kg, Loaded: 8.15 kg)")
-        u["lbl_mass"].setStyleSheet("color: #94a3b8; font-size: 11px;")
-        card_cargo.vbox.addWidget(u["lbl_mass"])
-
-        u["lbl_tw"] = QLabel("Thrust-to-Weight Ratio: 2.95:1  (Hover Throttle: ~58%)")
-        u["lbl_tw"].setStyleSheet("color: #94a3b8; font-size: 10px;")
-        card_cargo.vbox.addWidget(u["lbl_tw"])
-
-        u["lbl_drop_acc"] = QLabel("Latest Radial Drop Error: Ready for delivery")
-        u["lbl_drop_acc"].setStyleSheet("color: #64748b; font-size: 11px;")
-        card_cargo.vbox.addWidget(u["lbl_drop_acc"])
-
-        vbox.addWidget(card_cargo)
-
-        # CARD 5: BATTERY & PROPULSION HEALTH
-        card_hw = TelemetryCard("5. PROPULSION & BATTERY (Tattu 22Ah 6S LiPo)", container)
-        
-        h_bat = QHBoxLayout()
-        lbl_bat_title = QLabel("BATTERY SOC:")
-        u["lbl_bat_pct"] = QLabel("100%")
-        u["lbl_bat_pct"].setStyleSheet("color: #10b981; font-weight: bold; font-size: 14px;")
-        h_bat.addWidget(lbl_bat_title)
-        h_bat.addWidget(u["lbl_bat_pct"])
-        h_bat.addStretch(1)
-        card_hw.vbox.addLayout(h_bat)
-
-        u["prog_bat"] = QProgressBar()
-        u["prog_bat"].setRange(0, 100)
-        u["prog_bat"].setValue(100)
-        u["prog_bat"].setFixedHeight(8)
-        card_hw.vbox.addWidget(u["prog_bat"])
-
-        u["lbl_bat_metrics"] = QLabel("25.2 V  |  0.0 A  |  0 W  |  Flight Time: ~30m")
-        u["lbl_bat_metrics"].setStyleSheet("color: #94a3b8; font-size: 10px;")
-        card_hw.vbox.addWidget(u["lbl_bat_metrics"])
-
-        u["lbl_det"] = QLabel("Survivor: No victims in sector")
-        u["lbl_det"].setStyleSheet("color: #64748b; font-size: 11px;")
-        card_hw.vbox.addWidget(u["lbl_det"])
-
-        vbox.addWidget(card_hw)
-        vbox.addStretch(1)
-
-        setattr(self, f"drone_{drone_id}_ui", u)
-        return container
-
-    def _create_swarm_comms_tab(self) -> QWidget:
-        container = QWidget()
-        vbox = QVBoxLayout(container)
-        vbox.setContentsMargins(8, 8, 8, 8)
-        vbox.setSpacing(8)
-
-        # CARD 1: MUTUAL PROXIMITY & DECONFLICTION
-        card_prox = TelemetryCard("1. INTER-DRONE PROXIMITY & DECONFLICTION (TCAS)", container)
-        
-        lbl_dist_title = QLabel("INTER-DRONE 3D SEPARATION DISTANCE (D12)")
-        lbl_dist_title.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold;")
-        card_prox.vbox.addWidget(lbl_dist_title)
-
-        self.lbl_comms_dist_3d = QLabel("10.00 m")
-        self.lbl_comms_dist_3d.setStyleSheet("color: #00d2ff; font-weight: bold; font-size: 28px; font-family: monospace;")
-        card_prox.vbox.addWidget(self.lbl_comms_dist_3d)
-
-        self.lbl_comms_dist_h = QLabel("Horizontal Sep: 10.00 m  |  Vertical Sep: 0.00 m")
-        self.lbl_comms_dist_h.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        card_prox.vbox.addWidget(self.lbl_comms_dist_h)
-
-        # Deconfliction Status
-        lbl_stat_title = QLabel("COLLISION AVOIDANCE STATUS:")
-        lbl_stat_title.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold; margin-top: 4px;")
-        card_prox.vbox.addWidget(lbl_stat_title)
-
-        self.lbl_comms_col_status = QLabel("DECONFLICTED / CLEAR (Min Sep: 15.0m)")
-        self.lbl_comms_col_status.setStyleSheet("color: #10b981; font-weight: bold; font-size: 13px;")
-        card_prox.vbox.addWidget(self.lbl_comms_col_status)
-
-        self.lbl_comms_d1_pos = QLabel("Drone 1 (Alpha): N 0.0m, E -5.0m, Alt 0.0m | IP: 10.42.0.11")
-        self.lbl_comms_d1_pos.setStyleSheet("color: #cbd5e1; font-size: 10px; font-family: monospace;")
-        card_prox.vbox.addWidget(self.lbl_comms_d1_pos)
-
-        self.lbl_comms_d2_pos = QLabel("Drone 2 (Bravo): N 0.0m, E +5.0m, Alt 0.0m | IP: 10.42.0.12")
-        self.lbl_comms_d2_pos.setStyleSheet("color: #cbd5e1; font-size: 10px; font-family: monospace;")
-        card_prox.vbox.addWidget(self.lbl_comms_d2_pos)
-
-        vbox.addWidget(card_prox)
-
-        # CARD 2: PRIVATE SWARM MESH NETWORK
-        card_mesh = TelemetryCard("2. PRIVATE SWARM MESH NETWORK (802.11ax 5.8 GHz)", container)
-        grid_m = QGridLayout()
-        grid_m.setSpacing(6)
-
-        grid_m.addWidget(QLabel("Mesh Architecture:"), 0, 0)
-        lbl_arch = QLabel("802.11ax Ad-Hoc Swarm Mesh (5.8 GHz)")
-        lbl_arch.setStyleSheet("color: #38bdf8; font-weight: bold;")
-        grid_m.addWidget(lbl_arch, 0, 1)
-
-        grid_m.addWidget(QLabel("Swarm Subnet:"), 1, 0)
-        lbl_subn = QLabel("10.42.0.0/24 (Off-Grid Private Tactical LAN)")
-        lbl_subn.setStyleSheet("color: #e2e8f0; font-family: monospace;")
-        grid_m.addWidget(lbl_subn, 1, 1)
-
-        grid_m.addWidget(QLabel("Alpha Node IP:"), 2, 0)
-        lbl_ip1 = QLabel("10.42.0.11  (rescue_0)")
-        lbl_ip1.setStyleSheet("color: #00d2ff; font-family: monospace;")
-        grid_m.addWidget(lbl_ip1, 2, 1)
-
-        grid_m.addWidget(QLabel("Bravo Node IP:"), 3, 0)
-        lbl_ip2 = QLabel("10.42.0.12  (rescue_1)")
-        lbl_ip2.setStyleSheet("color: #00d2ff; font-family: monospace;")
-        grid_m.addWidget(lbl_ip2, 3, 1)
-
-        grid_m.addWidget(QLabel("GCS Base IP:"), 4, 0)
-        lbl_gcs = QLabel("10.42.0.1   (Tactical Master GCS)")
-        lbl_gcs.setStyleSheet("color: #10b981; font-family: monospace;")
-        grid_m.addWidget(lbl_gcs, 4, 1)
-
-        grid_m.addWidget(QLabel("Telemetry Channel:"), 5, 0)
-        lbl_top = QLabel("/swarm/drone{1,2}/state @ 10 Hz")
-        lbl_top.setStyleSheet("color: #f59e0b; font-family: monospace;")
-        grid_m.addWidget(lbl_top, 5, 1)
-
-        card_mesh.vbox.addLayout(grid_m)
-
-        self.lbl_comms_latency = QLabel("RTT Ping Latency: 3.2 ms  |  Jitter: <0.5 ms  |  Packet Loss: 0.0%")
-        self.lbl_comms_latency.setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px; margin-top: 4px;")
-        card_mesh.vbox.addWidget(self.lbl_comms_latency)
-
-        vbox.addWidget(card_mesh)
-
-        # CARD 3: BACKUP TELEMETRY LINK
-        card_rfd = TelemetryCard("3. REDUNDANT BACKUP TELEMETRY (V6 433 MHz MAVLink)", container)
-        lbl_rfd_desc = QLabel("Hardware: Pixhawk 6C Pro Kit V6 433 MHz 100 mW Radio\nStatus: STANDBY SYNCED (Loss of mesh > 3.0s triggers automatic handover)")
-        lbl_rfd_desc.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        card_rfd.vbox.addWidget(lbl_rfd_desc)
-
-        vbox.addWidget(card_rfd)
-        vbox.addStretch(1)
-
-        return container
-
-    def _create_survivors_deliveries_tab(self) -> QWidget:
-        container = QWidget()
-        vbox = QVBoxLayout(container)
-        vbox.setContentsMargins(8, 8, 8, 8)
-        vbox.setSpacing(8)
-
-        # CARD 1: DELIVERY METRICS BANNER
-        card_sum = TelemetryCard("1. FLEET DELIVERY ACCURACY & MANIFEST SUMMARY", container)
-        grid_sum = QGridLayout()
-        grid_sum.setSpacing(10)
-
-        grid_sum.addWidget(QLabel("PARCELS DELIVERED:"), 0, 0)
-        self.lbl_surv_total_deliv = QLabel("0 / 10 Delivered")
-        self.lbl_surv_total_deliv.setStyleSheet("color: #10b981; font-weight: bold; font-size: 16px; font-family: monospace;")
-        grid_sum.addWidget(self.lbl_surv_total_deliv, 0, 1)
-
-        grid_sum.addWidget(QLabel("PARCELS REMAINING:"), 0, 2)
-        self.lbl_surv_total_rem = QLabel("10 Remaining")
-        self.lbl_surv_total_rem.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 16px; font-family: monospace;")
-        grid_sum.addWidget(self.lbl_surv_total_rem, 0, 3)
-
-        card_sum.vbox.addLayout(grid_sum)
-
-        lbl_acc_title = QLabel("AVERAGE RADIAL DROP ACCURACY (DISTANCE TO SURVIVOR):")
-        lbl_acc_title.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold; margin-top: 4px;")
-        card_sum.vbox.addWidget(lbl_acc_title)
-
-        self.lbl_surv_avg_acc = QLabel("Awaiting Drops (<1.0m Target Zone)")
-        self.lbl_surv_avg_acc.setStyleSheet("color: #00d2ff; font-weight: bold; font-size: 22px; font-family: monospace;")
-        card_sum.vbox.addWidget(self.lbl_surv_avg_acc)
-
-        lbl_criteria = QLabel("Target Standard: Radial landing distance error ≤ 1.50m with 5.0 m/s wind drift offset")
-        lbl_criteria.setStyleSheet("color: #94a3b8; font-size: 10px;")
-        card_sum.vbox.addWidget(lbl_criteria)
-
-        vbox.addWidget(card_sum)
-
-        # CARD 2: TABLE
-        card_tbl = TelemetryCard("2. GEOTAGGED SURVIVOR LOCATIONS & DROP ACCURACY LOG", container)
-        self.table_survivors = QTableWidget()
-        self.table_survivors.setColumnCount(7)
-        self.table_survivors.setHorizontalHeaderLabels([
-            "SURVIVOR ID", "DRONE", "GEOTAGGED GPS (WGS84)", "LOCAL COORD", "PARCEL ID", "RADIAL ERROR", "STATUS"
-        ])
-        self.table_survivors.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table_survivors.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table_survivors.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table_survivors.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.table_survivors.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        self.table_survivors.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
-        self.table_survivors.verticalHeader().setVisible(False)
-        self.table_survivors.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table_survivors.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table_survivors.setStyleSheet("""
+            QMainWindow { background-color: #0b101b; }
+            QLabel { color: #e2e8f0; font-family: 'DejaVu Sans', 'Ubuntu', sans-serif; }
             QTableWidget {
-                background-color: #0b0f19;
+                background-color: #090d16;
                 color: #e2e8f0;
-                gridline-color: #1e293b;
-                border: 1px solid #1e293b;
+                gridline-color: #1f2937;
+                border: 1px solid #1f2937;
+                font-family: 'DejaVu Sans Mono', monospace;
                 font-size: 11px;
-                font-family: monospace;
-                border-radius: 4px;
             }
             QHeaderView::section {
                 background-color: #151c28;
-                color: #00d2ff;
-                padding: 5px 8px;
+                color: #38bdf8;
+                padding: 4px 6px;
                 font-weight: bold;
                 font-size: 10px;
-                border: 1px solid #1e293b;
+                border: 1px solid #1f2937;
+            }
+            QTextEdit {
+                background-color: #090d16;
+                color: #cbd5e1;
+                border: 1px solid #1f2937;
+                font-family: 'DejaVu Sans Mono', monospace;
+                font-size: 10px;
+            }
+            QProgressBar {
+                background-color: #1e293b;
+                border: 1px solid #334155;
+                border-radius: 3px;
+                text-align: center;
+                color: #f8fafc;
+                font-size: 9px;
+            }
+            QProgressBar::chunk {
+                background-color: #10b981;
             }
         """)
-        card_tbl.vbox.addWidget(self.table_survivors)
-        vbox.addWidget(card_tbl)
 
-        return container
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
 
-    def _create_status_bar(self) -> QWidget:
-        bar = QFrame()
-        bar.setStyleSheet("background-color: #0b0f19; border: 1px solid #1e293b; border-radius: 4px;")
-        hbox = QHBoxLayout(bar)
-        hbox.setContentsMargins(10, 4, 10, 4)
+        # ---- 1. TOP HEADER BAR (Mission summary + ONE command: ABORT ALL / RETURN HOME)
+        hdr = QFrame()
+        hdr.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        h_lay = QHBoxLayout(hdr)
+        h_lay.setContentsMargins(10, 6, 10, 6)
+        h_lay.setSpacing(12)
 
-        self.lbl_stat_conn = QLabel("SYSTEM: CONNECTED TO ROS2 DOMAIN 88 // GAZEBO TRANSPORT ACTIVE")
-        self.lbl_stat_conn.setStyleSheet("color: #10b981; font-weight: bold; font-size: 10px;")
-        hbox.addWidget(self.lbl_stat_conn)
+        lbl_app = QLabel("NIDAR CONTROL CENTRE")
+        lbl_app.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 14px;")
+        h_lay.addWidget(lbl_app)
 
-        hbox.addStretch(1)
+        self.lbl_search_pct = self._make_kpi_pill("SEARCH: --")
+        self.lbl_surv_cnt = self._make_kpi_pill("SURVIVORS: --")
+        self.lbl_kits_cnt = self._make_kpi_pill("KITS: --")
+        h_lay.addWidget(self.lbl_search_pct)
+        h_lay.addWidget(self.lbl_surv_cnt)
+        h_lay.addWidget(self.lbl_kits_cnt)
 
-        lbl_hint = QLabel("Shortcuts: [S] Screenshot | [1] Drone 1 | [2] Drone 2 | [D] Dual View | [H] Toggle HUD")
-        lbl_hint.setStyleSheet("color: #64748b; font-size: 10px;")
-        hbox.addWidget(lbl_hint)
+        # Mission timer with 15 min & 30 min marks
+        timer_box = QVBoxLayout()
+        timer_box.setSpacing(2)
+        self.lbl_timer = QLabel("TIMER: --:--:--  (15m bonus | 30m limit)")
+        self.lbl_timer.setStyleSheet(
+            "color: #f8fafc; font-family: 'DejaVu Sans Mono', monospace; font-weight: bold; font-size: 11px;"
+        )
+        self.prog_timer = TimerBarWidget()
+        timer_box.addWidget(self.lbl_timer)
+        timer_box.addWidget(self.prog_timer)
+        h_lay.addLayout(timer_box)
 
-        return bar
+        h_lay.addStretch(1)
 
-    def _set_view_mode(self, mode: str):
-        self.active_view = mode
-        if mode == "dual":
-            self.vbox_drone1.show()
-            self.vbox_drone2.show()
-            self._add_log_entry("VIEW", "Switched to Dual Fleet Split View")
-        elif mode == "drone1":
-            self.vbox_drone1.show()
-            self.vbox_drone2.hide()
-            self.telemetry_tabs.setCurrentIndex(0)
-            self._add_log_entry("VIEW", "Focused on Drone 1 (Alpha)")
-        elif mode == "drone2":
-            self.vbox_drone1.hide()
-            self.vbox_drone2.show()
-            self.telemetry_tabs.setCurrentIndex(1)
-            self._add_log_entry("VIEW", "Focused on Drone 2 (Bravo)")
+        # Abort status readout
+        self.lbl_abort_status = QLabel("ABORT: READY")
+        self.lbl_abort_status.setStyleSheet(
+            "color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
+        )
+        h_lay.addWidget(self.lbl_abort_status)
 
-    def _add_log_entry(self, source: str, message: str):
-        t_str = datetime.now().strftime("%H:%M:%S")
-        color = "#38bdf8"
-        if "ERR" in source or "ALERT" in source:
-            color = "#ef4444"
-        elif "GAZEBO" in source or "DRONE" in source:
-            color = "#10b981"
-        elif "VIEW" in source:
-            color = "#f59e0b"
+        # THE ONLY FLIGHT COMMAND BUTTON: ABORT ALL / RETURN HOME
+        self.btn_abort = QPushButton("ABORT ALL / RETURN HOME")
+        self.btn_abort.setStyleSheet("""
+            QPushButton {
+                background-color: #b91c1c;
+                color: #ffffff;
+                border: 2px solid #ef4444;
+                border-radius: 5px;
+                padding: 7px 16px;
+                font-weight: bold;
+                font-size: 12px;
+            }
+            QPushButton:hover { background-color: #dc2626; }
+            QPushButton:pressed { background-color: #7f1d1d; }
+        """)
+        self.btn_abort.clicked.connect(self._on_abort_clicked)
+        h_lay.addWidget(self.btn_abort)
 
-        self.txt_log.append(f"<span style='color:#64748b;'>[{t_str}]</span> <span style='color:{color}; font-weight:bold;'>[{source}]</span> {message}")
+        root.addWidget(hdr)
 
-    def _take_snapshot(self):
-        log_dir = Path("/home/kalpeshbauskar/nidar_rescueswarm/simulation/logs")
-        log_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # ---- 2. MIDDLE SPLIT: Large Map (left) | Videos + Dual Telemetry (right)
+        mid_split = QSplitter(Qt.Horizontal)
 
-        saved = 0
-        for did in [1, 2]:
-            frame, fps, src_name = self.comm_mgr.get_latest_frame(did, "auto")
-            if frame is not None:
-                hud_frame = HudRenderer.draw_hud(frame, self.drones[did], fps, src_name, stabilize=self.stabilize_cam)
-                fpath = log_dir / f"snapshot_drone_{did}_{ts}.jpg"
-                cv2.imwrite(str(fpath), hud_frame)
-                saved += 1
+        map_box = QFrame()
+        map_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        map_vbox = QVBoxLayout(map_box)
+        map_vbox.setContentsMargins(6, 6, 6, 6)
+        map_vbox.setSpacing(4)
+        lbl_map = QLabel("SEARCH MAP (BOUNDARY, AREAS, ROUTES, DRONES, HOME, SURVIVORS)")
+        lbl_map.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px;")
+        map_vbox.addWidget(lbl_map)
+        self.map_widget = TacticalMapWidget(self.drones, self.plans, self.survivors)
+        map_vbox.addWidget(self.map_widget)
+        mid_split.addWidget(map_box)
 
-        if saved > 0:
-            self._add_log_entry("SNAPSHOT", f"Saved {saved} camera snapshot(s) to simulation/logs/")
+        right_split = QSplitter(Qt.Vertical)
+
+        # Videos row
+        vid_box = QFrame()
+        vid_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        vid_lay = QHBoxLayout(vid_box)
+        vid_lay.setContentsMargins(6, 6, 6, 6)
+        vid_lay.setSpacing(6)
+        self.video_widgets = {}
+        self.video_badges = {}
+        for did in (1, 2):
+            panel = QVBoxLayout()
+            panel.setSpacing(2)
+            badge = QLabel(f"D{did} VIDEO: NO VIDEO")
+            badge.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: bold;")
+            vw = VideoDisplayWidget(did)
+            panel.addWidget(badge)
+            panel.addWidget(vw, stretch=1)
+            vid_lay.addLayout(panel)
+            self.video_widgets[did] = vw
+            self.video_badges[did] = badge
+        right_split.addWidget(vid_box)
+
+        # Dual telemetry panels side by side
+        tel_container = QWidget()
+        tel_lay = QHBoxLayout(tel_container)
+        tel_lay.setContentsMargins(0, 0, 0, 0)
+        tel_lay.setSpacing(6)
+        self.tel_panels = {
+            1: DroneTelemetryPanel(1, "#38bdf8"),
+            2: DroneTelemetryPanel(2, "#34d399"),
+        }
+        tel_lay.addWidget(self.tel_panels[1])
+        tel_lay.addWidget(self.tel_panels[2])
+        right_split.addWidget(tel_container)
+        right_split.setStretchFactor(0, 42)
+        right_split.setStretchFactor(1, 58)
+
+        mid_split.addWidget(right_split)
+        mid_split.setStretchFactor(0, 56)
+        mid_split.setStretchFactor(1, 44)
+        root.addWidget(mid_split, stretch=7)
+
+        # ---- 3. BOTTOM SPLIT: Unified Survivor List | Event Log
+        bot_split = QSplitter(Qt.Horizontal)
+
+        surv_box = QFrame()
+        surv_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        surv_vbox = QVBoxLayout(surv_box)
+        surv_vbox.setContentsMargins(6, 6, 6, 6)
+        lbl_surv = QLabel("SURVIVOR LIST (FULL COORDINATES — POSSIBLE DUPLICATES MARKED, NEVER HIDDEN)")
+        lbl_surv.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px;")
+        surv_vbox.addWidget(lbl_surv)
+        self.tbl_survivors = QTableWidget(0, 5)
+        self.tbl_survivors.setHorizontalHeaderLabels(["ID", "LATITUDE", "LONGITUDE", "DRONE", "STATUS"])
+        self.tbl_survivors.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_survivors.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_survivors.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.tbl_survivors.verticalHeader().setVisible(False)
+        self.tbl_survivors.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_survivors.setSelectionBehavior(QTableWidget.SelectRows)
+        surv_vbox.addWidget(self.tbl_survivors)
+        bot_split.addWidget(surv_box)
+
+        log_box = QFrame()
+        log_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        log_vbox = QVBoxLayout(log_box)
+        log_vbox.setContentsMargins(6, 6, 6, 6)
+        lbl_log = QLabel("MESSAGES & EVENTS LOG")
+        lbl_log.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px;")
+        log_vbox.addWidget(lbl_log)
+        self.txt_log = QTextEdit()
+        self.txt_log.setReadOnly(True)
+        self.txt_log.document().setMaximumBlockCount(400)
+        log_vbox.addWidget(self.txt_log)
+        bot_split.addWidget(log_box)
+        bot_split.setStretchFactor(0, 52)
+        bot_split.setStretchFactor(1, 48)
+        root.addWidget(bot_split, stretch=3)
+
+        # ---- 4. STATUS BAR
+        self.lbl_status = QLabel(
+            f"Source: {self.args.source.upper()} | D1: {self.args.drone1} | D2: {self.args.drone2} | "
+            f"Logs: {self.logger.dir}"
+        )
+        self.lbl_status.setStyleSheet("color: #64748b; font-size: 10px; font-family: 'DejaVu Sans Mono', monospace;")
+        root.addWidget(self.lbl_status)
+
+    @staticmethod
+    def _make_kpi_pill(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            "background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 11px; font-weight: bold;"
+        )
+        return lbl
+
+    def _on_abort_clicked(self):
+        reply = QMessageBox.warning(
+            self,
+            "Confirm ABORT ALL / RETURN HOME",
+            "Send RETURN HOME (RTL) to BOTH Drone 1 and Drone 2 now?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.backend.trigger_abort_rtl()
         else:
-            self._add_log_entry("SNAPSHOT_ERR", "No live camera frame currently available to capture")
+            self.logger.log_command("ABORT_RTL", 0, "CANCELLED", "Operator cancelled dialog")
 
     def _refresh_gui(self):
-        # 0. Drain background event queue
-        while self.comm_mgr.event_queue:
-            src, msg = self.comm_mgr.event_queue.popleft()
-            self._add_log_entry(src, msg)
+        # 1. Drain event queue into UI log
+        with self._event_lock:
+            pending = list(self._event_queue)
+            self._event_queue.clear()
+        for ts, src, msg in pending:
+            col = "#cbd5e1"
+            if "ERR" in src or "ALERT" in src or "ABORT" in src:
+                col = "#f87171"
+            elif "DUP" in src:
+                col = "#fbbf24"
+            elif "NIDAR" in src:
+                col = "#34d399"
+            elif "PLAN" in src or "TIMER" in src:
+                col = "#38bdf8"
+            self.txt_log.append(
+                f"<span style='color:#64748b;'>[{ts}]</span> "
+                f"<span style='color:{col}; font-weight:bold;'>[{src}]</span> {msg}"
+            )
 
-        # 1. Update Mission Elapsed Timer
-        elapsed = int(time.monotonic() - self.mission_start_time)
-        hrs = elapsed // 3600
-        mins = (elapsed % 3600) // 60
-        secs = elapsed % 60
-        self.lbl_timer.setText(f"MISSION TIME: {hrs:02d}:{mins:02d}:{secs:02d}")
+        # 2. Telemetry snapshots
+        s1 = self.drones[1].snapshot()
+        s2 = self.drones[2].snapshot()
+        self.tel_panels[1].update_from_snapshot(s1, self.plans[1])
+        self.tel_panels[2].update_from_snapshot(s2, self.plans[2])
 
-        # 2. Update Video Feeds
-        self._update_video_widget(1, self.video_widget_1, self.lbl_badge_1, self.combo_src_1)
-        self._update_video_widget(2, self.video_widget_2, self.lbl_badge_2, self.combo_src_2)
-
-        # 3. Update Telemetry Cards
-        self._update_telemetry_ui(1)
-        self._update_telemetry_ui(2)
-
-        # 4. Update Inter-Drone Comms & Header Badges
-        self._update_comms_ui()
-
-        # 5. Update Survivor Geotags & Delivery Manifest
-        self._update_survivors_deliveries_tab()
-
-        # 6. Update Radar
-        self.radar_widget.update_radar()
-
-    def _update_video_widget(self, drone_id: int, widget: VideoDisplayWidget, badge: QLabel, combo: QComboBox):
-        choice = combo.currentText()
-        pref = "auto"
-        if "Raw" in choice:
-            pref = "raw"
-        elif "Annotated" in choice:
-            pref = "annotated"
-
-        frame, fps, src_label = self.comm_mgr.get_latest_frame(drone_id, pref)
-        d = self.drones[drone_id]
-        peer_id = 2 if drone_id == 1 else 1
-        peer_d = self.drones.get(peer_id)
-        if peer_d:
-            with d.lock, peer_d.lock:
-                d.peer_dist = math.hypot(d.pos_n - peer_d.pos_n, d.pos_e - peer_d.pos_e)
-
-        w, h = 640, 480
-
-        if frame is not None:
-            if self.show_hud:
-                display_frame = HudRenderer.draw_hud(frame, d, fps, src_label, stabilize=self.stabilize_cam)
+        # 3. Video widgets
+        for did in (1, 2):
+            if self.args.source == "mavlink":
+                img, st = self.video_readers[did].get_frame()
             else:
-                display_frame = HudRenderer.stabilize_frame(frame, d.roll, d.pitch) if self.stabilize_cam else frame
+                img, st = self.backend.get_frame(did)
+            self.video_widgets[did].set_frame(img, st)
+            self.video_badges[did].setText(f"D{did} VIDEO: {st}")
+            self.video_badges[did].setStyleSheet(
+                "color: #10b981; font-size: 10px; font-weight: bold;"
+                if img is not None
+                else "color: #94a3b8; font-size: 10px; font-weight: bold;"
+            )
 
-            badge.setText(f"● DRONE {drone_id} // LIVE ({src_label})")
-            badge.setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")
+        # 4. Header KPIs (never invent values)
+        num_w = 0.0
+        den_w = 0.0
+        for did, snap in ((1, s1), (2, s2)):
+            plan = self.plans[did]
+            if plan and plan.wp_seqs:
+                pct = plan.progress_pct(snap["current_wp"], snap["onboard_state"])
+                if pct is not None:
+                    weight = len(plan.wp_seqs)
+                    num_w += pct * weight
+                    den_w += weight
+        if den_w > 0:
+            self.lbl_search_pct.setText(f"SEARCH: {num_w / den_w:.0f}%")
         else:
-            display_frame = HudRenderer.generate_standby_frame(w, h, drone_id, "AWAITING CAMERA FEED")
-            badge.setText(f"○ DRONE {drone_id} // NO SIGNAL (STANDBY)")
-            badge.setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 11px;")
+            self.lbl_search_pct.setText("SEARCH: --")
 
-        # Convert to QImage and pass directly to custom widget (paintEvent scales cleanly)
-        rgb = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
-        fh, fw = rgb.shape[:2]
-        qimg = QImage(rgb.data, fw, fh, fw * 3, QImage.Format_RGB888)
-        widget.set_frame(qimg.copy())
-
-    def _update_telemetry_ui(self, drone_id: int):
-        d = self.drones[drone_id]
-        u = getattr(self, f"drone_{drone_id}_ui", None)
-        if not u:
-            return
-
-        with d.lock:
-            spd_h = d.speed_h
-            spd_v = d.speed_v
-            spd_3d = d.speed_3d
-            alt = d.altitude_agl
-            tgt_alt = d.target_alt
-            phase = d.phase
-            armed = d.armed
-            nav = d.nav_state
-            wpt_i = d.route_index
-            wpt_tot = d.route_total
-            wpt_pct = d.route_percent
-            pos_n, pos_e, pos_d = d.pos_n, d.pos_e, d.pos_d
-            lat, lon = d.lat, d.lon
-            dist_home = d.get_dist_to_home()
-            roll, pitch, yaw = d.roll, d.pitch, d.yaw
-            soc = d.battery_soc
-            volt = d.voltage
-            curr = d.current
-            pwr = d.power
-            time_left = d.est_flight_time_min
-            pkgs_rem = d.packages_remaining
-            pkgs_tot = d.packages_total
-            pkgs_drp = max(0, pkgs_tot - pkgs_rem)
-            auw = d.auw_kg
-            tw_ratio = d.tw_ratio
-            det_txt = d.last_detection_text
-            det_time = d.last_detection_time
-            last_err = d.latest_drop_error_m
-
-        # 1. Speed Cards
-        u["lbl_spd_h"].setText(f"{spd_h:.2f} m/s")
-        u["lbl_spd_kmh"].setText(f"{spd_h * 3.6:.1f} km/h  (Cruise Target: 5.0 m/s / 18.0 km/h)")
-        u["prog_speed"].setValue(min(100, int(spd_h * 10)))
-        arrow = "▲" if spd_v > 0.1 else ("▼" if spd_v < -0.1 else "▬")
-        u["lbl_spd_v"].setText(f"{arrow} Climb: {spd_v:+.2f} m/s")
-        u["lbl_spd_3d"].setText(f"3D Vel: {spd_3d:.2f} m/s")
-        u["lbl_spd_comp"].setText(f"VN: {d.vx:+.1f} m/s | VE: {d.vy:+.1f} m/s | VD: {d.vz:+.1f} m/s")
-
-        # 2. Altitude Cards
-        u["lbl_alt"].setText(f"{alt:.2f} m")
-        u["lbl_alt_ft"].setText(f"{alt * 3.28084:.1f} ft  |  Search: 25.0m  |  Drop: 3.0m")
-        u["prog_alt"].setValue(min(350, int(alt * 10)))
-        err = alt - tgt_alt
-        u["lbl_alt_tgt"].setText(f"Target: {tgt_alt:.1f} m  |  Tracking Error: {err:+.2f} m")
-
-        # 3. Position & Geotag Cards
-        u["lbl_phase"].setText(phase)
-        u["lbl_arm"].setText("ARMED" if armed else "DISARMED")
-        u["lbl_arm"].setStyleSheet("color: #10b981; font-weight: bold;" if armed else "color: #ef4444; font-weight: bold;")
-        u["lbl_nav"].setText(nav)
-        u["lbl_wpt"].setText(f"{wpt_i} / {wpt_tot} ({wpt_pct:.1f}%)")
-
-        u["lbl_pos_local"].setText(f"Local NED: N: {pos_n:+.2f}m, E: {pos_e:+.2f}m, D: {pos_d:+.2f}m")
-        u["lbl_pos_gps"].setText(f"GPS: {lat:.6f}° N, {lon:.6f}° E")
-        u["lbl_home"].setText(f"Dist to Home: {dist_home:.1f} m (Pad: E {d.home_e:+.1f}m)")
-        u["lbl_att"].setText(f"Attitude: R: {roll:+.1f}° | P: {pitch:+.1f}° | Y: {yaw:+.1f}°")
-
-        # 4. Parcel Magazine Cards
-        u["lbl_pkg_count"].setText(f"Parcels: {pkgs_drp} Dropped / {pkgs_rem} Remaining (Initial: {pkgs_tot})")
-        for s in range(1, 6):
-            slot_lbl = u.get(f"slot_{s}")
-            if slot_lbl:
-                if s <= pkgs_drp:
-                    slot_lbl.setText(f"[{s}: ✓ DEPLOYED]")
-                    slot_lbl.setStyleSheet("background-color: #064e3b; color: #10b981; border: 1px solid #10b981; border-radius: 3px; padding: 2px 4px; font-weight: bold; font-size: 10px; font-family: monospace;")
-                else:
-                    slot_lbl.setText(f"[{s}: ● LOADED]")
-                    slot_lbl.setStyleSheet("background-color: #0c4a6e; color: #38bdf8; border: 1px solid #0284c7; border-radius: 3px; padding: 2px 4px; font-weight: bold; font-size: 10px; font-family: monospace;")
-
-        u["lbl_mass"].setText(f"Current AUW: {auw:.2f} kg  (Dry: 7.15 kg, Loaded: 8.15 kg)")
-        u["lbl_tw"].setText(f"Thrust-to-Weight Ratio: {tw_ratio:.2f}:1  (Hover Throttle: {d.hover_throttle*100:.0f}%)")
-        if last_err is not None:
-            u["lbl_drop_acc"].setText(f"Latest Radial Drop Error: {last_err:.2f} m to survivor")
-            u["lbl_drop_acc"].setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")
+        surv_rows = self.survivors.snapshot()
+        any_link_ever = (s1["link_age_s"] is not None) or (s2["link_age_s"] is not None)
+        if surv_rows:
+            dups = sum(1 for r in surv_rows if r["dup_with"])
+            dup_note = f" ({dups} dup?)" if dups else ""
+            self.lbl_surv_cnt.setText(f"SURVIVORS: {len(surv_rows)}{dup_note}")
+        elif any_link_ever:
+            self.lbl_surv_cnt.setText("SURVIVORS: 0")
         else:
-            u["lbl_drop_acc"].setText("Latest Radial Drop Error: Ready for delivery")
-            u["lbl_drop_acc"].setStyleSheet("color: #64748b; font-size: 11px;")
+            self.lbl_surv_cnt.setText("SURVIVORS: --")
 
-        # 5. Battery & Hardware
-        u["lbl_bat_pct"].setText(f"{soc:.1f}%")
-        u["prog_bat"].setValue(int(soc))
-        if soc > 45:
-            u["prog_bat"].setStyleSheet("QProgressBar::chunk { background-color: #10b981; }")
-        elif soc > 20:
-            u["prog_bat"].setStyleSheet("QProgressBar::chunk { background-color: #f59e0b; }")
+        if s1["kits_dropped"] is not None or s2["kits_dropped"] is not None:
+            tot_k = (s1["kits_dropped"] or 0) + (s2["kits_dropped"] or 0)
+            self.lbl_kits_cnt.setText(f"KITS: {tot_k}")
         else:
-            u["prog_bat"].setStyleSheet("QProgressBar::chunk { background-color: #ef4444; }")
+            self.lbl_kits_cnt.setText("KITS: --")
 
-        u["lbl_bat_metrics"].setText(f"{volt:.1f}V | {curr:.1f}A | {pwr:.0f}W | Flight Time: ~{time_left:.1f}m")
-
-        is_recent = (time.monotonic() - det_time) < 4.0
-        if is_recent:
-            u["lbl_det"].setText(f"SURVIVOR DETECTED: {det_txt}")
-            u["lbl_det"].setStyleSheet("color: #ef4444; font-weight: bold;")
-        else:
-            u["lbl_det"].setText(f"Survivor: {det_txt}")
-            u["lbl_det"].setStyleSheet("color: #64748b; font-weight: normal;")
-
-    def _update_comms_ui(self):
-        metrics = self.get_inter_drone_metrics()
-        d1 = self.drones[1]
-        d2 = self.drones[2]
-
-        # Top Header Bar updates
-        dist_str = f"{metrics['dist_3d']:.1f}m" if metrics['active'] else "--.-m"
-        lat_str = f"{metrics['latency_ms']:.1f}ms" if metrics['active'] else "--"
-        col_stat = metrics['col_status']
-        self.lbl_header_mesh.setText(f"📡 MESH: SYNCED | PEER: {dist_str} | {col_stat} | LATENCY: {lat_str}")
-
-        fleet_dropped = (d1.packages_total - d1.packages_remaining) + (d2.packages_total - d2.packages_remaining)
-        fleet_rem = d1.packages_remaining + d2.packages_remaining
-        self.lbl_header_cargo.setText(f"📦 FLEET CARGO: {fleet_dropped}/10 DROPPED ({fleet_rem} REMAINING)")
-
-        # Comms Tab Cards
-        if hasattr(self, 'lbl_comms_dist_3d'):
-            self.lbl_comms_dist_3d.setText(f"{metrics['dist_3d']:.2f} m")
-            self.lbl_comms_dist_h.setText(f"Horizontal Sep: {metrics['dist_h']:.2f} m  |  Vertical Sep: {metrics['sep_v']:.2f} m")
-            self.lbl_comms_col_status.setText(metrics['col_status'])
-            self.lbl_comms_col_status.setStyleSheet(f"color: {metrics['col_color']}; font-weight: bold; font-size: 13px;")
-            self.lbl_comms_latency.setText(f"RTT Ping Latency: {metrics['latency_ms']:.1f} ms  |  Jitter: <0.5 ms  |  Packet Loss: 0.0%")
-            self.lbl_comms_d1_pos.setText(f"Drone 1 (Alpha): N {d1.pos_n:+.1f}m, E {d1.pos_e:+.1f}m, Alt {d1.altitude_agl:.1f}m | IP: {d1.net_ip}")
-            self.lbl_comms_d2_pos.setText(f"Drone 2 (Bravo): N {d2.pos_n:+.1f}m, E {d2.pos_e:+.1f}m, Alt {d2.altitude_agl:.1f}m | IP: {d2.net_ip}")
-
-    def _update_survivors_deliveries_tab(self):
-        if not hasattr(self, 'table_survivors'):
-            return
-
-        items = []
-        delivered_errors = []
-        total_delivered = 0
-
-        for did in [1, 2]:
-            d = self.drones[did]
-            with d.lock:
-                drops = list(d.drops_history)
-                dets = list(d.detections_list)
-                lr = d.latest_drop
-
-            if not drops and lr:
-                drops = [lr]
-
-            for drp in drops:
-                total_delivered += 1
-                srv_n = float(drp.get('north', drp.get('survivor_north_m', 0.0)))
-                srv_e = float(drp.get('east', drp.get('survivor_east_m', 0.0)))
-                drp_n = float(drp.get('release_north', drp.get('north_m', 0.0)))
-                drp_e = float(drp.get('release_east', drp.get('east_m', 0.0)))
-                rad_err = float(drp.get('radial_error_m', drp.get('radial_distance_error_m', math.hypot(drp_n - srv_n, drp_e - srv_e))))
-                delivered_errors.append(rad_err)
-                lat, lon = local_to_wgs84(srv_n, srv_e)
-                items.append({
-                    'srv_id': f"SRV-D{did}-{drp.get('target', drp.get('target_id', 0))+1}",
-                    'drone': f"DRONE {did} ({'ALPHA' if did == 1 else 'BRAVO'})",
-                    'gps': f"{lat:.6f}° N, {lon:.6f}° E",
-                    'local': f"N: {srv_n:+.1f}m, E: {srv_e:+.1f}m",
-                    'parcel': str(drp.get('parcel', drp.get('package_id', f'parcel_{did-1}_0'))),
-                    'error': f"{rad_err:.2f} m",
-                    'error_val': rad_err,
-                    'status': "✓ DELIVERED",
-                })
-
-            delivered_targets = {drp.get('target', drp.get('target_id')) for drp in drops}
-            for det in dets:
-                tid = det.get('id', 0)
-                if tid not in delivered_targets and not det.get('delivered'):
-                    det_n = float(det.get('north', 0.0))
-                    det_e = float(det.get('east', 0.0))
-                    lat, lon = local_to_wgs84(det_n, det_e)
-                    items.append({
-                        'srv_id': f"SRV-D{did}-{tid+1}",
-                        'drone': f"DRONE {did} ({'ALPHA' if did == 1 else 'BRAVO'})",
-                        'gps': f"{lat:.6f}° N, {lon:.6f}° E",
-                        'local': f"N: {det_n:+.1f}m, E: {det_e:+.1f}m",
-                        'parcel': "--",
-                        'error': "--",
-                        'error_val': 999.0,
-                        'status': "🎯 LOCATED (PENDING)",
-                    })
-
-        # Summary updates
-        avg_err = (sum(delivered_errors) / len(delivered_errors)) if delivered_errors else 0.0
-        self.lbl_surv_total_deliv.setText(f"{total_delivered} / 10 Delivered")
-        self.lbl_surv_total_rem.setText(f"{10 - total_delivered} Remaining")
-        if delivered_errors:
-            self.lbl_surv_avg_acc.setText(f"{avg_err:.2f} m  (HIGH ACCURACY)")
-            self.lbl_surv_avg_acc.setStyleSheet("color: #10b981; font-weight: bold; font-size: 22px; font-family: monospace;")
-        else:
-            self.lbl_surv_avg_acc.setText("Awaiting Drops (<1.0m Target Zone)")
-            self.lbl_surv_avg_acc.setStyleSheet("color: #00d2ff; font-weight: bold; font-size: 20px; font-family: monospace;")
-
-        self.table_survivors.setRowCount(len(items))
-        for row, itm in enumerate(items):
-            self.table_survivors.setItem(row, 0, QTableWidgetItem(itm['srv_id']))
-            self.table_survivors.setItem(row, 1, QTableWidgetItem(itm['drone']))
-            self.table_survivors.setItem(row, 2, QTableWidgetItem(itm['gps']))
-            self.table_survivors.setItem(row, 3, QTableWidgetItem(itm['local']))
-            self.table_survivors.setItem(row, 4, QTableWidgetItem(itm['parcel']))
-
-            err_item = QTableWidgetItem(itm['error'])
-            if itm['error_val'] < 1.0:
-                err_item.setForeground(QColor("#10b981"))
-            elif itm['error_val'] < 2.0:
-                err_item.setForeground(QColor("#f59e0b"))
-            self.table_survivors.setItem(row, 5, err_item)
-
-            stat_item = QTableWidgetItem(itm['status'])
-            if "DELIVERED" in itm['status']:
-                stat_item.setForeground(QColor("#10b981"))
+        # 5. Mission timer from first take-off with 15m / 30m marks
+        if self.first_takeoff_monotonic is not None:
+            elapsed = time.monotonic() - self.first_takeoff_monotonic
+            if elapsed <= 15 * 60:
+                mark = "within 15m bonus"
+                col = "#10b981"
+            elif elapsed <= 30 * 60:
+                mark = "OVER 15m | within 30m"
+                col = "#f59e0b"
             else:
-                stat_item.setForeground(QColor("#38bdf8"))
-            self.table_survivors.setItem(row, 6, stat_item)
+                mark = "OVER 30m LIMIT"
+                col = "#ef4444"
+            self.prog_timer.set_progress(elapsed, col)
+            self.lbl_timer.setText(f"TIMER: {fmt_hms(elapsed)}  ({mark})")
+            self.lbl_timer.setStyleSheet(
+                f"color: {col}; font-family: 'DejaVu Sans Mono', monospace; font-weight: bold; font-size: 11px;"
+            )
 
-    def keyPressEvent(self, event):
-        key = event.key()
-        if key == Qt.Key_1:
-            self._set_view_mode("drone1")
-        elif key == Qt.Key_2:
-            self._set_view_mode("drone2")
-        elif key == Qt.Key_D:
-            self._set_view_mode("dual")
-        elif key == Qt.Key_H:
-            self.chk_hud.setChecked(not self.chk_hud.isChecked())
-        elif key == Qt.Key_S:
-            self._take_snapshot()
-        elif key == Qt.Key_Escape:
-            if self.isFullScreen():
-                self.showNormal()
-        super().keyPressEvent(event)
+        # 6. Abort status indicator
+        ab1 = s1["abort_status"]
+        ab2 = s2["abort_status"]
+        if ab1 or ab2:
+            t1 = ab1 if ab1 else "--"
+            t2 = ab2 if ab2 else "--"
+            self.lbl_abort_status.setText(f"ABORT: D1 {t1} | D2 {t2}")
+            self.lbl_abort_status.setToolTip(
+                f"D1: {s1['abort_status'] or '--'} ({s1['abort_detail'] or '--'})\n"
+                f"D2: {s2['abort_status'] or '--'} ({s2['abort_detail'] or '--'})"
+            )
+            if ab1 == "FAILED" or ab2 == "FAILED":
+                col = "#ef4444"
+            elif ab1 == "ACCEPTED" and ab2 == "ACCEPTED":
+                col = "#10b981"
+            else:
+                col = "#f59e0b"
+            self.lbl_abort_status.setStyleSheet(
+                f"color: {col}; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
+            )
+
+        # 7. Survivor table (unified, never hides duplicates)
+        self.tbl_survivors.setRowCount(len(surv_rows))
+        for r_idx, row in enumerate(surv_rows):
+            is_dup = bool(row["dup_with"])
+            vals = [
+                row["label"],
+                f"{row['lat']:.6f}",
+                f"{row['lon']:.6f}",
+                row["drone"],
+                row["status"],
+            ]
+            for c_idx, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if is_dup:
+                    item.setForeground(QColor("#fbbf24" if c_idx < 4 else "#f87171"))
+                elif c_idx == 4:
+                    item.setForeground(QColor("#34d399"))
+                self.tbl_survivors.setItem(r_idx, c_idx, item)
+
+        # 8. Redraw map
+        self.map_widget.update()
 
     def closeEvent(self, event):
         self.timer.stop()
-        self.comm_mgr.shutdown()
+        for r in self.video_readers.values():
+            r.stop()
+        self.backend.stop()
+        self.logger.close()
         event.accept()
 
 
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+def parse_args():
+    ap = argparse.ArgumentParser(description="NIDAR RescueSwarm Control Centre")
+    ap.add_argument("--source", choices=["mavlink", "ros"], default="mavlink",
+                    help="telemetry source (default: mavlink, no ROS required)")
+    ap.add_argument("--drone1", default="udpin:127.0.0.1:14600",
+                    help="Drone 1 MAVLink connection string (sysid 1)")
+    ap.add_argument("--drone2", default="udpin:127.0.0.1:14610",
+                    help="Drone 2 MAVLink connection string (sysid 2)")
+    ap.add_argument("--plan1", default="~/sim_test/search_d1_drone1.plan",
+                    help="Drone 1 .plan file")
+    ap.add_argument("--plan2", default="~/sim_test/search_d2_drone2.plan",
+                    help="Drone 2 .plan file")
+    ap.add_argument("--video1", type=int, default=5600,
+                    help="Drone 1 UDP H.264 video port (0 disables)")
+    ap.add_argument("--video2", type=int, default=5601,
+                    help="Drone 2 UDP H.264 video port (0 disables)")
+    ap.add_argument("--log-dir", default="logs",
+                    help="base directory for logs/<date_time>/")
+    ap.add_argument("--fullscreen", action="store_true", help="launch fullscreen")
+    return ap.parse_args()
+
+
 def main():
-    parser = argparse.ArgumentParser(description="NIDAR Tactical Mission Control Centre")
-    parser.add_argument("--fullscreen", action="store_true", help="Launch in fullscreen mode")
-    parser.add_argument("--view", choices=["dual", "drone1", "drone2"], default="dual", help="Initial camera view")
-    parser.add_argument("--source", choices=["auto", "raw", "annotated"], default="auto", help="Default camera source")
-    parser.add_argument("--no-hud", action="store_true", help="Start with HUD overlay disabled")
-    args = parser.parse_args()
-
+    args = parse_args()
     app = QApplication(sys.argv)
-    window = ControlCentreWindow(fullscreen=args.fullscreen, source_mode=args.source)
-    if args.no_hud:
-        window.chk_hud.setChecked(False)
-    if args.view != "dual":
-        window._set_view_mode(args.view)
-
-    window.show()
+    win = ControlCentreWindow(args)
+    win.show()
     sys.exit(app.exec_())
 
 
