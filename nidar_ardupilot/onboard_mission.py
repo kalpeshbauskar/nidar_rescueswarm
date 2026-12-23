@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""NIDAR onboard mission for ArduCopter: runs on the Jetson of each drone.
+
+The Pixhawk flies. This program never arms, never takes off and never steers.
+  1. It reads the search plan and the fence that upload_plan.py put on the Pixhawk.
+  2. During the search it turns camera detections into map positions.
+  3. At the last search point it adds the delivery stops AFTER the search plan's
+     own "return home", checks them, and jumps there (only with --allow-delivery).
+     Until that jump, the Pixhawk still has a complete plan that returns home.
+If the pilot changes the flight mode, it stops for the rest of the flight. If it
+crashes, the Pixhawk finishes the search plan and returns home.
+"""
+import argparse
+import bisect
+import collections
+import csv
+import json
+import math
+import os
+import threading
+import time
+
+os.environ.setdefault('MAVLINK20', '1')
+from pymavlink import mavutil
+from nidar_core import (LAND, item, LocalFrame, RTL, SERVO, WAYPOINT, SurvivorTracker, delivery_items,
+                        delivery_seconds, inside, edge_dist, order_targets,
+                        path_inside, pixel_to_ground, seg_dist)
+
+M = mavutil.mavlink
+AUTO = 3                                  # ArduCopter flight mode numbers
+
+
+class Onboard:
+    def __init__(self, a, log_dir):
+        self.a, self.log_dir = a, log_dir
+        self.m = mavutil.mavlink_connection(
+            a.port, baud=a.baud, source_system=1,
+            source_component=M.MAV_COMP_ID_ONBOARD_COMPUTER)
+        self.lock = threading.RLock()
+        self.att, self.gps = collections.deque(maxlen=600), collections.deque(maxlen=300)
+        self.mode = None
+        self.params = {}
+        self.dirty = self.bays_ok = False
+        self.armed = False
+        self.seq = -1
+        self.battery = -1
+        self.home = None
+        self.state = 'WAIT_PLAN'
+        self.plan = None
+        self.tracker = None
+        self.box = collections.defaultdict(collections.deque)
+        self.took_off_at = None
+        self.last_hb = 0
+        self.used = 0
+        self.targets = []
+        self.last_frame = self.told_tilt = self.asked = 0
+        self.told_wrong = False
+
+    # ---------------------------------------------------------- messages
+    def say(self, text, sev=M.MAV_SEVERITY_INFO):
+        print(time.strftime('%H:%M:%S'), text, flush=True)
+        with open(os.path.join(self.log_dir, 'events.txt'), 'a') as f:
+            f.write(f'{time.time():.2f} {text}\n')
+        with self.lock:
+            self.m.mav.statustext_send(sev, ('NIDAR ' + text)[:50].encode())
+
+    def pump(self, seconds=0.05):
+        """Reads everything the Pixhawk sent. The only place that receives."""
+        end = time.time() + seconds
+        while True:
+            if time.time() - self.last_hb > 1:
+                self.last_hb = time.time()
+                with self.lock:
+                    self.m.mav.heartbeat_send(M.MAV_TYPE_ONBOARD_CONTROLLER,
+                                              M.MAV_AUTOPILOT_INVALID, 0, 0,
+                                              M.MAV_STATE_ACTIVE)
+            msg = self.m.recv_match(blocking=True, timeout=max(0.002, end - time.time()))
+            if msg is not None:
+                self.handle(msg)
+            if time.time() >= end:
+                return
+
+    def handle(self, msg):
+        k, now = msg.get_type(), time.time()
+        if msg.get_srcComponent() != 1:
+            return
+        if k == 'HEARTBEAT':
+            if msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
+                if not self.told_wrong:
+                    self.told_wrong = True
+                    print('STOP: this Pixhawk does not run ArduPilot', flush=True)
+                return
+            self.m.target_system, self.m.target_component = msg.get_srcSystem(), 1
+            self.m.mav.srcSystem = msg.get_srcSystem()     # same drone, other part
+            self.mode = msg.custom_mode
+            self.armed = bool(msg.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
+        elif k == 'ATTITUDE':
+            with self.lock:
+                self.att.append((now, msg.roll, msg.pitch, msg.yaw))
+        elif k == 'GLOBAL_POSITION_INT':
+            with self.lock:
+                self.gps.append((now, msg.lat / 1e7, msg.lon / 1e7, msg.relative_alt / 1e3))
+        elif k == 'MISSION_CURRENT':
+            self.seq = msg.seq
+        elif k == 'SYS_STATUS':
+            self.battery = msg.battery_remaining
+        elif k == 'PARAM_VALUE':
+            self.params[msg.param_id] = msg.param_value
+        elif k == 'HOME_POSITION':
+            self.home = (msg.latitude / 1e7, msg.longitude / 1e7)
+        elif k in ('MISSION_COUNT', 'MISSION_ITEM_INT', 'MISSION_REQUEST_INT',
+                   'MISSION_REQUEST', 'MISSION_ACK', 'COMMAND_ACK'):
+            self.box[k].append(msg)
+
+    def wait(self, kinds, seconds, ok=lambda m: True):
+        end = time.time() + seconds
+        while time.time() < end:
+            for k in kinds:
+                while self.box[k]:
+                    m = self.box[k].popleft()
+                    if ok(m):
+                        return m
+            self.pump(0.02)
+        return None
+
+    def param(self, name):
+        self.params.pop(name, None)
+        for _ in range(4):
+            with self.lock:
+                self.m.mav.param_request_read_send(self.m.target_system, 1, name.encode(), -1)
+            end = time.time() + 0.7
+            while time.time() < end:
+                self.pump(0.02)
+                if name in self.params:
+                    return self.params[name]
+        return None
+
+    def ask_for_data(self):
+        """Tells ArduPilot which messages to send here, and how often."""
+        for msg_id, hz in ((30, 20), (33, 10), (42, 5), (1, 1), (242, 0.5)):
+            with self.lock:
+                self.m.mav.command_long_send(self.m.target_system, 1,
+                                             M.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                                             msg_id, 1e6 / hz, 0, 0, 0, 0, 0)
+
+    def command(self, cmd, *p):
+        p = list(p) + [0] * (7 - len(p))
+        for n in range(4):
+            self.box['COMMAND_ACK'].clear()
+            with self.lock:
+                self.m.mav.command_long_send(self.m.target_system, 1, cmd, n, *p)
+            r = self.wait(['COMMAND_ACK'], 1.0, lambda m: m.command == cmd)
+            if r:
+                return r.result == M.MAV_RESULT_ACCEPTED
+        return False
+
+    # ---------------------------------------------------------- plan transfer
+    def download(self, kind):
+        with self.lock:
+            self.m.mav.mission_request_list_send(self.m.target_system, 1, kind)
+        c = self.wait(['MISSION_COUNT'], 2, lambda m: m.mission_type == kind)
+        if c is None:
+            return None
+        out = []
+        for i in range(c.count):
+            for _ in range(5):
+                with self.lock:
+                    self.m.mav.mission_request_int_send(self.m.target_system, 1, i, kind)
+                it = self.wait(['MISSION_ITEM_INT'], 0.7,
+                               lambda m: m.seq == i and m.mission_type == kind)
+                if it:
+                    break
+            else:
+                return None
+            out.append(it)
+        with self.lock:
+            self.m.mav.mission_ack_send(self.m.target_system, 1, 0, kind)
+        return out
+
+    def upload(self, items):
+        self.box.clear()
+        with self.lock:
+            self.m.mav.mission_count_send(self.m.target_system, 1, len(items), 0)
+        end = time.time() + 15
+        while time.time() < end:
+            r = self.wait(['MISSION_REQUEST_INT', 'MISSION_REQUEST', 'MISSION_ACK'], 2)
+            if r is None:
+                return False
+            if r.get_type() == 'MISSION_ACK':
+                return r.type == M.MAV_MISSION_ACCEPTED
+            it = items[r.seq]
+            x, y = round(it['lat'] * 1e7), round(it['lon'] * 1e7)
+            with self.lock:
+                self.m.mav.mission_item_int_send(
+                    self.m.target_system, 1, r.seq, it['frame'], it['cmd'],
+                    int(r.seq == 0), 1, *it['p'], x, y, it['alt'], 0)
+        return False
+
+    def search_items(self):
+        """The search plan exactly as it was read, with home in front."""
+        out = [dict(cmd=WAYPOINT, frame=0, p=[0] * 4, lat=0, lon=0, alt=0)]
+        return out + [dict(cmd=i.command, frame=i.frame,
+                           p=[i.param1, i.param2, i.param3, i.param4],
+                           lat=i.x / 1e7, lon=i.y / 1e7, alt=i.z) for i in self.plan['raw']]
+
+    def stored(self, items):
+        """Reads the plan back and compares it with what was sent."""
+        got = self.download(0)
+        return got is not None and len(got) == len(items) and all(
+            g.command == i['cmd'] and abs(g.x - i['lat'] * 1e7) < 2
+            and abs(g.y - i['lon'] * 1e7) < 2 and abs(g.z - i['alt']) < 0.05
+            and abs(g.param1 - i['p'][0]) < 0.01 and abs(g.param2 - i['p'][1]) < 0.01
+            for g, i in list(zip(got, items))[1:])
+
+    def jump(self, seq):
+        for _ in range(3):
+            self.seq = -1
+            with self.lock:
+                self.m.mav.mission_set_current_send(self.m.target_system, 1, seq)
+            self.pump(0.7)
+            if self.seq >= seq:
+                return True
+        return False
+
+    def fence_works(self, corners, wps):
+        """The fence only protects the drone if ArduPilot has it switched on."""
+        v = {n: self.param(n) for n in
+             ('FENCE_ENABLE', 'FENCE_TYPE', 'FENCE_ACTION', 'FENCE_RADIUS', 'FENCE_ALT_MAX')}
+        if None in v.values():
+            self.say('could not read the fence settings', M.MAV_SEVERITY_WARNING)
+            return False
+        kind = int(v['FENCE_TYPE'])
+        if v['FENCE_ENABLE'] != 1 or not kind & 4 or v['FENCE_ACTION'] < 1:
+            self.say('fence is switched off', M.MAV_SEVERITY_WARNING)
+            return False
+        if kind & 1 and v['FENCE_ALT_MAX'] < wps[-1].z + 5:
+            self.say('FENCE_ALT_MAX is too low for this plan', M.MAV_SEVERITY_WARNING)
+            return False
+        if kind & 2 and self.home:
+            fr = LocalFrame(*self.home)
+            if max(math.hypot(*fr.ne(w.x / 1e7, w.y / 1e7)) for w in wps) > v['FENCE_RADIUS'] - 10:
+                self.say('FENCE_RADIUS is too small for this plan', M.MAV_SEVERITY_WARNING)
+                return False
+        return True
+
+    def close_bays(self):
+        """On the ground: hold all doors closed, and learn if the outputs are free."""
+        if not self.a.allow_delivery or self.armed:
+            return
+        self.bays_ok = all(self.command(M.MAV_CMD_DO_SET_SERVO, self.a.first_servo + k,
+                                        self.a.closed) for k in range(5))
+        self.say('bays closed' if self.bays_ok else 'servo outputs refused, no delivery',
+                 M.MAV_SEVERITY_INFO if self.bays_ok else M.MAV_SEVERITY_WARNING)
+
+    def load_plan(self):
+        """Learns this drone's area from the plan already on the Pixhawk."""
+        items = self.download(0)
+        fence = self.download(1) if items else None
+        if not items or fence is None:
+            return False
+        items = items[1:]                       # ArduPilot keeps home as item 0
+        end = next((n for n, i in enumerate(items) if i.command == RTL), None)
+        if end is not None and len(items) > end + 1:
+            self.dirty = True                   # delivery stops left from last flight
+            items = items[:end + 1]
+        wps = [i for i in items if i.command == WAYPOINT]
+        last = wps[-1] if wps else None
+        if (len(wps) < 2 or last.param1 < 10 or last.seq != items[-1].seq - 1
+                or items[-1].command != RTL):
+            self.say('plan is not a NIDAR search plan', M.MAV_SEVERITY_WARNING)
+            return False
+        corners = [f for f in fence if f.command == M.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION]
+        if len(corners) < 3:
+            self.say('no fence on the Pixhawk', M.MAV_SEVERITY_WARNING)
+            return False
+        if not self.fence_works(corners, wps):
+            return False
+        fr = LocalFrame(corners[0].x / 1e7, corners[0].y / 1e7)
+        path = [fr.ne(w.x / 1e7, w.y / 1e7) for w in wps]
+        spacing = 2 * self.a.min_half_lane
+        if len(path) > 2:
+            (n1, e1), (n2, e2), (n3, e3) = path[:3]
+            L = math.dist(path[0], path[1])
+            spacing = max(spacing, abs((n2 - n1) * (e3 - e1) - (e2 - e1) * (n3 - n1)) / L)
+        self.plan = dict(frame=fr, path=path, handover=last.seq, alt=last.z, raw=items,
+                         half=spacing / 2, fence=[fr.ne(c.x / 1e7, c.y / 1e7) for c in corners])
+        self.tracker = SurvivorTracker(self.a.merge, self.a.min_hits)
+        self.say(f'plan ok: {len(wps)} points, {last.z:.0f} m, lane {spacing:.0f} m')
+        return True
+
+    # ---------------------------------------------------------- detections
+    @staticmethod
+    def at(buf, t):
+        """Value of a (time, ...) buffer at time t, straight-line between samples."""
+        i = bisect.bisect_left(buf, t, key=lambda r: r[0])
+        if i == 0 or i >= len(buf):
+            return None
+        a, b = buf[i - 1], buf[i]
+        if b[0] - a[0] > 0.5:
+            return None
+        u = (t - a[0]) / (b[0] - a[0] or 1)
+        return [p + u * (q - p) for p, q in zip(a[1:], b[1:])]
+
+    def on_detections(self, stamp, w, h, boxes):
+        """boxes: list of (centre x, centre y, score) in pixels."""
+        self.last_frame = time.time()
+        if self.state != 'SEARCH' or not boxes:
+            return
+        t = stamp - self.a.latency
+        with self.lock:
+            att, gps = list(self.att), list(self.gps)
+        g = self.at(gps, t)
+        i = bisect.bisect_left(att, t, key=lambda r: r[0])
+        if g is None or i == 0 or i >= len(att) or g[2] < 0.7 * self.plan['alt']:
+            return
+        _, roll, pitch, yaw = min(att[i - 1], att[i], key=lambda r: abs(r[0] - t))
+        if max(abs(roll), abs(pitch)) > math.radians(self.a.max_tilt):
+            if time.time() - self.told_tilt > 10:
+                self.told_tilt = time.time()
+                self.say('leaning too far to map people, fly slower')
+            return
+        n0, e0 = self.plan['frame'].ne(g[0], g[1])
+        for px, py, score in boxes:
+            r = pixel_to_ground(px, py, w, h, self.a.hfov, roll, pitch, yaw, g[2],
+                                self.a.cam_pitch, self.a.cam_yaw)
+            if r is None:
+                continue
+            p = (n0 + r[0], e0 + r[1])
+            if not inside(p, self.plan['fence']):
+                continue
+            off = math.hypot(px - w / 2, py - h / 2)
+            with self.lock:
+                k = self.tracker.add(*p, score, off, stamp)
+                hits = len({x[4] for x in k['hits']})
+            if hits >= self.a.min_hits and not k.get('told') and self.mine(p):
+                k['told'] = True
+                self.say('SURVIVOR %.6f %.6f' % self.plan['frame'].ll(*p))
+                self.save()
+
+    def mine(self, p):
+        """Is this spot in my half? The other drone uses the same rule, and
+        0.5 m extra means a person on the line is never missed by both."""
+        d = min(seg_dist(p, a, b) for a, b in zip(self.plan['path'], self.plan['path'][1:]))
+        return d <= self.plan['half'] + 0.5
+
+    def save(self):
+        with self.lock:
+            rows = self.tracker.confirmed()
+        for i, r in enumerate(rows):
+            r['id'] = i + 1
+            r['lat'], r['lon'] = self.plan['frame'].ll(r['n'], r['e'])
+            r['mine'] = self.mine((r['n'], r['e']))
+        with open(os.path.join(self.log_dir, 'survivors.json'), 'w') as f:
+            json.dump(rows, f, indent=1)
+        with open(os.path.join(self.log_dir, 'survivors.csv'), 'w', newline='') as f:
+            c = csv.writer(f)
+            c.writerow(['id', 'lat', 'lon', 'hits', 'best_score', 'my_area'])
+            c.writerows([[r['id'], f"{r['lat']:.7f}", f"{r['lon']:.7f}", r['hits'],
+                          f"{r['score']:.2f}", r['mine']] for r in rows])
+        return rows
+
+    # ---------------------------------------------------------- the handover
+    def choose(self):
+        """Which survivors get a kit: mine, inside the fence, reachable, in time."""
+        here = self.plan['frame'].ne(*self.gps[-1][1:3])
+        home = self.plan['frame'].ne(*self.home)
+        fence = self.plan['fence']
+        ok = []
+        for s in [r for r in self.save() if r['mine']]:
+            p = (s['n'], s['e'])
+            if not inside(p, fence) or edge_dist(p, fence) < self.a.fence_gap:
+                self.say(f"skip {s['id']}: too near the fence")
+            else:
+                ok.append(s)
+        ok = ok[:self.a.kits]
+        while ok:
+            route = order_targets(here, ok)
+            stops = [here] + [(q['n'], q['e']) for q in route] + [home]
+            need = delivery_seconds(here, home, route, self.plan['alt'],
+                                    self.a.drop_alt, self.a.speed)
+            left = self.a.max_minutes * 60 - (time.time() - self.took_off_at)
+            if need > left:
+                self.say('not enough time for all, dropping the last one')
+                ok.pop()
+            elif not all(path_inside(p, q, fence, 1) for p, q in zip(stops, stops[1:])):
+                self.say('route would cross the fence, dropping the last one')
+                ok.pop()
+            else:
+                return route
+        return []
+
+    def handover(self):
+        self.state = 'RETURNING'
+        if not self.a.allow_delivery:
+            return self.say('search done, delivery is switched off')
+        if self.battery < self.a.min_battery:
+            return self.say(f'battery {self.battery}% too low to deliver')
+        if not self.bays_ok:
+            return self.say('servo outputs not ready, no delivery')
+        if self.home is None:
+            return self.say('home unknown, no delivery')
+        self.targets = self.choose()
+        if not self.targets:
+            return self.say('nothing to deliver')
+        self.items = delivery_items(self.plan['frame'], self.targets, self.plan['alt'],
+                                    self.a.drop_alt, self.a.speed, self.a.first_servo,
+                                    self.a.open)
+        # LAND stands between "return home" and the deliveries. Without it, a drone
+        # that never got the jump would land and stay armed, because ArduCopter
+        # goes on to the next item. LAND makes it stop the motors.
+        whole = self.search_items() + [item(LAND)]
+        self.first, self.used = len(whole), 0
+        whole += self.items
+        self.dirty = True
+        good = self.upload(whole) and self.stored(whole)
+        if self.mode != AUTO:                   # the pilot or a failsafe acted first
+            self.state = 'STOPPED'
+            return self.say('mode changed, standing down')
+        if good and self.seq == self.plan['handover'] and self.jump(self.first):
+            self.state = 'DELIVER'
+            return self.say(f'delivering {len(self.targets)} kits')
+        self.say('delivery plan not used, returning', M.MAV_SEVERITY_ERROR)
+        self.dirty = not self.upload(self.search_items())
+
+    def step(self):
+        self.pump(0.05)
+        if self.mode is not None and time.time() - self.asked > 3 and not (
+                self.att and self.gps and self.home and time.time() - self.att[-1][0] < 1):
+            self.asked = time.time()
+            self.ask_for_data()
+        if not self.armed:
+            if self.took_off_at:
+                self.say('landed')
+                self.took_off_at, self.plan, self.state = None, None, 'WAIT_PLAN'
+                self.next_try = time.time() + 5
+            if self.plan is None and self.mode is not None and time.time() > getattr(self, 'next_try', 0):
+                self.next_try = time.time() + 5
+                if self.load_plan():
+                    self.state = 'READY'
+                    if self.dirty and self.upload(self.search_items()):
+                        self.dirty = False
+                    self.close_bays()
+            elif self.plan and time.time() > getattr(self, 'recheck', 0):
+                self.recheck = time.time() + 20     # a new plan may have been loaded
+                old = (self.plan['path'], self.plan['alt'])
+                keep, self.plan = self.plan, None
+                if not self.load_quiet(old, keep):
+                    self.state = 'WAIT_PLAN'
+            return
+        if self.took_off_at is None:
+            self.took_off_at = time.time()
+            if self.state != 'READY':
+                self.state = 'STOPPED'
+                self.say('no plan was loaded, watching only', M.MAV_SEVERITY_WARNING)
+        if self.state == 'READY' and self.mode == AUTO:
+            self.state = 'SEARCH'
+            self.say('search started')
+        if self.state == 'DELIVER':
+            done = sum(1 for i in self.items[:max(0, self.seq - self.first)] if i['cmd'] == SERVO)
+            if done > self.used:
+                self.used = done
+                self.say(f'KIT {done} of {len(self.targets)} dropped')
+        if self.state == 'DELIVER' and self.mode == AUTO and self.used >= len(self.targets) \
+                and self.seq == self.first + len(self.items) - 1:
+            self.state = 'RETURNING'
+            self.say('all kits dropped, returning home')
+        if self.state in ('SEARCH', 'DELIVER') and self.mode != AUTO:
+            self.state = 'STOPPED'
+            self.say('flight mode changed, standing down')
+        if self.state == 'SEARCH':
+            if time.time() - self.last_frame > 5 and time.time() - getattr(self, 'warned', 0) > 10:
+                self.warned = time.time()
+                self.say('NO CAMERA PICTURES', M.MAV_SEVERITY_CRITICAL)
+            if self.seq == self.plan['handover'] and self.gps:
+                here = self.plan['frame'].ne(*self.gps[-1][1:3])
+                if math.dist(here, self.plan['path'][-1]) < 2.5:
+                    self.handover()
+
+    def load_quiet(self, old, keep):
+        say, self.say = self.say, lambda *a, **k: None
+        try:
+            ok = self.load_plan()
+        finally:
+            self.say = say
+        if ok and (self.plan['path'], self.plan['alt']) != old:
+            self.say('new plan read')
+        if not ok:
+            self.plan = None
+            self.say('plan could not be read again')
+        return ok
+
+
+def options():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--port', default='/dev/ttyUSB0')
+    ap.add_argument('--baud', type=int, default=921600)
+    ap.add_argument('--hfov', type=float, default=53, help='MEASURED camera width angle')
+    ap.add_argument('--cam-pitch', type=float, default=0, help='degrees tilted forward')
+    ap.add_argument('--cam-yaw', type=float, default=0, help='degrees turned clockwise')
+    ap.add_argument('--latency', type=float, default=0.1, help='camera delay, seconds')
+    ap.add_argument('--max-tilt', type=float, default=35, help='degrees')
+    ap.add_argument('--min-hits', type=int, default=4, help='pictures needed to confirm')
+    ap.add_argument('--merge', type=float, default=3, help='metres: same person')
+    ap.add_argument('--min-half-lane', type=float, default=5)
+    ap.add_argument('--allow-delivery', action='store_true')
+    ap.add_argument('--kits', type=int, default=5)
+    ap.add_argument('--first-servo', type=int, default=9,
+                    help='output of bay 1; 9 is AUX 1 on the Pixhawk 6C')
+    ap.add_argument('--closed', type=int, default=1000, help='servo pulse, door closed')
+    ap.add_argument('--open', type=int, default=2000, help='servo pulse, door open')
+    ap.add_argument('--drop-alt', type=float, default=8)
+    ap.add_argument('--speed', type=float, default=5)
+    ap.add_argument('--fence-gap', type=float, default=3)
+    ap.add_argument('--min-battery', type=int, default=45, help='percent')
+    ap.add_argument('--max-minutes', type=float, default=28)
+    ap.add_argument('--log', default=os.path.expanduser('~/nidar_logs'))
+    return ap
+
+
+def new_log(base):
+    d = os.path.join(base, time.strftime('%Y%m%d_%H%M%S'))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def main():
+    a = options().parse_args()
+    import rclpy
+    from rclpy.node import Node
+    from vision_msgs.msg import Detection2DArray
+    ob = Onboard(a, new_log(a.log))
+    rclpy.init()
+    node = Node('nidar_onboard_mission')
+
+    def cb(msg):
+        w, h = (int(v) for v in msg.header.frame_id.split('|')[-1].split('x'))
+        ob.on_detections(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, w, h,
+                         [(d.bbox.center.position.x, d.bbox.center.position.y,
+                           d.results[0].hypothesis.score) for d in msg.detections])
+    node.create_subscription(Detection2DArray, '/nidar/detections', cb, 10)
+    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+    print('waiting for the Pixhawk on', a.port, flush=True)
+    try:
+        while True:
+            ob.step()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()
