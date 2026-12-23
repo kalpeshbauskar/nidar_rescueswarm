@@ -1,6 +1,6 @@
 /**:
   ros__parameters:
-    model_path: 'models/nidar_aerial/person_best.pt'   # on the Jetson: export to person_best.engine and use that
+    model_path: 'models/nidar_aerial_v2/person_best.pt'   # on the Jetson: export to person_best.engine and use that
     imgsz: 1280
     confidence_threshold: 0.40
     iou_threshold: 0.45

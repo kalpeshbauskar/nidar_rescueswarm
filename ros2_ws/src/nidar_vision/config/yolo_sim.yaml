@@ -1,7 +1,7 @@
 # SIMULATION ONLY - NEVER USE FOR REAL HARDWARE
 /**:
   ros__parameters:
-    model_path: 'models/nidar_aerial/person_best.pt'
+    model_path: 'models/nidar_aerial_v2/person_best.pt'
     imgsz: 1280
     confidence_threshold: 0.35
     iou_threshold: 0.45

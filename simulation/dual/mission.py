@@ -34,9 +34,12 @@ MIN_CONFIDENCE = _ros_params.get('min_confidence', 0.40)
 MAX_DETECTION_AGE_SEC = _ros_params.get('max_detection_age_sec', 1.0)
 MIN_BOX_AREA_PX = _ros_params.get('min_box_area_px', 0)
 MAX_BOX_AREA_PX = _ros_params.get('max_box_area_px', 1000000)
-MERGE_M = 5.0        # sightings closer than this are the same survivor (was 25 m, which hid neighbours)
 STREAK_GAP_SEC = 2.0 # sightings of an unconfirmed target must follow each other within this time
 CONFIRM_SEC = 14.0   # time allowed to see the person again (at 4 m, then from 9 m) before giving up
+SCAN_WAIT_TIMEOUT_SEC = 60.0
+SCAN_SETTLE_SEC = 1.0
+APPROACH_HORIZ_TOL_M = 1.5
+RETURN_PEER_STALE_SEC = 15.0
 
 print(f"Mission loaded config from {yaml_path}")
 
@@ -95,6 +98,7 @@ from simulation.dual.search_pattern import generate_lawnmower_route
 OUT = Path(os.environ.get('DUAL_RUN_DIR', str(ROOT / 'latest_run')))
 OUT.mkdir(parents=True, exist_ok=True)
 CFG = json.loads((ROOT / 'config.json').read_text())
+MERGE_M = float(CFG.get('merge_radius_m', 5.0))
 LAT, LON, ALT = CFG['world_origin']
 R = 6371000.0
 
@@ -113,6 +117,103 @@ def rotation(q):
     ])
 
 
+def cruise_altitude_for_drone(drone_index, base_alt=25.0):
+    """Separate drones vertically during search, transit and return (D1=25 m, D2=30 m)."""
+    return float(base_alt) + 5.0 * int(drone_index)
+
+
+def owner_drone_for_east(east, zones):
+    """Return the 0-based drone index whose zone owns local east_m."""
+    if not zones:
+        return 0
+    for idx, z in enumerate(zones):
+        e_min, e_max = z['east_min'], z['east_max']
+        is_last = (idx == len(zones) - 1)
+        if (e_min <= east <= e_max) if is_last else (e_min <= east < e_max):
+            return idx
+
+    def _dist(z):
+        if east < z['east_min']:
+            return z['east_min'] - east
+        if east > z['east_max']:
+            return east - z['east_max']
+        return 0.0
+
+    return min(range(len(zones)), key=lambda i: _dist(zones[i]))
+
+
+def merge_fleet_detections(per_drone_detections, zones, merge_radius_m=5.0, min_hits=1):
+    """Merge confirmed detections across drones without merging same-frame pairs.
+
+    ``per_drone_detections`` maps 0-based drone index -> list of detection dicts with
+    ``n``, ``e``, ``hits`` (and optional ``id``, ``co_seen``, ``rejected``, ``delivered``).
+    Returns merged target dicts, each owned by exactly one drone based on merged east.
+    """
+    items = []
+    for drone_id in sorted(per_drone_detections):
+        for idx, d in enumerate(per_drone_detections[drone_id]):
+            if d.get('rejected') or d.get('delivered'):
+                continue
+            hits = int(d.get('hits', min_hits))
+            if hits < min_hits:
+                continue
+            det_id = d.get('id', idx)
+            items.append({
+                'drone_id': int(drone_id),
+                'det_id': det_id,
+                'n': float(d['n']),
+                'e': float(d['e']),
+                'hits': hits,
+                'co_seen': set(d.get('co_seen', ())),
+            })
+
+    items.sort(key=lambda x: (-x['hits'], x['drone_id'], x['det_id']))
+
+    clusters = []
+    for item in items:
+        best_c = None
+        best_dist = float('inf')
+        for c in clusters:
+            same_frame_conflict = any(
+                m['drone_id'] == item['drone_id']
+                and (item['det_id'] in m['co_seen'] or m['det_id'] in item['co_seen'])
+                for m in c['members']
+            )
+            if same_frame_conflict:
+                continue
+            dist = math.hypot(item['n'] - c['n'], item['e'] - c['e'])
+            if dist <= merge_radius_m and dist < best_dist:
+                best_dist = dist
+                best_c = c
+        if best_c is None:
+            clusters.append({
+                'n': item['n'],
+                'e': item['e'],
+                'total_hits': item['hits'],
+                'members': [item],
+            })
+        else:
+            best_c['members'].append(item)
+            tot = sum(m['hits'] for m in best_c['members'])
+            best_c['n'] = sum(m['n'] * m['hits'] for m in best_c['members']) / tot
+            best_c['e'] = sum(m['e'] * m['hits'] for m in best_c['members']) / tot
+            best_c['total_hits'] = tot
+
+    merged = []
+    for c in clusters:
+        owner = owner_drone_for_east(c['e'], zones)
+        member_ids = {m['drone_id']: m['det_id'] for m in c['members']}
+        merged.append({
+            'n': c['n'],
+            'e': c['e'],
+            'hits': c['total_hits'],
+            'owner': owner,
+            'member_ids': member_ids,
+            'members': [(m['drone_id'], m['det_id']) for m in c['members']],
+        })
+    return merged
+
+
 class Drone(RosNode):
     def __init__(self, i):
         super().__init__(f'dual_search_{i}')
@@ -121,7 +222,12 @@ class Drone(RosNode):
 
         # Get zone allocation
         active_prof = CFG.get('active_profile', 'competition_3drone')
-        zones = CFG.get('profiles', {}).get(active_prof, {}).get('zones', []) or CFG.get('zones', [])
+        prof_cfg = CFG.get('profiles', {}).get(active_prof, {})
+        zones = prof_cfg.get('zones', []) or CFG.get('zones', [])
+        self.zones = zones
+        drone_cfgs = prof_cfg.get('drones', [])
+        self.fleet_size = len(drone_cfgs) if drone_cfgs else CFG.get('fleet_size', FLEET_SIZE)
+        self.cruise_alt = cruise_altitude_for_drone(i, CFG.get('altitude_m', 25.0))
         self.z = zones[i] if i < len(zones) else {
             'east_min': -160 + i * 100,
             'east_max': -60 + i * 100,
@@ -153,6 +259,12 @@ class Drone(RosNode):
         self.route = []
         self.index = 0
         self.target_id = None
+        self.active_target = None
+        self.delivery_queue = []
+        self.scan_done = False
+        self.scan_done_at = None
+        self.peers_ready_at = None
+        self.deliver_done = False
         self.resume = None
         self.last_seen = 0.0
         self.packages_used = 0
@@ -315,6 +427,9 @@ class Drone(RosNode):
                 "detections": det_cnt,
                 "deliveries": del_cnt,
                 "rejected": rej_cnt,
+                "scan_done": self.scan_done,
+                "deliver_done": self.deliver_done,
+                "cruise_alt_m": self.cruise_alt,
             }
 
             # Hardware state telemetry
@@ -401,12 +516,17 @@ class Drone(RosNode):
                 st["detections_list"] = [
                     {
                         'id': idx,
+                        'n': float(det['n']),
+                        'e': float(det['e']),
                         'north': round(float(det['n']), 2),
                         'east': round(float(det['e']), 2),
                         'lat': round(LAT + (float(det['n']) / R) * (180.0 / math.pi), 6),
                         'lon': round(LON + (float(det['e']) / (R * math.cos(math.radians(LAT)))) * (180.0 / math.pi), 6),
                         'hits': det.get('hits', 0),
+                        'confirmed': det.get('hits', 0) >= MIN_CONSECUTIVE_FRAMES,
                         'delivered': det.get('delivered', False),
+                        'rejected': det.get('rejected', False),
+                        'co_seen': sorted(det.get('co_seen', set())),
                     } for idx, det in enumerate(self.detections)
                 ]
 
@@ -496,7 +616,7 @@ class Drone(RosNode):
         self.img_w = w
         self.img_h = h
 
-        if self.phase in ['SEARCH', 'TRANSIT'] and -self.global_p[2] > 18:
+        if self.phase in ['SEARCH', 'TRANSIT'] and -self.global_p[2] > (self.cruise_alt - 7.0):
             pts = [self.project(x, y, w, h, 0) for x, y in [(0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1)]]
             if all(p is not None for p in pts):
                 poly = np.array([[(p[1] - self.z['east_min']) / 2.5, (p[0] + 156.25) / 2.5] for p in pts], np.int32)
@@ -513,6 +633,7 @@ class Drone(RosNode):
         if pose is None:
             return  # no matching pose: a guessed position is worse than waiting for the next photo
 
+        candidates = []
         for det in msg.detections:
             u = det.bbox.center.position.x
             v = det.bbox.center.position.y
@@ -540,54 +661,96 @@ class Drone(RosNode):
             # Home exclusion zone: reject only within 12m of launch pad
             if self.home is not None and math.hypot(n - self.home[0], e - self.home[1]) < 12.0:
                 continue
+            candidates.append((n, e))
 
-            with self.lock:
-                # Check if this detection is near an already-completed drop by this drone or peer drone
-                already_delivered = any(math.hypot(drop['north'] - n, drop['east'] - e) < MERGE_M for drop in self.drops)
-                if not already_delivered:
-                    for pid, p_state in self.peer_states.items():
-                        lr = p_state.get('latest_release')
-                        if lr and lr.get('survivor_north_m') is not None:
-                            if math.hypot(lr['survivor_north_m'] - n, lr['survivor_east_m'] - e) < MERGE_M:
-                                already_delivered = True
-                                break
+        if not candidates:
+            return
 
-                distances = [math.hypot(d['n'] - n, d['e'] - e) for d in self.detections]
-                k = int(np.argmin(distances)) if distances else -1
+        now_mono = time.monotonic()
+        is_close_look = (-pose[1][2] < 10.0)
+        weight = 0.4 if is_close_look else 0.15
 
-                if k < 0 or distances[k] > MERGE_M:
-                    if self.phase != 'SEARCH':
-                        continue
+        with self.lock:
+            def _is_already_delivered(n, e):
+                if any(math.hypot(drop['north'] - n, drop['east'] - e) < MERGE_M for drop in self.drops):
+                    return True
+                for p_state in self.peer_states.values():
+                    lr = p_state.get('latest_release')
+                    if lr and lr.get('survivor_north_m') is not None:
+                        if math.hypot(lr['survivor_north_m'] - n, lr['survivor_east_m'] - e) < MERGE_M:
+                            return True
+                return False
+
+            # Match boxes to existing detections one-to-one so two people seen in the
+            # same frame can NEVER merge into the same detection record.
+            pairs = []
+            for c_idx, (n, e) in enumerate(candidates):
+                for d_idx, d in enumerate(self.detections):
+                    dist = math.hypot(d['n'] - n, d['e'] - e)
+                    if dist <= MERGE_M:
+                        pairs.append((dist, c_idx, d_idx))
+            pairs.sort(key=lambda x: x[0])
+
+            matched_cand = {}
+            used_dets = set()
+            for dist, c_idx, d_idx in pairs:
+                if c_idx in matched_cand or d_idx in used_dets:
+                    continue
+                matched_cand[c_idx] = d_idx
+                used_dets.add(d_idx)
+
+            frame_det_indices = []
+            for c_idx, (n, e) in enumerate(candidates):
+                already_delivered = _is_already_delivered(n, e)
+                if c_idx in matched_cand:
+                    k = matched_cand[c_idx]
+                    d = self.detections[k]
+                    if d['hits'] < MIN_CONSECUTIVE_FRAMES and now_mono - d['last'] > STREAK_GAP_SEC:
+                        d['hits'] = 0  # isolated flashes are usually false alarms: start counting again
+                    d['hits'] += 1
+                    d['last'] = now_mono
+                    if is_close_look:
+                        d['close_look'] = now_mono
+                    if already_delivered:
+                        d['delivered'] = True
+                    if not d['delivered']:
+                        d['n'] = (1 - weight) * d['n'] + weight * n
+                        d['e'] = (1 - weight) * d['e'] + weight * e
+                    if d['hits'] == MIN_CONSECUTIVE_FRAMES and not d['delivered']:
+                        det_lat = LAT + (d['n'] / R) * (180.0 / math.pi)
+                        det_lon = LON + (d['e'] / (R * math.cos(math.radians(LAT)))) * (180.0 / math.pi)
+                        self.event('camera_detection', target=k, north=d['n'], east=d['e'], lat=round(det_lat, 6), lon=round(det_lon, 6), method='vision')
+                    frame_det_indices.append(k)
+                elif self.phase == 'SEARCH':
                     self.detections.append({
                         'n': n,
                         'e': e,
                         'hits': 1,
                         'delivered': already_delivered,
                         'rejected': False,
-                        'last': time.monotonic()
+                        'last': now_mono,
+                        'co_seen': set(),
                     })
-                    k = len(self.detections) - 1
-                else:
-                    d = self.detections[k]
-                    if d['hits'] < MIN_CONSECUTIVE_FRAMES and time.monotonic() - d['last'] > STREAK_GAP_SEC:
-                        d['hits'] = 0  # isolated flashes are usually false alarms: start counting again
-                    d['hits'] += 1
-                    d['last'] = time.monotonic()
-                    if -pose[1][2] < 10:
-                        d['close_look'] = time.monotonic()
-                    if already_delivered:
-                        d['delivered'] = True
-                    weight = 0.4 if -pose[1][2] < 10 else 0.15
-                    if not d['delivered']:
-                        d['n'] = (1 - weight) * d['n'] + weight * n
-                        d['e'] = (1 - weight) * d['e'] + weight * e
-                d = self.detections[k]
-                
-                # Wait for N consecutive frames of confidence equivalent
-                if d['hits'] == MIN_CONSECUTIVE_FRAMES and not d['delivered']:
-                    det_lat = LAT + (d['n'] / R) * (180.0 / math.pi)
-                    det_lon = LON + (d['e'] / (R * math.cos(math.radians(LAT)))) * (180.0 / math.pi)
-                    self.event('camera_detection', target=k, north=d['n'], east=d['e'], lat=round(det_lat, 6), lon=round(det_lon, 6), method='vision')
+                    frame_det_indices.append(len(self.detections) - 1)
+
+                # Keep active delivery target updated on close looks (even if only the peer spotted it first)
+                if self.phase in ['DESCEND', 'RELEASE'] and self.active_target is not None:
+                    at = self.active_target
+                    local_k = matched_cand.get(c_idx)
+                    if (at.get('local_idx') is not None and local_k == at.get('local_idx')) or math.hypot(at['n'] - n, at['e'] - e) <= MERGE_M:
+                        if is_close_look:
+                            at['close_look'] = now_mono
+                        if not at.get('delivered'):
+                            at['n'] = (1 - weight) * at['n'] + weight * n
+                            at['e'] = (1 - weight) * at['e'] + weight * e
+
+            # Record same-frame co-occurrences so cross-drone merge never collapses them
+            for a_idx in range(len(frame_det_indices)):
+                da = self.detections[frame_det_indices[a_idx]]
+                da.setdefault('co_seen', set())
+                for b_idx in range(len(frame_det_indices)):
+                    if a_idx != b_idx:
+                        da['co_seen'].add(frame_det_indices[b_idx])
 
     def cargo_send(self, j, action):
         for _ in range(3):
@@ -648,6 +811,119 @@ class Drone(RosNode):
         s.yawspeed = math.nan
         self.sp.publish(s)
 
+    def build_delivery_queue(self):
+        """Merge confirmed detections across the fleet and keep only this drone's owned targets."""
+        with self.lock:
+            own_list = [
+                {
+                    'id': idx,
+                    'n': float(d['n']),
+                    'e': float(d['e']),
+                    'hits': int(d.get('hits', 0)),
+                    'rejected': bool(d.get('rejected', False)),
+                    'delivered': bool(d.get('delivered', False)),
+                    'co_seen': list(d.get('co_seen', ())),
+                }
+                for idx, d in enumerate(self.detections)
+            ]
+        per_drone = {self.i: own_list}
+        for pid, p_state in self.peer_states.items():
+            peer_dets = []
+            for idx, d in enumerate(p_state.get('detections_list', [])):
+                dn = d.get('n', d.get('north'))
+                de = d.get('e', d.get('east'))
+                if dn is None or de is None:
+                    continue
+                peer_dets.append({
+                    'id': d.get('id', idx),
+                    'n': float(dn),
+                    'e': float(de),
+                    'hits': int(d.get('hits', 0)),
+                    'rejected': bool(d.get('rejected', False)),
+                    'delivered': bool(d.get('delivered', False)),
+                    'co_seen': list(d.get('co_seen', ())),
+                })
+            per_drone[pid] = peer_dets
+
+        merged = merge_fleet_detections(
+            per_drone,
+            self.zones,
+            merge_radius_m=MERGE_M,
+            min_hits=MIN_CONSECUTIVE_FRAMES,
+        )
+        owned = [m for m in merged if m['owner'] == self.i]
+        self.delivery_queue = owned
+        self.event(
+            'delivery_plan',
+            merged_total=len(merged),
+            owned_count=len(owned),
+            merge_radius_m=MERGE_M,
+            owned_targets=[{'n': round(m['n'], 2), 'e': round(m['e'], 2), 'members': m['members']} for m in owned],
+        )
+        return owned
+
+    def _start_next_delivery(self):
+        """Pick the nearest owned target and start APPROACH at cruise_alt, or WAIT_RETURN."""
+        if not VISION_RELEASE_ENABLED and self.delivery_queue:
+            if getattr(self, '_last_print_gate', 0) < time.monotonic() - 5.0:
+                self.get_logger().info('VISION DETECTION VALID BUT HARDWARE RELEASE DISABLED')
+                self._last_print_gate = time.monotonic()
+            self.deliver_done = True
+            self.set_target(self.global_p[0], self.global_p[1], self.cruise_alt)
+            self.phase_to('WAIT_RETURN')
+            return
+
+        if not self.delivery_queue or self.packages_used >= self.packages_total:
+            self.active_target = None
+            self.target_id = None
+            self.deliver_done = True
+            self.set_target(self.global_p[0], self.global_p[1], self.cruise_alt)
+            self.phase_to('WAIT_RETURN')
+            return
+
+        # Select nearest remaining target in our queue
+        best_idx = min(
+            range(len(self.delivery_queue)),
+            key=lambda idx: math.hypot(
+                self.global_p[0] - self.delivery_queue[idx]['n'],
+                self.global_p[1] - self.delivery_queue[idx]['e'],
+            ),
+        )
+        item = self.delivery_queue.pop(best_idx)
+
+        # Estimate energy needed for delivery + return home
+        dist_to_target = math.hypot(self.global_p[0] - item['n'], self.global_p[1] - item['e'])
+        dist_target_to_home = math.hypot(item['n'] - self.home[0], item['e'] - self.home[1])
+        cruise_speed = 3.0
+        flight_time_s = (dist_to_target + dist_target_to_home) / cruise_speed + 45.0
+        est_energy_wh = 750.0 * (flight_time_s / 3600.0)
+        if self.battery_integrator.usable_energy_remaining_wh < est_energy_wh:
+            self.event(
+                'energy_failsafe_abort_delivery',
+                needed_wh=est_energy_wh,
+                remaining_wh=self.battery_integrator.usable_energy_remaining_wh,
+            )
+            self.active_target = None
+            self.target_id = None
+            self.deliver_done = True
+            self.set_target(self.global_p[0], self.global_p[1], self.cruise_alt)
+            self.phase_to('WAIT_RETURN')
+            return
+
+        local_idx = item.get('member_ids', {}).get(self.i)
+        self.target_id = local_idx if local_idx is not None else -1
+        self.active_target = {
+            'n': float(item['n']),
+            'e': float(item['e']),
+            'local_idx': local_idx,
+            'delivered': False,
+            'rejected': False,
+            'close_look': -1e9,
+        }
+        self.resume = self.global_p.copy()
+        self.set_target(self.active_target['n'], self.active_target['e'], self.cruise_alt)
+        self.phase_to('APPROACH')
+
     def abort(self, why):
         if self.phase not in ['LAND', 'DONE']:
             self.error = why
@@ -656,7 +932,13 @@ class Drone(RosNode):
 
     def status(self):
         with self.lock:
-            det = [dict(d) for d in self.detections]
+            det = [
+                {
+                    **{k: v for k, v in d.items() if k != 'co_seen'},
+                    'co_seen': sorted(d.get('co_seen', set())),
+                }
+                for d in self.detections
+            ]
         auw = self.payload_tracker.current_auw_kg
         prop = calculate_propulsion_state(auw)
         elec = validate_electrical_limits(prop.total_propulsion_current_a)
@@ -822,7 +1104,7 @@ class Drone(RosNode):
                 # The camera sees a strip about 31 m wide from 25 m; lanes must overlap or people are missed.
                 num_lanes = math.ceil((self.z['east_max'] - self.z['east_min']) / CFG.get('lane_spacing_m', 20))
                 self.route.extend(generate_lawnmower_route(self.i, self.z, num_lanes=num_lanes))
-                self.set_target(self.home[0], self.home[1], 25)
+                self.set_target(self.home[0], self.home[1], self.cruise_alt)
                 self.phase_to('WARMUP')
             elif now - self.start > 90:
                 self.abort('startup/telemetry not ready')
@@ -880,86 +1162,74 @@ class Drone(RosNode):
                 self.command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1)
         elif self.phase == 'TAKEOFF':
             if self.arrived(tolerance=2.0, dwell=0.1, speed=1.5):
-                self.set_target(*self.route[0], 25)
+                self.set_target(*self.route[0], self.cruise_alt)
                 self.phase_to('TRANSIT')
         elif self.phase == 'TRANSIT':
             if self.arrived(tolerance=5.0, dwell=0.1, speed=2.0) or (self.z['east_min'] <= self.global_p[1] <= self.z['east_max']):
-                self.set_target(*self.route[self.index], 25)
+                self.set_target(*self.route[self.index], self.cruise_alt)
                 self.phase_to('SEARCH')
         else:
             if self.s.nav_state != 14 and (now - self.since > 3.0):
                 self.command(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1, 6)
             if self.phase == 'SEARCH':
-                with self.lock:
-                    pending = [
-                        k for k, d in enumerate(self.detections)
-                        if d['hits'] >= MIN_CONSECUTIVE_FRAMES
-                        and not d['delivered']
-                        and not d['rejected']
-                        and not any(math.hypot(drop['north'] - d['n'], drop['east'] - d['e']) < MERGE_M for drop in self.drops)
-                    ]
-                if pending and self.packages_used < self.packages_total:
-                    if not VISION_RELEASE_ENABLED:
-                        if getattr(self, '_last_print_gate', 0) < time.monotonic() - 5.0:
-                            self.get_logger().info('VISION DETECTION VALID BUT HARDWARE RELEASE DISABLED')
-                            self._last_print_gate = time.monotonic()
-                    else:
-                        self.target_id = pending[0]
-                        d = self.detections[self.target_id]
-                        # Estimate energy needed for delivery + return home
-                        dist_to_target = math.hypot(self.global_p[0] - d['n'], self.global_p[1] - d['e'])
-                        dist_target_to_home = math.hypot(d['n'] - self.home[0], d['e'] - self.home[1])
-                        cruise_speed = 3.0
-                        flight_time_s = (dist_to_target + dist_target_to_home) / cruise_speed + 45.0
-                        est_energy_wh = 750.0 * (flight_time_s / 3600.0)
-                        if self.battery_integrator.usable_energy_remaining_wh < est_energy_wh:
-                            self.event('energy_failsafe_abort_delivery', needed_wh=est_energy_wh, remaining_wh=self.battery_integrator.usable_energy_remaining_wh)
-                            self.set_target(self.home[0], self.home[1], 25)
-                            self.phase_to('RETURN')
-                            return
-                        self.resume = self.global_p.copy()
-                        self.set_target(d['n'], d['e'], 25)
-                        self.phase_to('APPROACH')
-                        return
+                # Scan-only: record detections during SEARCH and never divert to APPROACH
+                # until every lane in the route is completed.
                 if self.arrived(tolerance=3.0, dwell=0.08, speed=2.5):
                     self.index += 1
                     if self.index >= len(self.route):
-                        # One extra pass only: a zone can hold fewer survivors than kits.
-                        if not getattr(self, 'second_pass', False) and self.packages_used < self.packages_total and getattr(self, 'battery_integrator', None) and self.battery_integrator.usable_energy_remaining_wh > 80.0:
-                            print(f"[SEARCH RESUME] Route finished but {self.packages_total - self.packages_used} packages remain. Reversing sweep pass...")
-                            self.second_pass = True
-                            self.route.reverse()
-                            self.index = 0
-                            self.set_target(*self.route[0], 25)
-                        else:
-                            self.set_target(self.home[0], self.home[1], 25)
-                            self.phase_to('RETURN')
+                        self.scan_done = True
+                        self.scan_done_at = now
+                        self.peers_ready_at = None
+                        self.set_target(self.global_p[0], self.global_p[1], self.cruise_alt)
+                        self.phase_to('WAIT_SCAN')
                     else:
-                        self.set_target(*self.route[self.index], 25)
+                        self.set_target(*self.route[self.index], self.cruise_alt)
+            elif self.phase == 'WAIT_SCAN':
+                peers = [pid for pid in range(self.fleet_size) if pid != self.i]
+                all_peers_done = all(
+                    self.peer_states.get(pid, {}).get('mission', {}).get('scan_done') is True
+                    for pid in peers
+                )
+                timed_out = (now - (self.scan_done_at or self.since)) >= SCAN_WAIT_TIMEOUT_SEC
+                if all_peers_done:
+                    if self.peers_ready_at is None:
+                        self.peers_ready_at = now
+                    if now - self.peers_ready_at >= SCAN_SETTLE_SEC:
+                        self.build_delivery_queue()
+                        self._start_next_delivery()
+                elif timed_out:
+                    self.event('scan_wait_timeout', waited_s=round(now - (self.scan_done_at or self.since), 1))
+                    self.build_delivery_queue()
+                    self._start_next_delivery()
             elif self.phase == 'APPROACH':
                 dist_h = math.hypot(self.global_p[0] - self.target[0], self.global_p[1] - self.target[1])
-                d = self.detections[self.target_id]
+                horiz_v = math.hypot(self.p.vx, self.p.vy)
+                d = self.active_target
+                if d is None:
+                    self._start_next_delivery()
+                    return
                 wind_speed = float(os.environ.get("WIND_SPEED", "0.0"))
                 wind_n_comp = -0.5 * wind_speed if wind_speed > 0 else 0.0
-                if dist_h < 25.0:
-                    self.set_target(d['n'] + wind_n_comp, d['e'], 4.0)
-                    self.phase_to('DESCEND')
-                elif self.arrived(tolerance=2.0, dwell=0.1, speed=2.0):
+                # Move directly above the target (within 1.5 m) at cruise_alt before descending.
+                if (dist_h <= APPROACH_HORIZ_TOL_M and horiz_v < 1.5) or self.arrived(tolerance=APPROACH_HORIZ_TOL_M, dwell=0.15, speed=1.5):
                     self.set_target(d['n'] + wind_n_comp, d['e'], 4.0)
                     self.phase_to('DESCEND')
             elif self.phase == 'DESCEND':
                 dist_h = math.hypot(self.global_p[0] - self.target[0], self.global_p[1] - self.target[1])
                 alt = -self.global_p[2] if self.global_p is not None else 10.0
                 if (dist_h < 0.85 and alt <= 4.6 and abs(self.p.vz) < 0.8) or self.arrived(tolerance=0.85, dwell=0.2, speed=0.7):
-                    d = self.detections[self.target_id]
+                    d = self.active_target
                     # Drop only after the camera sees the person again from close up.
                     if now - d.get('close_look', -1e9) > 3.0:
                         self.arrived_at = getattr(self, 'arrived_at', None) or now
                         if now - self.arrived_at > CONFIRM_SEC:
                             self.arrived_at = None
                             d['rejected'] = True
+                            local_idx = d.get('local_idx')
+                            if local_idx is not None and 0 <= local_idx < len(self.detections):
+                                self.detections[local_idx]['rejected'] = True
                             self.event('candidate_rejected', target=self.target_id, north=d['n'], east=d['e'], reason='not seen from close up')
-                            self.set_target(self.global_p[0], self.global_p[1], 25)
+                            self.set_target(self.global_p[0], self.global_p[1], self.cruise_alt)
                             self.phase_to('ASCEND')
                         elif now - self.arrived_at > 3.0 and alt < 6.0:
                             # At 4 m the camera sees only 0.7 m behind the drone: climb for a wider look.
@@ -980,7 +1250,7 @@ class Drone(RosNode):
                     self.set_target(d['n'] + wind_n_comp, d['e'], 4.0)
                     self.phase_to('RELEASE')
             elif self.phase == 'RELEASE':
-                d = self.detections[self.target_id]
+                d = self.active_target
                 order = [0, 4, 1, 3, 2] if self.packages_total >= 5 else ([0, 3, 1, 2] if self.packages_total == 4 else list(range(self.packages_total)))
                 j = order[self.packages_used] if self.packages_used < len(order) else (self.packages_used % self.packages_total)
                 if not getattr(self, '_drop_triggered', False):
@@ -993,6 +1263,11 @@ class Drone(RosNode):
                 if (now - getattr(self, '_drop_time', now) > 1.0):
                     self._drop_triggered = False
                     d['delivered'] = True
+                    local_idx = d.get('local_idx')
+                    if local_idx is not None and 0 <= local_idx < len(self.detections):
+                        self.detections[local_idx]['delivered'] = True
+                        self.detections[local_idx]['n'] = d['n']
+                        self.detections[local_idx]['e'] = d['e']
                     prop_state = self.payload_tracker.release_package(f'parcel_{self.i}_{j}')
                     drop = {
                         'drone': self.i + 1,
@@ -1014,19 +1289,36 @@ class Drone(RosNode):
                     self.drops.append(drop)
                     self.event('package_released', **drop)
                     self.packages_used += 1
-                    print(f"*** [PAYLOAD DROP CONFIRMED] Canister #{j+1} landed beside survivor! Packages remaining: {self.payload_tracker.packages_remaining}. Ascending to 25m ***")
-                    self.set_target(self.global_p[0], self.global_p[1], 25)
+                    print(f"*** [PAYLOAD DROP CONFIRMED] Canister #{j+1} landed beside survivor! Packages remaining: {self.payload_tracker.packages_remaining}. Ascending to {self.cruise_alt:.0f}m ***")
+                    self.set_target(self.global_p[0], self.global_p[1], self.cruise_alt)
                     self.phase_to('ASCEND')
             elif self.phase == 'ASCEND':
                 alt = -self.global_p[2] if self.global_p is not None else 0.0
-                if alt > 18.0 or self.arrived(tolerance=2.0, dwell=0.1, speed=1.5):
-                    # Keep searching even with no kits left: every geotagged survivor scores by itself.
-                    self.set_target(*self.route[self.index], 25)
-                    self.phase_to('SEARCH')
+                if alt > (self.cruise_alt - 2.0) or self.arrived(tolerance=2.0, dwell=0.1, speed=1.5):
+                    self._start_next_delivery()
             elif self.phase == 'RESUME':
                 if self.arrived(tolerance=2.0, dwell=0.2, speed=1.5):
-                    self.set_target(*self.route[self.index], 25)
+                    self.set_target(*self.route[self.index], self.cruise_alt)
                     self.phase_to('SEARCH')
+            elif self.phase == 'WAIT_RETURN':
+                # Return and land one drone at a time: lower-index drone (25 m) goes first.
+                lower_peers = [pid for pid in range(self.i)]
+                ready_to_return = True
+                for pid in lower_peers:
+                    ps = self.peer_states.get(pid)
+                    if ps is None:
+                        if now - self.since < RETURN_PEER_STALE_SEC:
+                            ready_to_return = False
+                            break
+                        continue
+                    if now - ps.get('rx_time', now) > RETURN_PEER_STALE_SEC:
+                        continue
+                    if ps.get('mission', {}).get('phase') != 'DONE':
+                        ready_to_return = False
+                        break
+                if ready_to_return:
+                    self.set_target(self.home[0], self.home[1], self.cruise_alt)
+                    self.phase_to('RETURN')
             elif self.phase == 'RETURN':
                 if self.arrived(tolerance=2.5, dwell=0.15, speed=1.5):
                     self.phase_to('LAND')
