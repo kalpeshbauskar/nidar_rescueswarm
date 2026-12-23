@@ -1,5 +1,5 @@
-"""PLAN page for NIDAR GCS: Load Area, Launch Point, Safe Settings, Make Routes, Upload."""
-import math
+"""PLAN page for NIDAR GCS: Load Area, 2 Launch Points (3 m apart), No-Fly Zones,
+5-degree Angle + Split Optimizer, Onboard Spacing & 1m mine() Grid Check, Upload."""
 import os
 import threading
 
@@ -26,33 +26,32 @@ import nidar_core as nc
 
 
 class PlanMapWidget(QWidget):
-    """Clickable offline north-up map showing boundary, launch point, and both routes."""
+    """Clickable offline north-up map supporting launch point and no-fly zone drawing."""
 
     clicked_latlon = pyqtSignal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.boundary = None
-        self.home = None
+        self.home1 = None
+        self.home2 = None
         self.home_ok = False
         self.infos = {}
+        self.div_lines = []
+        self.nfz_list = []
+        self.nfz_draft = []
+        self.gap_pts = []
+        self.overlap_pts = []
         self._transform = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumSize(460, 400)
         self.setCursor(Qt.CrossCursor)
 
-    def set_data(self, boundary=None, home=None, home_ok=False, infos=None):
-        if boundary is not None:
-            self.boundary = boundary
-        if home is not None:
-            self.home = home
-            self.home_ok = home_ok
-        if infos is not None:
-            self.infos = infos
-        self.update()
-
     def clear_routes(self):
         self.infos = {}
+        self.div_lines = []
+        self.gap_pts = []
+        self.overlap_pts = []
         self.update()
 
     def mousePressEvent(self, event):
@@ -79,10 +78,15 @@ class PlanMapWidget(QWidget):
         pts = []
         if self.boundary:
             pts.extend(self.boundary)
-        if self.home:
-            pts.append(self.home)
+        if self.home1:
+            pts.append(self.home1)
+        if self.home2:
+            pts.append(self.home2)
         for info in self.infos.values():
             pts.extend(info.get("waypoints", []))
+        for nf in self.nfz_list:
+            pts.extend(nf)
+        pts.extend(self.nfz_draft)
 
         if not pts:
             self._transform = None
@@ -105,50 +109,80 @@ class PlanMapWidget(QWidget):
             n, e = fr.ne(lat, lon)
             return QPointF(w / 2.0 + (e - cx_ne) * scale, h / 2.0 - (n - cy_ne) * scale)
 
-        # 1. Area boundary polygon
+        # 1. Area boundary
         if self.boundary and len(self.boundary) >= 3:
             poly = QPolygonF([to_px(lat, lon) for lat, lon in self.boundary])
-            p.setBrush(QBrush(QColor(245, 158, 11, 20)))
+            p.setBrush(QBrush(QColor(245, 158, 11, 18)))
             p.setPen(QPen(QColor("#f59e0b"), 2))
             p.drawPolygon(poly)
 
-        # 2. Planned routes (D1 cyan, D2 emerald)
+        # 2. No-fly zones (shaded red)
+        for nf in self.nfz_list:
+            if len(nf) >= 3:
+                p.setBrush(QBrush(QColor(239, 68, 68, 70)))
+                p.setPen(QPen(QColor("#ef4444"), 2, Qt.DashLine))
+                p.drawPolygon(QPolygonF([to_px(*q) for q in nf]))
+        if self.nfz_draft:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor("#fb7185"), 2, Qt.DotLine))
+            for i in range(1, len(self.nfz_draft)):
+                p.drawLine(to_px(*self.nfz_draft[i - 1]), to_px(*self.nfz_draft[i]))
+            for q in self.nfz_draft:
+                p.setBrush(QBrush(QColor("#fb7185")))
+                p.drawEllipse(to_px(*q), 3.5, 3.5)
+
+        # 3. Dividing line (parallel to lanes)
+        if self.div_lines:
+            p.setPen(QPen(QColor("#e879f9"), 1.6, Qt.DashLine))
+            for a, b in self.div_lines:
+                p.drawLine(to_px(*a), to_px(*b))
+
+        # 4. Coverage gaps & overlaps from 1 m mine() grid
+        if self.gap_pts:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor(239, 68, 68, 160)))
+            for q in self.gap_pts:
+                p.drawEllipse(to_px(*q), 2.5, 2.5)
+        if self.overlap_pts:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor(250, 204, 21, 160)))
+            for q in self.overlap_pts:
+                p.drawEllipse(to_px(*q), 2.5, 2.5)
+
+        # 5. Planned routes (D1 cyan, D2 emerald)
         route_colors = {1: QColor("#38bdf8"), 2: QColor("#34d399")}
         for did in (1, 2):
             info = self.infos.get(did)
             if not info:
                 continue
             wps = info.get("waypoints", [])
+            home_d = info.get("home") or (self.home1 if did == 1 else self.home2)
             if len(wps) >= 2:
-                p.setPen(QPen(route_colors[did], 1.8))
+                p.setPen(QPen(route_colors[did], 1.7))
                 for a, b in zip(wps, wps[1:]):
                     p.drawLine(to_px(*a), to_px(*b))
-                # Connect launch -> first wp -> last wp -> launch (faint dashed)
-                if self.home:
-                    dash_pen = QPen(route_colors[did], 1.1, Qt.DashLine)
-                    p.setPen(dash_pen)
-                    p.drawLine(to_px(*self.home), to_px(*wps[0]))
-                    p.drawLine(to_px(*wps[-1]), to_px(*self.home))
-
-            # Highlight ANY segment crossing outside the boundary in thick RED
-            bad_segs = info.get("bad_segments", [])
-            if bad_segs:
+                if home_d:
+                    p.setPen(QPen(route_colors[did], 1.0, Qt.DashLine))
+                    p.drawLine(to_px(*home_d), to_px(*wps[0]))
+                    p.drawLine(to_px(*wps[-1]), to_px(*home_d))
+            for a, b in info.get("bad_segments", []):
                 p.setPen(QPen(QColor("#ef4444"), 3.2))
-                for a, b in bad_segs:
-                    p.drawLine(to_px(*a), to_px(*b))
+                p.drawLine(to_px(*a), to_px(*b))
 
-        # 3. Launch point pin
-        if self.home:
-            hp = to_px(*self.home)
+        # 6. Two launch points (H1, H2, 3 m apart)
+        for did, hp_ll in ((1, self.home1), (2, self.home2)):
+            if not hp_ll:
+                continue
+            hp = to_px(*hp_ll)
             col = QColor("#22c55e") if self.home_ok else QColor("#ef4444")
             p.setBrush(QBrush(col))
-            p.setPen(QPen(QColor("#0f172a"), 1.5))
-            p.drawEllipse(hp, 6.5, 6.5)
+            p.setPen(QPen(QColor("#0f172a"), 1.2))
+            p.drawEllipse(hp, 5.0, 5.0)
             p.setPen(col)
-            p.setFont(QFont("DejaVu Sans Mono", 9, QFont.Bold))
-            p.drawText(int(hp.x() + 10), int(hp.y() + 4), "HOME" if self.home_ok else "HOME (OUTSIDE!)")
+            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.drawText(int(hp.x() + (-20 if did == 1 else 7)), int(hp.y() + 4), f"H{did}")
 
-        # 4. Scale bar, North arrow & Legend
+        # 7. Scale bar, North arrow, Legend
         raw_m = 90.0 / max(scale, 1e-6)
         nice_m = next((c for c in (10, 20, 25, 50, 100, 200, 500, 1000) if c >= raw_m * 0.6), 1000)
         bx, by = 18, h - 18
@@ -167,11 +201,12 @@ class PlanMapWidget(QWidget):
         p.drawText(nx - 4, ny - 24, "N")
 
         legend = [
-            ("#f59e0b", "■ Boundary"),
-            ("#38bdf8", "━ D1 Route"),
-            ("#34d399", "━ D2 Route"),
-            ("#ef4444", "━ Outside!"),
-            ("#22c55e", "● Launch"),
+            ("#f59e0b", "■ Area"),
+            ("#38bdf8", "━ D1"),
+            ("#34d399", "━ D2"),
+            ("#e879f9", "┄ Split"),
+            ("#ef4444", "■ NFZ/Gap"),
+            ("#facc15", "● Overlap"),
         ]
         lx = 12
         p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
@@ -184,22 +219,30 @@ class PlanMapWidget(QWidget):
 class PlanPage(QWidget):
     """Complete Plan page (no arm, start, or drop buttons)."""
 
-    plans_updated = pyqtSignal(dict, dict, object)   # plans, infos, settings
-    upload_progress = pyqtSignal(int, int, str)      # drone_id, pct, text
-    upload_done = pyqtSignal(int, bool, str)         # drone_id, ok, message
+    plans_updated = pyqtSignal(dict, dict, object)
+    routes_done = pyqtSignal(object, str)            # result_dict or None, err_msg
+    upload_progress = pyqtSignal(int, int, str)
+    upload_done = pyqtSignal(int, bool, str)
 
     def __init__(self, out_dir=None, port1="udpin:127.0.0.1:14600",
                  port2="udpin:127.0.0.1:14610", parent=None):
         super().__init__(parent)
         self.out_dir = out_dir or os.path.expanduser("~/sim_test")
         self.area = None
-        self.home = None
+        self.home1 = None
+        self.home2 = None
         self.home_ok = False
+        self.nfz_list = []
+        self.nfz_draft = []
+        self.draw_nfz_mode = False
         self.plans = {}
         self.infos = {}
         self.any_bad = False
+        self.last_result = None
+        self._making = False
         self._uploading = {1: False, 2: False}
 
+        self.routes_done.connect(self._on_routes_done)
         self.upload_progress.connect(self._on_upload_progress)
         self.upload_done.connect(self._on_upload_done)
 
@@ -208,18 +251,14 @@ class PlanPage(QWidget):
     def _card(self, title: str):
         box = QFrame()
         box.setObjectName("PlanCard")
-        box.setStyleSheet("""
-            QFrame#PlanCard {
-                background-color: #111827;
-                border: 1px solid #1f2937;
-                border-radius: 6px;
-            }
-        """)
+        box.setStyleSheet(
+            "QFrame#PlanCard { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
+        )
         lay = QVBoxLayout(box)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(5)
         lbl = QLabel(title)
-        lbl.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;")
+        lbl.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px;")
         lay.addWidget(lbl)
         return box, lay
 
@@ -227,30 +266,23 @@ class PlanPage(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
-
         split = QSplitter(Qt.Horizontal)
 
-        # Left: clickable map
-        map_box, map_lay = self._card("AREA & ROUTES MAP  (click inside the boundary to set launch)")
+        map_box, map_lay = self._card("AREA, NO-FLY ZONES & ROUTES MAP (click to set launch or NFZ corners)")
         self.map_widget = PlanMapWidget()
-        self.map_widget.clicked_latlon.connect(self.set_launch_point)
+        self.map_widget.clicked_latlon.connect(self._on_map_click)
         map_lay.addWidget(self.map_widget)
         split.addWidget(map_box)
 
-        # Right: planning controls
         right = QWidget()
         r_lay = QVBoxLayout(right)
         r_lay.setContentsMargins(0, 0, 0, 0)
-        r_lay.setSpacing(8)
+        r_lay.setSpacing(6)
 
         # 1. Load Area
         c1, l1 = self._card("1. LOAD AREA (KML / KMZ / TXT)")
         self.btn_load = QPushButton("LOAD AREA")
-        self.btn_load.setStyleSheet(
-            "QPushButton { background-color: #0284c7; color: #ffffff; border-radius: 5px; "
-            "padding: 6px 12px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #0ea5e9; }"
-        )
+        self.btn_load.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 5px; padding: 5px; font-weight: bold;")
         self.btn_load.clicked.connect(self._on_browse_area)
         l1.addWidget(self.btn_load)
         self.lbl_area = QLabel("No area loaded.")
@@ -259,96 +291,102 @@ class PlanPage(QWidget):
         l1.addWidget(self.lbl_area)
         r_lay.addWidget(c1)
 
-        # 2. Launch point
-        c2, l2 = self._card("2. LAUNCH POINT (click map or type lat,lon)")
+        # 2. Launch points (3 m apart) & No-Fly Zones
+        c2, l2 = self._card("2. LAUNCH (D1 + D2 3 m EAST) & NO-FLY ZONES")
         h_home = QHBoxLayout()
         self.ed_lat = QLineEdit()
-        self.ed_lat.setPlaceholderText("Latitude")
+        self.ed_lat.setPlaceholderText("D1 Latitude")
         self.ed_lon = QLineEdit()
-        self.ed_lon.setPlaceholderText("Longitude")
+        self.ed_lon.setPlaceholderText("D1 Longitude")
         for ed in (self.ed_lat, self.ed_lon):
             ed.setStyleSheet(
                 "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 4px 6px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
+                "border-radius: 4px; padding: 3px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
             )
         btn_set = QPushButton("SET")
-        btn_set.setStyleSheet(
-            "background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 4px 10px; font-weight: bold;"
-        )
+        btn_set.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-weight: bold;")
         btn_set.clicked.connect(self._on_set_typed_home)
         h_home.addWidget(self.ed_lat)
         h_home.addWidget(self.ed_lon)
         h_home.addWidget(btn_set)
         l2.addLayout(h_home)
-        self.lbl_home = QLabel("Launch point: --")
+        self.lbl_home = QLabel("Launch points: --")
         self.lbl_home.setWordWrap(True)
         self.lbl_home.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
         l2.addWidget(self.lbl_home)
+
+        nfz_row = QHBoxLayout()
+        self.btn_draw_nfz = QPushButton("DRAW NO-FLY")
+        self.btn_draw_nfz.setCheckable(True)
+        self.btn_draw_nfz.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #fb7185; border: 1px solid #9f1239; border-radius: 4px; padding: 4px 8px; font-weight: bold; font-size: 10px; }"
+            "QPushButton:checked { background-color: #be123c; color: #ffffff; }"
+        )
+        self.btn_draw_nfz.toggled.connect(self._on_toggle_nfz)
+        self.btn_finish_nfz = QPushButton("FINISH NFZ")
+        self.btn_finish_nfz.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px; font-weight: bold;")
+        self.btn_finish_nfz.clicked.connect(self._on_finish_nfz)
+        btn_clear_nfz = QPushButton("CLEAR NFZ")
+        btn_clear_nfz.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px;")
+        btn_clear_nfz.clicked.connect(self._on_clear_nfz)
+        nfz_row.addWidget(self.btn_draw_nfz)
+        nfz_row.addWidget(self.btn_finish_nfz)
+        nfz_row.addWidget(btn_clear_nfz)
+        l2.addLayout(nfz_row)
+        self.lbl_nfz = QLabel("No-fly zones: 0")
+        self.lbl_nfz.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        l2.addWidget(self.lbl_nfz)
         r_lay.addWidget(c2)
 
-        # 3. Settings with safe limits
+        # 3. Settings
         c3, l3 = self._card("3. SEARCH SETTINGS (SAFE LIMITS)")
         g3 = QGridLayout()
-        g3.setVerticalSpacing(4)
+        g3.setVerticalSpacing(3)
         self.spin_alt1 = self._make_spin(*logic.LIMITS["alt1"], 25.0, " m", 1.0)
         self.spin_alt2 = self._make_spin(*logic.LIMITS["alt2"], 30.0, " m", 1.0)
         self.spin_speed = self._make_spin(*logic.LIMITS["speed"], 5.0, " m/s", 0.5)
         self.spin_overlap = self._make_spin(*logic.LIMITS["overlap"], 20.0, " %", 5.0)
         self.spin_hfov = self._make_spin(*logic.LIMITS["hfov"], 53.0, " deg", 1.0)
-        self.spin_margin = self._make_spin(*logic.LIMITS["margin"], 8.0, " m", 1.0)
-        items = [
-            ("Drone 1 height:", self.spin_alt1),
-            ("Drone 2 height:", self.spin_alt2),
-            ("Speed:", self.spin_speed),
-            ("Overlap:", self.spin_overlap),
-            ("Camera angle (HFOV):", self.spin_hfov),
-            ("Boundary margin:", self.spin_margin),
-        ]
-        for row, (label, widget) in enumerate(items):
+        self.spin_margin = self._make_spin(*logic.LIMITS["margin"], 5.0, " m", 1.0)
+        for row, (label, widget) in enumerate([
+            ("D1 height:", self.spin_alt1), ("D2 height:", self.spin_alt2),
+            ("Speed:", self.spin_speed), ("Overlap:", self.spin_overlap),
+            ("Camera HFOV:", self.spin_hfov), ("Margin:", self.spin_margin),
+        ]):
             kl = QLabel(label)
-            kl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+            kl.setStyleSheet("color: #cbd5e1; font-size: 10px;")
             g3.addWidget(kl, row, 0)
             g3.addWidget(widget, row, 1)
         l3.addLayout(g3)
         r_lay.addWidget(c3)
 
         # 4. Make Routes
-        c4, l4 = self._card("4. MAKE ROUTES (make_search_plan.py)")
+        c4, l4 = self._card("4. MAKE ROUTES (angle every 5° + split + 1m mine() check)")
         self.btn_make = QPushButton("MAKE ROUTES")
-        self.btn_make.setStyleSheet(
-            "QPushButton { background-color: #059669; color: #ffffff; border-radius: 5px; "
-            "padding: 6px 12px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #10b981; }"
-        )
+        self.btn_make.setStyleSheet("background-color: #059669; color: #ffffff; border-radius: 5px; padding: 5px; font-weight: bold;")
         self.btn_make.clicked.connect(self._on_make_routes)
         l4.addWidget(self.btn_make)
         self.lbl_routes = QLabel("No routes generated yet.")
         self.lbl_routes.setWordWrap(True)
-        self.lbl_routes.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        self.lbl_routes.setMinimumHeight(88)
+        self.lbl_routes.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.lbl_routes.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
         l4.addWidget(self.lbl_routes)
         r_lay.addWidget(c4)
 
         # 5. Upload Plans
         c5, l5 = self._card("5. UPLOAD PLANS (upload_plan.py)")
-        self.ed_port = {}
-        self.btn_upload = {}
-        self.prog_upload = {}
-        self.lbl_upload = {}
+        self.ed_port, self.btn_upload, self.prog_upload, self.lbl_upload = {}, {}, {}, {}
         for did, default_port in ((1, port1), (2, port2)):
             row = QHBoxLayout()
             tag = QLabel(f"D{did}:")
             tag.setStyleSheet(f"color: {'#38bdf8' if did == 1 else '#34d399'}; font-weight: bold;")
             ed = QLineEdit(default_port)
-            ed.setStyleSheet(
-                "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 3px 6px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
-            )
+            ed.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
             btn = QPushButton(f"UPLOAD D{did}")
             btn.setEnabled(False)
             btn.setStyleSheet(
-                "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 4px 10px; font-weight: bold; font-size: 10px; }"
+                "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; font-weight: bold; font-size: 10px; }"
                 "QPushButton:enabled { background-color: #0369a1; color: #ffffff; }"
                 "QPushButton:disabled { color: #475569; }"
             )
@@ -357,30 +395,22 @@ class PlanPage(QWidget):
             row.addWidget(ed, stretch=1)
             row.addWidget(btn)
             l5.addLayout(row)
-
             pb = QProgressBar()
             pb.setRange(0, 100)
-            pb.setValue(0)
-            pb.setFixedHeight(10)
+            pb.setFixedHeight(8)
             pb.setTextVisible(False)
             l5.addWidget(pb)
-
             st_lbl = QLabel("Idle")
             st_lbl.setWordWrap(True)
-            st_lbl.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+            st_lbl.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
             l5.addWidget(st_lbl)
-
-            self.ed_port[did] = ed
-            self.btn_upload[did] = btn
-            self.prog_upload[did] = pb
-            self.lbl_upload[did] = st_lbl
+            self.ed_port[did], self.btn_upload[did], self.prog_upload[did], self.lbl_upload[did] = ed, btn, pb, st_lbl
 
         r_lay.addWidget(c5)
         r_lay.addStretch(1)
-
         split.addWidget(right)
-        split.setStretchFactor(0, 60)
-        split.setStretchFactor(1, 40)
+        split.setStretchFactor(0, 58)
+        split.setStretchFactor(1, 42)
         root.addWidget(split)
 
     @staticmethod
@@ -393,7 +423,7 @@ class PlanPage(QWidget):
         sb.setSuffix(suffix)
         sb.setStyleSheet(
             "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 3px 6px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
+            "border-radius: 4px; padding: 2px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
         )
         return sb
 
@@ -407,10 +437,41 @@ class PlanPage(QWidget):
             margin=self.spin_margin.value(),
         )
 
+    def _on_toggle_nfz(self, checked: bool):
+        self.draw_nfz_mode = checked
+        if not checked and len(self.nfz_draft) < 3:
+            self.nfz_draft = []
+            self.map_widget.nfz_draft = []
+            self.map_widget.update()
+
+    def _on_finish_nfz(self):
+        if len(self.nfz_draft) >= 3:
+            self.nfz_list.append(list(self.nfz_draft))
+            self.nfz_draft = []
+            self.map_widget.nfz_list = list(self.nfz_list)
+            self.map_widget.nfz_draft = []
+            self.map_widget.update()
+            self.lbl_nfz.setText(f"No-fly zones: {len(self.nfz_list)}")
+        self.btn_draw_nfz.setChecked(False)
+
+    def _on_clear_nfz(self):
+        self.nfz_list, self.nfz_draft = [], []
+        self.map_widget.nfz_list, self.map_widget.nfz_draft = [], []
+        self.lbl_nfz.setText("No-fly zones: 0")
+        self.map_widget.update()
+
+    def _on_map_click(self, lat: float, lon: float):
+        if self.draw_nfz_mode:
+            self.nfz_draft.append((lat, lon))
+            self.map_widget.nfz_draft = list(self.nfz_draft)
+            self.lbl_nfz.setText(f"No-fly zones: {len(self.nfz_list)} (drawing {len(self.nfz_draft)} corners)")
+            self.map_widget.update()
+        else:
+            self.set_launch_point(lat, lon)
+
     def _on_browse_area(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Area Boundary", self.out_dir,
-            "Area Files (*.kml *.kmz *.txt);;All Files (*)"
+            self, "Load Area Boundary", self.out_dir, "Area Files (*.kml *.kmz *.txt);;All Files (*)"
         )
         if path:
             self.load_area(path)
@@ -419,34 +480,29 @@ class PlanPage(QWidget):
         try:
             self.area = logic.load_area_file(path)
         except ValueError as e:
-            self.area = None
-            self.plans, self.infos, self.any_bad = {}, {}, False
+            self.area, self.plans, self.infos, self.any_bad = None, {}, {}, False
             self.map_widget.boundary = None
             self.map_widget.clear_routes()
             self._update_upload_buttons()
             self.lbl_area.setText(f"ERROR: {e}")
             self.lbl_area.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
             return False
-
         self.plans, self.infos, self.any_bad = {}, {}, False
         self.lbl_area.setText(
             f"{os.path.basename(self.area['path'])}\n"
-            f"Size: {self.area['area_ha']:.2f} ha  "
-            f"({self.area['width_m']:.0f} m × {self.area['height_m']:.0f} m, {self.area['corners']} corners)"
+            f"Size: {self.area['area_ha']:.2f} ha ({self.area['width_m']:.0f}×{self.area['height_m']:.0f} m, {self.area['corners']} corners)"
         )
         self.lbl_area.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
-        self.map_widget.set_data(boundary=self.area["boundary"], infos={})
-        self.lbl_routes.setText("Area loaded. Set launch point and click MAKE ROUTES.")
-        self.lbl_routes.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
-        if self.home is not None:
-            self.set_launch_point(self.home[0], self.home[1])
+        self.map_widget.boundary = self.area["boundary"]
+        self.map_widget.clear_routes()
+        if self.home1 is not None:
+            self.set_launch_point(self.home1[0], self.home1[1])
         self._update_upload_buttons()
         return True
 
     def _on_set_typed_home(self):
         try:
-            lat = float(self.ed_lat.text().strip())
-            lon = float(self.ed_lon.text().strip())
+            lat, lon = float(self.ed_lat.text().strip()), float(self.ed_lon.text().strip())
         except ValueError:
             self.lbl_home.setText("ERROR: Enter valid numeric latitude and longitude.")
             self.lbl_home.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
@@ -456,84 +512,125 @@ class PlanPage(QWidget):
     def set_launch_point(self, lat: float, lon: float) -> bool:
         self.ed_lat.setText(f"{lat:.6f}")
         self.ed_lon.setText(f"{lon:.6f}")
-        self.home = (lat, lon)
+        self.home1 = (lat, lon)
+        self.home2 = logic.second_launch_point(self.home1, logic.LAUNCH_SEP_M, 90.0)
+        self.map_widget.home1 = self.home1
+        self.map_widget.home2 = self.home2
         if not self.area:
             self.home_ok = False
-            self.lbl_home.setText(f"{lat:.6f}, {lon:.6f}  (load an area first)")
-            self.lbl_home.setStyleSheet("color: #f59e0b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
-            self.map_widget.set_data(home=self.home, home_ok=False)
+            self.lbl_home.setText(f"D1: {lat:.6f}, {lon:.6f} (load an area first)")
+            self.map_widget.home_ok = False
+            self.map_widget.update()
             return False
-
-        ok, dist = logic.check_launch_point(self.area["boundary"], lat, lon)
-        self.home_ok = ok
-        self.map_widget.set_data(home=self.home, home_ok=ok)
-        if ok:
-            self.lbl_home.setText(f"OK: {lat:.6f}, {lon:.6f} ({dist:.1f} m inside boundary)")
+        ok1, d1 = logic.check_launch_point(self.area["boundary"], self.home1[0], self.home1[1], self.nfz_list)
+        ok2, d2 = logic.check_launch_point(self.area["boundary"], self.home2[0], self.home2[1], self.nfz_list)
+        self.home_ok = ok1 and ok2
+        self.map_widget.home_ok = self.home_ok
+        if self.home_ok:
+            self.lbl_home.setText(
+                f"OK (3 m apart): D1 {d1:.1f} m in | D2 {d2:.1f} m in"
+            )
             self.lbl_home.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
         else:
-            self.lbl_home.setText(f"OUTSIDE AREA: {lat:.6f}, {lon:.6f} (must be inside!)")
+            who = "D1 & D2" if (not ok1 and not ok2) else ("D1" if not ok1 else "D2")
+            self.lbl_home.setText(f"OUTSIDE / IN NFZ: {who} must be inside area!")
             self.lbl_home.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
             self.plans, self.infos, self.any_bad = {}, {}, False
             self.map_widget.clear_routes()
             self._update_upload_buttons()
-        return ok
+        self.map_widget.update()
+        return self.home_ok
 
     def _on_make_routes(self):
-        self.make_routes(save_files=True)
+        if self._making:
+            return
+        if not self.area or not self.home1 or not self.home_ok:
+            self.lbl_routes.setText("ERROR: Load a valid area and set launch point inside it first.")
+            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+            return
+        self._making = True
+        self.btn_make.setEnabled(False)
+        self.lbl_routes.setText("Optimizing lane angle (every 5°) and split...")
+        self.lbl_routes.setStyleSheet("color: #38bdf8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        settings = self.current_settings()
+        boundary = list(self.area["boundary"])
+        h1, h2 = self.home1, self.home2
+        nfzs = [list(n) for n in self.nfz_list]
+        out_dir = self.out_dir
+
+        def worker():
+            try:
+                res = logic.make_dual_plans(boundary, h1, settings, out_dir=out_dir, home2=h2, nfz_list=nfzs)
+                self.routes_done.emit(res, "")
+            except Exception as e:
+                self.routes_done.emit(None, str(e))
+
+        threading.Thread(target=worker, daemon=True, name="MakeRoutes").start()
 
     def make_routes(self, save_files: bool = True) -> bool:
-        if not self.area:
-            self.lbl_routes.setText("ERROR: Load an area file first.")
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        """Synchronous helper used by headless tests."""
+        if not self.area or not self.home1 or not self.home_ok:
             return False
-        if not self.home or not self.home_ok:
-            self.lbl_routes.setText("ERROR: Launch point must be set inside the area.")
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
-            return False
-
-        settings = self.current_settings()
         try:
             res = logic.make_dual_plans(
-                self.area["boundary"], self.home, settings,
+                self.area["boundary"], self.home1, self.current_settings(),
                 out_dir=self.out_dir if save_files else None,
+                home2=self.home2, nfz_list=self.nfz_list,
             )
-        except ValueError as e:
-            self.plans, self.infos, self.any_bad = {}, {}, False
-            self.lbl_routes.setText(f"ERROR: {e}")
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
-            self.map_widget.clear_routes()
-            self._update_upload_buttons()
+            self._on_routes_done(res, "")
+            return not res["blocked"]
+        except Exception as e:
+            self._on_routes_done(None, str(e))
             return False
 
+    def _on_routes_done(self, res, err: str):
+        self._making = False
+        self.btn_make.setEnabled(True)
+        if res is None:
+            self.plans, self.infos, self.any_bad = {}, {}, True
+            self.map_widget.clear_routes()
+            self.lbl_routes.setText(f"ERROR: {err}")
+            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            self._update_upload_buttons()
+            return
+
+        self.last_result = res
         self.plans = res["plans"]
         self.infos = res["infos"]
-        self.any_bad = res["any_bad"]
-        self.map_widget.set_data(infos=self.infos)
+        self.any_bad = res["blocked"]
 
-        lines = []
+        self.map_widget.infos = self.infos
+        self.map_widget.div_lines = res["div_lines_ll"]
+        self.map_widget.gap_pts = res["grid"]["gap_pts_ll"]
+        self.map_widget.overlap_pts = res["grid"]["overlap_pts_ll"]
+        self.map_widget.update()
+
+        lines = [f"Best angle: {res['angle_deg']}°  |  Split: {res['split_frac']*100:.0f}%  |  Last finish: {res['makespan_min']:.1f} min"]
         for did in (1, 2):
             i = self.infos[did]
-            flag = "  [CROSSES BOUNDARY!]" if i["bad"] else "  [OK]"
             lines.append(
-                f"D{did} ({i['alt']:.0f} m): {i['lanes']} lanes, "
-                f"{i['lane']:.1f} m apart, {i['metres']:.0f} m, ~{i['minutes']:.1f} min{flag}"
+                f"D{did} ({i['alt']:.0f}m): {i['area_ha']:.2f}ha, {i['lanes']}L ({i['lane']:.1f}m/ob={i['onboard_spacing']:.1f}m), "
+                f"{i['metres']:.0f}m, srch {i['search_min']:.1f}m, tot {i['minutes']:.1f}m, "
+                f"batt~{i['batt_pct']:.0f}%, cov {i['coverage_pct']:.1f}%, ret={'OK' if i['return_ok'] else 'BAD'}"
             )
-        if self.any_bad:
-            lines.append("UPLOAD BLOCKED: red route segment(s) leave the boundary.")
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+        if res["warnings"]:
+            lines.append("WARN: " + "; ".join(res["warnings"]))
+        if res["block_reasons"]:
+            lines.append("BLOCKED: " + "; ".join(res["block_reasons"]))
+            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+        elif res["warnings"]:
+            self.lbl_routes.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
         else:
-            if res["files"]:
-                lines.append(f"Saved plans to {self.out_dir}")
-            self.lbl_routes.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+            lines.append(f"OK — ready to upload (saved to {self.out_dir})")
+            self.lbl_routes.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
         self.lbl_routes.setText("\n".join(lines))
         self._update_upload_buttons()
-        self.plans_updated.emit(self.plans, self.infos, settings)
-        return not self.any_bad
+        self.plans_updated.emit(self.plans, self.infos, self.current_settings())
 
     def _update_upload_buttons(self):
-        can_upload = bool(self.plans) and (not self.any_bad)
+        can = bool(self.plans) and (not self.any_bad)
         for did in (1, 2):
-            self.btn_upload[did].setEnabled(can_upload and not self._uploading[did])
+            self.btn_upload[did].setEnabled(can and not self._uploading[did])
 
     def _on_upload_clicked(self, did: int):
         self.start_upload(did, self.ed_port[did].text().strip())
@@ -545,8 +642,6 @@ class PlanPage(QWidget):
         self._update_upload_buttons()
         self.prog_upload[did].setValue(0)
         self.lbl_upload[did].setText("Starting upload...")
-        self.lbl_upload[did].setStyleSheet("color: #38bdf8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
-
         plan = self.plans[did]
 
         def worker():
@@ -568,5 +663,5 @@ class PlanPage(QWidget):
         self.prog_upload[did].setValue(100 if ok else 0)
         self.lbl_upload[did].setText(message)
         self.lbl_upload[did].setStyleSheet(
-            f"color: {'#34d399' if ok else '#f87171'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
+            f"color: {'#34d399' if ok else '#f87171'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
         )
