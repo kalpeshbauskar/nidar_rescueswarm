@@ -143,7 +143,35 @@ if custom_survivors:
             if p is not None:
                 parts = p.text.strip().split()
                 rot_str = " ".join(parts[3:]) if len(parts) >= 6 else "0 0 0"
+                if "yaw" in s_info:                       # written by randomize_survivors.py
+                    rot_str = f"0 {s_info.get('pitch', 0.0)} {s_info['yaw']}"
                 p.text = f"{s_east} {s_north} {s_z} {rot_str}"
+            if s_info.get("model"):
+                s_mod.find("include/uri").text = f"model://{s_info['model']}"
+    kept = {f"survivor_{s['id']}" for s in custom_survivors}
+    for s_mod in list(w.findall("model")):
+        if s_mod.get("name", "").startswith("survivor_") and s_mod.get("name") not in kept:
+            w.remove(s_mod)
+
+# Random ground and clutter, so the detector cannot rely on a plain blue floor
+scene_cfg = cfg.get("scene", {})
+if scene_cfg:
+    import numpy as np
+    from simulation.scenery import BASE as GROUNDS, clutter, ground_plane, ground_texture
+    s_rng = np.random.default_rng(scene_cfg.get("seed", 0))
+    ground = scene_cfg.get("ground", "random")
+    if ground != "sim_blue":
+        tex = ROOT / "ground_runtime.png"
+        ground = ground_texture(tex, s_rng, str(s_rng.choice([g for g in GROUNDS if g != "sim_blue"])) if ground == "random" else ground)
+        for gx in range(4):
+            for gy in range(4):
+                w.append(E.fromstring(ground_plane(f"ground_{gx}_{gy}", tex, -120 + 80 * gx, -117.2 + 78.13 * gy, 80, 78.13,
+                                                   3.14159 * int(s_rng.integers(0, 2)), 0.004)))
+    for ci in range(int(scene_cfg.get("clutter", 0))):
+        cx, cy = s_rng.uniform(-155, 155), s_rng.uniform(-150, 150)
+        if math.hypot(cx, cy + 5) > 20 and all(math.hypot(cx - s["east"], cy - s["north"]) > 4 for s in custom_survivors or []):
+            w.append(E.fromstring(clutter(f"clutter_{ci}", s_rng, cx, cy)))
+    print(f"Scene: ground {ground}, seed {scene_cfg.get('seed')}")
 
 # Remove any pre-existing drone models, parcels, or debris pads from template world
 for existing in list(w.findall("model")):

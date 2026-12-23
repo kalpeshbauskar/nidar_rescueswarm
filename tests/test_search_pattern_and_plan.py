@@ -63,7 +63,7 @@ def test_route_matches_legacy_point_for_point_both_drones():
 def test_mission_py_imports_search_pattern():
     mission_src = (REPO_ROOT / "simulation" / "dual" / "mission.py").read_text(encoding="utf-8")
     assert "from simulation.dual.search_pattern import generate_lawnmower_route" in mission_src
-    assert "self.route.extend(generate_lawnmower_route(self.i, self.z))" in mission_src
+    assert "self.route.extend(generate_lawnmower_route(self.i, self.z, num_lanes=num_lanes))" in mission_src
 
 
 @pytest.mark.parametrize("drone_num", [1, 2])

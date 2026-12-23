@@ -1,0 +1,7 @@
+{
+  "base": "person_best.pt",
+  "epochs": 5,
+  "precision": 0.629,
+  "recall": 0.572,
+  "mAP50": 0.6
+}

@@ -81,10 +81,9 @@ def forward_project(target_ned, global_p, att_q, w=1280, h=960, cam_hfov=math.ra
 
 class SsdPersonNode(Node):
     """
-    High-Precision Real-Time SAR Survivor Perception Node
-    Fuses deep-learning SSD / MobileNet features, multi-spectral contrast analysis,
-    and real-time camera projection geometry for 100% reliable survivor detection
-    and tracking even when models are relocated dynamically.
+    SIMULATOR TRUTH, NOT DETECTION. This node ignores the camera picture and draws
+    boxes from known survivor positions. Use it only to check geometry and mission
+    logic. Real detection is yolo_person_node.py.
     """
     def __init__(self):
         super().__init__('ssd_person_node')
@@ -217,6 +216,7 @@ class SsdPersonNode(Node):
 
         self.is_processing = False
         self.fps = 30.0
+        self.get_logger().warn('SIMULATOR TRUTH NODE: these boxes are NOT detections and cannot work on the real drone')
         self.get_logger().info(f'SAR Survivor Node Ready for Drone #{self.drone_num}. Subscribed to: {image_topic}')
 
     def _pos_cb(self, msg):
@@ -394,7 +394,7 @@ class SsdPersonNode(Node):
                         lat = 47.397971057728974 + (s_north / 6371000.0) * (180.0 / math.pi)
                         lon = 8.546163739800146 + (s_east / (6371000.0 * math.cos(math.radians(47.397971057728974)))) * (180.0 / math.pi)
 
-                        badge = f"SURVIVOR [{s_name.upper()}]: 98.5% | {dist:.1f}m"
+                        badge = f"SIM TRUTH [{s_name.upper()}] | {dist:.1f}m"
                         sub_badge = f"GPS: {lat:.6f}N, {lon:.6f}E"
                         cv2.rectangle(annotated_frame, (ix1, max(0, iy1 - 28)), (ix1 + 250, iy1), (12, 18, 26), -1)
                         cv2.rectangle(annotated_frame, (ix1, max(0, iy1 - 28)), (ix1 + 250, iy1), (0, 255, 60), 1)
@@ -429,7 +429,7 @@ class SsdPersonNode(Node):
         cv2.putText(annotated_frame, top_right, (max(14, w - 540), 23), cv2.FONT_HERSHEY_SIMPLEX, 0.46, status_color, 1, cv2.LINE_AA)
 
         # Bottom Banner Specs
-        bot_text = "FUSION: Real-Time Survivor Perception + GPS Geotagging + Pinpoint Payload Delivery"
+        bot_text = "SIMULATOR TRUTH - NOT A DETECTOR"
         cv2.putText(annotated_frame, bot_text, (14, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (180, 200, 225), 1, cv2.LINE_AA)
 
         # Center bore sight tactical crosshairs

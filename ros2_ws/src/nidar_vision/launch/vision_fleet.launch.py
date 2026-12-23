@@ -12,9 +12,9 @@ def generate_launch_description():
     
     detector_arg = DeclareLaunchArgument(
         'detector',
-        default_value='ssd',
+        default_value='yolo',
         choices=['ssd', 'yolo', 'both'],
-        description='Vision detector backend to run: ssd, yolo, or both'
+        description='yolo = real detector. ssd = NOT a detector, it shows simulator truth. Never run both in a test.'
     )
     
     detector = LaunchConfiguration('detector')

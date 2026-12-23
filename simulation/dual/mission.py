@@ -5,6 +5,7 @@ propulsion, battery SOC integration, and deterministic private network failsafes
 Supports both 3-drone competition and 2-drone legacy profiles configurably.
 """
 import csv, json, math, os, sys, time, threading
+from collections import deque
 from pathlib import Path
 import cv2, numpy as np
 import yaml
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent.parent
 
 # Load configuration dynamically
-default_cfg = 'ssd_sim.yaml' if os.environ.get('DETECTOR', 'ssd') == 'ssd' else 'yolo_sim.yaml'
+default_cfg = 'ssd_sim.yaml' if os.environ.get('DETECTOR', 'yolo') == 'ssd' else 'yolo_sim.yaml'
 yaml_path = os.environ.get('YOLO_CONFIG_FILE', os.path.join(REPO_ROOT, f'ros2_ws/src/nidar_vision/config/{default_cfg}'))
 if not os.path.exists(yaml_path):
     yaml_path = os.path.join(REPO_ROOT, 'ros2_ws/src/nidar_vision/config/ssd_sim.yaml')
@@ -33,6 +34,9 @@ MIN_CONFIDENCE = _ros_params.get('min_confidence', 0.40)
 MAX_DETECTION_AGE_SEC = _ros_params.get('max_detection_age_sec', 1.0)
 MIN_BOX_AREA_PX = _ros_params.get('min_box_area_px', 0)
 MAX_BOX_AREA_PX = _ros_params.get('max_box_area_px', 1000000)
+MERGE_M = 5.0        # sightings closer than this are the same survivor (was 25 m, which hid neighbours)
+STREAK_GAP_SEC = 2.0 # sightings of an unconfirmed target must follow each other within this time
+CONFIRM_SEC = 14.0   # time allowed to see the person again (at 4 m, then from 9 m) before giving up
 
 print(f"Mission loaded config from {yaml_path}")
 
@@ -158,6 +162,7 @@ class Drone(RosNode):
         self.pickup_ok = False
 
         self.detections = []
+        self.poses = deque(maxlen=400)   # (wall time, position, attitude) so a photo uses the pose it was taken at
         self.frames = 0
         self.camera_at = 0.0
         self.cargo = {}
@@ -440,14 +445,25 @@ class Drone(RosNode):
                 -m.ref_alt,
             ])
             self.global_p = np.array([m.x, m.y, m.z]) + self.offset
+            if self.att is not None:
+                self.poses.append((time.time(), self.global_p.copy(), list(self.att.q)))
+
+    def pose_at(self, stamp):
+        """Drone pose when the photo was taken. YOLO takes time; at 12 m/s, 0.2 s is a 2.4 m error."""
+        t = stamp.sec + stamp.nanosec * 1e-9
+        if not self.poses:
+            return None
+        best = min(self.poses, key=lambda x: abs(x[0] - t))
+        return best if abs(best[0] - t) < 0.25 else None
 
     def attitude(self, m):
         self.att = m
         self.att_at = time.monotonic()
 
-    def project(self, cx, cy, width, height, plane):
+    def project(self, cx, cy, width, height, plane, pose=None):
         if self.global_p is None or self.att is None:
             return None
+        pos, q = (pose[1], pose[2]) if pose is not None else (self.global_p, self.att.q)
         CAM_HFOV = math.radians(63.0)  # Arducam IMX477 + 6 mm lens, must match build_world.py
         f = width / (2 * math.tan(CAM_HFOV / 2))
         
@@ -459,8 +475,8 @@ class Drone(RosNode):
         s_a = math.sin(0.2618)
         v_body = np.array([c_a * v_lens[0] + s_a * v_lens[2], v_lens[1], -s_a * v_lens[0] + c_a * v_lens[2]])
 
-        rot = rotation(self.att.q)
-        origin = self.global_p + rot @ np.array([0.15, 0, -0.06])
+        rot = rotation(q)
+        origin = pos + rot @ np.array([0.15, 0, -0.06])
         ray = rot @ v_body
         if ray[2] < 0.2:
             return None
@@ -493,7 +509,10 @@ class Drone(RosNode):
             return
             
         w, h = getattr(self, 'img_w', 1280), getattr(self, 'img_h', 960)
-        
+        pose = self.pose_at(msg.header.stamp)
+        if pose is None:
+            return  # no matching pose: a guessed position is worse than waiting for the next photo
+
         for det in msg.detections:
             u = det.bbox.center.position.x
             v = det.bbox.center.position.y
@@ -510,7 +529,7 @@ class Drone(RosNode):
             if area < MIN_BOX_AREA_PX or area > MAX_BOX_AREA_PX:
                 continue
             
-            point = self.project(u, v, w, h, 0.5)
+            point = self.project(u, v, w, h, 0.5, pose)
             if point is None:
                 continue
             n, e = map(float, point[:2])
@@ -524,20 +543,19 @@ class Drone(RosNode):
 
             with self.lock:
                 # Check if this detection is near an already-completed drop by this drone or peer drone
-                already_delivered = any(math.hypot(drop['north'] - n, drop['east'] - e) < 22.0 for drop in self.drops)
+                already_delivered = any(math.hypot(drop['north'] - n, drop['east'] - e) < MERGE_M for drop in self.drops)
                 if not already_delivered:
                     for pid, p_state in self.peer_states.items():
                         lr = p_state.get('latest_release')
                         if lr and lr.get('survivor_north_m') is not None:
-                            if math.hypot(lr['survivor_north_m'] - n, lr['survivor_east_m'] - e) < 22.0:
+                            if math.hypot(lr['survivor_north_m'] - n, lr['survivor_east_m'] - e) < MERGE_M:
                                 already_delivered = True
                                 break
 
                 distances = [math.hypot(d['n'] - n, d['e'] - e) for d in self.detections]
                 k = int(np.argmin(distances)) if distances else -1
 
-                # Clustering thresholds: 25.0m (survivors are spaced 60m+ apart)
-                if k < 0 or distances[k] > 25.0:
+                if k < 0 or distances[k] > MERGE_M:
                     if self.phase != 'SEARCH':
                         continue
                     self.detections.append({
@@ -551,11 +569,15 @@ class Drone(RosNode):
                     k = len(self.detections) - 1
                 else:
                     d = self.detections[k]
+                    if d['hits'] < MIN_CONSECUTIVE_FRAMES and time.monotonic() - d['last'] > STREAK_GAP_SEC:
+                        d['hits'] = 0  # isolated flashes are usually false alarms: start counting again
                     d['hits'] += 1
                     d['last'] = time.monotonic()
+                    if -pose[1][2] < 10:
+                        d['close_look'] = time.monotonic()
                     if already_delivered:
                         d['delivered'] = True
-                    weight = 0.25 if -self.global_p[2] < 8 else 0.08
+                    weight = 0.4 if -pose[1][2] < 10 else 0.15
                     if not d['delivered']:
                         d['n'] = (1 - weight) * d['n'] + weight * n
                         d['e'] = (1 - weight) * d['e'] + weight * e
@@ -565,7 +587,7 @@ class Drone(RosNode):
                 if d['hits'] == MIN_CONSECUTIVE_FRAMES and not d['delivered']:
                     det_lat = LAT + (d['n'] / R) * (180.0 / math.pi)
                     det_lon = LON + (d['e'] / (R * math.cos(math.radians(LAT)))) * (180.0 / math.pi)
-                    self.event('camera_detection', target=k, north=d['n'], east=d['e'], lat=round(det_lat, 6), lon=round(det_lon, 6), method='ssd')
+                    self.event('camera_detection', target=k, north=d['n'], east=d['e'], lat=round(det_lat, 6), lon=round(det_lon, 6), method='vision')
 
     def cargo_send(self, j, action):
         for _ in range(3):
@@ -796,8 +818,10 @@ class Drone(RosNode):
                     mass_kg=round(self.packages_total * PACKAGE_MASS_KG, 3),
                     auw_kg=self.payload_tracker.current_auw_kg,
                 )
-                # Compute search lawnmower route for this drone's zone (5 lanes outward from center)
-                self.route.extend(generate_lawnmower_route(self.i, self.z))
+                # Compute search lawnmower route for this drone's zone (lanes outward from center)
+                # The camera sees a strip about 31 m wide from 25 m; lanes must overlap or people are missed.
+                num_lanes = math.ceil((self.z['east_max'] - self.z['east_min']) / CFG.get('lane_spacing_m', 20))
+                self.route.extend(generate_lawnmower_route(self.i, self.z, num_lanes=num_lanes))
                 self.set_target(self.home[0], self.home[1], 25)
                 self.phase_to('WARMUP')
             elif now - self.start > 90:
@@ -872,7 +896,7 @@ class Drone(RosNode):
                         if d['hits'] >= MIN_CONSECUTIVE_FRAMES
                         and not d['delivered']
                         and not d['rejected']
-                        and not any(math.hypot(drop['north'] - d['n'], drop['east'] - d['e']) < 25.0 for drop in self.drops)
+                        and not any(math.hypot(drop['north'] - d['n'], drop['east'] - d['e']) < MERGE_M for drop in self.drops)
                     ]
                 if pending and self.packages_used < self.packages_total:
                     if not VISION_RELEASE_ENABLED:
@@ -900,17 +924,16 @@ class Drone(RosNode):
                 if self.arrived(tolerance=3.0, dwell=0.08, speed=2.5):
                     self.index += 1
                     if self.index >= len(self.route):
-                        if self.packages_used < self.packages_total and getattr(self, 'battery_integrator', None) and self.battery_integrator.usable_energy_remaining_wh > 80.0:
+                        # One extra pass only: a zone can hold fewer survivors than kits.
+                        if not getattr(self, 'second_pass', False) and self.packages_used < self.packages_total and getattr(self, 'battery_integrator', None) and self.battery_integrator.usable_energy_remaining_wh > 80.0:
                             print(f"[SEARCH RESUME] Route finished but {self.packages_total - self.packages_used} packages remain. Reversing sweep pass...")
+                            self.second_pass = True
                             self.route.reverse()
                             self.index = 0
                             self.set_target(*self.route[0], 25)
                         else:
                             self.set_target(self.home[0], self.home[1], 25)
                             self.phase_to('RETURN')
-                    elif self.packages_used >= self.packages_total:
-                        self.set_target(self.home[0], self.home[1], 25)
-                        self.phase_to('RETURN')
                     else:
                         self.set_target(*self.route[self.index], 25)
             elif self.phase == 'APPROACH':
@@ -929,6 +952,25 @@ class Drone(RosNode):
                 alt = -self.global_p[2] if self.global_p is not None else 10.0
                 if (dist_h < 0.85 and alt <= 4.6 and abs(self.p.vz) < 0.8) or self.arrived(tolerance=0.85, dwell=0.2, speed=0.7):
                     d = self.detections[self.target_id]
+                    # Drop only after the camera sees the person again from close up.
+                    if now - d.get('close_look', -1e9) > 3.0:
+                        self.arrived_at = getattr(self, 'arrived_at', None) or now
+                        if now - self.arrived_at > CONFIRM_SEC:
+                            self.arrived_at = None
+                            d['rejected'] = True
+                            self.event('candidate_rejected', target=self.target_id, north=d['n'], east=d['e'], reason='not seen from close up')
+                            self.set_target(self.global_p[0], self.global_p[1], 25)
+                            self.phase_to('ASCEND')
+                        elif now - self.arrived_at > 3.0 and alt < 6.0:
+                            # At 4 m the camera sees only 0.7 m behind the drone: climb for a wider look.
+                            self.set_target(d['n'], d['e'], 9.0)
+                        return
+                    self.arrived_at = None
+                    off = math.hypot(d['n'] - self.global_p[0], d['e'] - self.global_p[1])
+                    if alt > 5.0 or (off > 0.5 and now - self.since < 40):
+                        wind = float(os.environ.get("WIND_SPEED", "0.0"))
+                        self.set_target(d['n'] - 0.5 * wind, d['e'], 4.0)  # close look moved the estimate: correct first
+                        return
                     wind_speed = float(os.environ.get("WIND_SPEED", "0.0"))
                     wind_n_comp = -0.5 * wind_speed if wind_speed > 0 else 0.0
                     if wind_speed > 0:
@@ -978,12 +1020,9 @@ class Drone(RosNode):
             elif self.phase == 'ASCEND':
                 alt = -self.global_p[2] if self.global_p is not None else 0.0
                 if alt > 18.0 or self.arrived(tolerance=2.0, dwell=0.1, speed=1.5):
-                    if self.packages_used >= self.packages_total:
-                        self.set_target(self.home[0], self.home[1], 25)
-                        self.phase_to('RETURN')
-                    else:
-                        self.set_target(*self.route[self.index], 25)
-                        self.phase_to('SEARCH')
+                    # Keep searching even with no kits left: every geotagged survivor scores by itself.
+                    self.set_target(*self.route[self.index], 25)
+                    self.phase_to('SEARCH')
             elif self.phase == 'RESUME':
                 if self.arrived(tolerance=2.0, dwell=0.2, speed=1.5):
                     self.set_target(*self.route[self.index], 25)

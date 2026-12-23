@@ -52,3 +52,10 @@ detections_*.txt
 .yolo/
 scratch/
 training/yolo26s.pt
+
+# Generated scenes and aerial training data
+simulation/dual/ground_runtime.png
+datasets/sim_aerial*/
+datasets/nidar_aerial*/
+datasets/visdrone_raw/
+datasets/own_flight/

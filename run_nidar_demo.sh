@@ -27,6 +27,10 @@ export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export GZ_IP=127.0.0.1
 
 echo "Validating configuration..."
+# New survivor places on every run. SURVIVOR_SEED=42 replays one layout; RANDOM_SURVIVORS=0 keeps config.json.
+if [ "${RANDOM_SURVIVORS:-1}" = "1" ]; then
+    python3 randomize_survivors.py ${SURVIVOR_SEED:+--seed "$SURVIVOR_SEED"}
+fi
 python3 build_world.py
 WIND_SPEED="${WIND_SPEED:-0.0}"
 if (( $(echo "$WIND_SPEED > 0.001" | bc -l) )); then
@@ -97,7 +101,8 @@ else
     read -r -p "" || true
 fi
 
-DETECTOR="${DETECTOR:-ssd}"
+DETECTOR="${DETECTOR:-yolo}"   # yolo = real detection; ssd = simulator answers, for layout checks only
+export NIDAR_ROOT="$PROJECT_ROOT"
 if [ "$DETECTOR" = "ssd" ]; then
     export YOLO_CONFIG_FILE="$PROJECT_ROOT/ros2_ws/src/nidar_vision/config/ssd_sim.yaml"
 else
@@ -120,10 +125,12 @@ if [ "${RUN_CONTROL_CENTRE:-0}" = "1" ]; then
 fi
 
 echo "Starting mission controller..."
+rm -f latest_run/mission-result.json   # never score an old run by mistake
 python3 mission.py &
 MISSION_PID=$!
 
 wait $MISSION_PID || true
+python3 score_mission.py || true
 [ -n "$CC_PID" ] && kill $CC_PID 2>/dev/null || true
 [ -n "$RVIZ_PID" ] && kill $RVIZ_PID 2>/dev/null || true
 kill $VISION_PID 2>/dev/null || true
