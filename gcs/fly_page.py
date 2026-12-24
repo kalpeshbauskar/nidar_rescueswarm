@@ -411,7 +411,7 @@ class FlyPage(QWidget):
         for did in (1, 2):
             vr = self.video_readers.get(did)
             if vr is not None:
-                frame, status_txt = vr.get_frame()
+                frame, status_txt, _ = vr.get_frame()
                 self.video_widgets[did].set_frame(frame, status_txt)
             else:
                 self.video_widgets[did].set_frame(None, "NO VIDEO")
