@@ -207,9 +207,16 @@ def test_service_pure_logic():
     assert not sl.check_arm_allowed(1, s2, s2, False)[0]  # prop tick missing
     now_m = time.monotonic()
     assert not sl.check_motor_test_allowed(s2, True, now_m - 301.0, 5.0, 1.0, now_m)[0]  # 5 min expired
-    assert not sl.check_motor_test_allowed(s2, True, now_m, 15.0, 1.0, now_m)[0]         # > 10%
-    assert not sl.check_motor_test_allowed(s2, True, now_m, 5.0, 3.0, now_m)[0]          # > 2 s
+    assert sl.check_motor_test_allowed(s2, True, now_m, 15.0, 1.0, now_m)[0]             # default 15% allowed
+    assert sl.check_motor_test_allowed(s2, True, now_m, 25.0, 3.0, now_m)[0]             # allowed with warning
+    assert "above normal range" in sl.check_motor_test_warning(25.0, 3.0)
+    assert sl.check_motor_test_warning(15.0, 2.0) == ""
     assert sl.check_motor_test_allowed(s2, True, now_m, 8.0, 1.5, now_m)[0]
+    # No rangefinder in sensor health & no lidar in test record
+    hlth = sl.decode_sensor_health((1 << 9), 0, 0)
+    assert all(n.lower() != "rangefinder" for n, _ in hlth), hlth
+    rec_txt = sl.format_test_record(1, {})
+    assert "lidar" not in rec_txt.lower(), rec_txt
     print("  PASS: Stage 3 pure logic", flush=True)
 
 

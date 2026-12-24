@@ -30,10 +30,18 @@ MAV_CMD_DO_SET_SERVO = 183
 MAV_CMD_COMPONENT_ARM_DISARM = 400
 MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN = 246
 
-MOTOR_TEST_MAX_THROTTLE_PCT = 10.0
-MOTOR_TEST_MAX_DURATION_S = 2.0
+MOTOR_TEST_DEFAULT_THROTTLE_PCT = 15.0
+MOTOR_TEST_NORMAL_THROTTLE_PCT = 20.0
+MOTOR_TEST_NORMAL_DURATION_S = 2.0
 PROP_TICK_EXPIRY_S = 5 * 60.0
 AUTO_DISARM_TIMEOUT_S = 30.0
+
+PARAM_NORMAL_RANGES = {
+    "WPNAV_SPEED": (100.0, 1000.0, "100-1000 cm/s (1-10 m/s)", "Too slow drains battery; too fast increases stopping distance and turn overshoot."),
+    "RTL_ALT": (800.0, 6000.0, "800-6000 cm (8-60 m)", "Below 8 m risks hitting trees/obstacles; too high may exceed FENCE_ALT_MAX."),
+    "FENCE_ALT_MAX": (20.0, 120.0, "20-120 m", "Too low triggers fence breach on takeoff; too high reduces altitude safety limit."),
+    "BATT_CAPACITY": (1000.0, 50000.0, "1000-50000 mAh", "Wrong battery capacity corrupts remaining % and low-battery failsafe timing."),
+}
 
 # Simulator / NIDAR MISSION target profile (never mixed with FIRST REAL FLIGHT backup)
 NIDAR_MISSION_PROFILE = {
@@ -80,7 +88,6 @@ SENSOR_BITS = (
     (1 << 2, "Compass"),
     (1 << 3, "Barometer"),
     (1 << 5, "GPS"),
-    (1 << 9, "Rangefinder"),
     (1 << 21, "AHRS"),
 )
 
@@ -390,11 +397,40 @@ def check_arm_allowed(did: int, self_snap: dict, peer_snap: dict,
     return True, "Ready to send bench ARM (auto-disarms after 30 s)"
 
 
+def check_motor_test_warning(throttle_pct: float, duration_s: float) -> str:
+    """Part A2: Warn (do not hard-block) when motor test exceeds normal <= 20% or <= 2 s."""
+    warns = []
+    if throttle_pct > MOTOR_TEST_NORMAL_THROTTLE_PCT:
+        warns.append(f"Throttle {throttle_pct:.1f}% is above normal range (1-{MOTOR_TEST_NORMAL_THROTTLE_PCT:.0f}%).")
+    if duration_s > MOTOR_TEST_NORMAL_DURATION_S:
+        warns.append(f"Duration {duration_s:.1f} s is above normal range (0.1-{MOTOR_TEST_NORMAL_DURATION_S:.0f} s).")
+    if not warns:
+        return ""
+    return (
+        "\n".join(warns)
+        + "\nWhat could happen: high throttle or long spin can overheat motors/ESCs, "
+          "flip or vibrate an unsecured frame, or draw sudden high current."
+    )
+
+
+def check_param_range_warning(name: str, value: float) -> str:
+    """Part A2: Warn with normal range, typed value, and what could happen when outside normal range."""
+    u = (name or "").strip().upper()
+    spec = PARAM_NORMAL_RANGES.get(u)
+    if not spec:
+        return ""
+    lo, hi, rng_txt, risk = spec
+    if lo <= float(value) <= hi:
+        return ""
+    return f"WARNING: {u} = {value:g} is outside normal range ({rng_txt}).\nWhat could happen: {risk}"
+
+
 def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
                              prop_tick_ts: float, throttle_pct: float,
                              duration_s: float, now_mono: float = None,
                              peer_snap: dict = None, mission_locked: bool = False) -> tuple:
-    """Enforce <= 10% throttle, <= 2 s, disarmed, peer disarmed, not mission_locked, prop tick <= 5 min."""
+    """Keep hard safety blocks (props off, disarmed, peer disarmed, connected, mission lock).
+    Allow any throttle (0-100%] and duration (>0) that the drone accepts."""
     now = now_mono if now_mono is not None else time.monotonic()
     if mission_locked:
         return False, "BLOCKED: Mission is locked."
@@ -408,10 +444,10 @@ def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
         return False, "Tick 'PROPELLERS ARE REMOVED' for this drone first."
     if (now - prop_tick_ts) > PROP_TICK_EXPIRY_S:
         return False, "Propeller-removed confirmation expired (> 5 min). Tick again."
-    if throttle_pct <= 0 or throttle_pct > MOTOR_TEST_MAX_THROTTLE_PCT:
-        return False, f"Throttle {throttle_pct:.0f}% exceeds 10% safety limit."
-    if duration_s <= 0 or duration_s > MOTOR_TEST_MAX_DURATION_S:
-        return False, f"Duration {duration_s:.1f} s exceeds 2 s safety limit."
+    if throttle_pct <= 0 or throttle_pct > 100.0:
+        return False, f"Throttle {throttle_pct:.0f}% must be in (0, 100]%."
+    if duration_s <= 0:
+        return False, f"Duration {duration_s:.1f} s must be > 0."
     return True, "OK"
 
 
@@ -586,10 +622,9 @@ def format_test_record(did: int, results: dict, now_wall: float = None) -> str:
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
     items = (
         ("arm_disarm", "Bench ARM / DISARM (auto-disarm 30 s)"),
-        ("motor_test", "Motor Test (<= 10%, <= 2 s, one at a time)"),
+        ("motor_test", "Motor Test (default 15%, normal <=20% <=2s)"),
         ("kit_bays", "Kit Bay Test (open/close bays 1-5)"),
         ("radio_mode", "Radio & Flight Mode Test"),
-        ("lidar", "Lidar Height Test"),
         ("camera", "Camera & Detector Test"),
         ("rc_failsafe", "RC Failsafe Check (TX off while disarmed)"),
     )

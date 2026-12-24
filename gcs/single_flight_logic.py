@@ -22,9 +22,22 @@ LINK_GOOD_MIN_S = 60.0           # 60 s continuous radio link required
 LINK_ALARM_AGE_S = 2.0           # > 2.0 s without data triggers alarm
 MIN_BATTERY_PCT = 80.0           # strictly > 80%
 MIN_SATELLITES = 10
-MIN_TAKEOFF_M = 3.0
-MAX_TAKEOFF_M = 10.0
+MIN_TAKEOFF_M = 0.5
+MAX_TAKEOFF_M = 120.0
+NORMAL_TAKEOFF_MIN_M = 3.0
+NORMAL_TAKEOFF_MAX_M = 10.0
 DEFAULT_TAKEOFF_M = 5.0
+
+
+def check_takeoff_height_warning(alt_m: float) -> str:
+    """Part A2: Warn (do not hard-block) if take-off height is outside normal 3-10 m range."""
+    if NORMAL_TAKEOFF_MIN_M <= float(alt_m) <= NORMAL_TAKEOFF_MAX_M:
+        return ""
+    return (
+        f"Take-off height {alt_m:.1f} m is outside normal range ({NORMAL_TAKEOFF_MIN_M:.0f}-{NORMAL_TAKEOFF_MAX_M:.0f} m).\n"
+        "What could happen: below 3 m risks ground effect/obstacles; above 10 m increases wind drift, "
+        "battery drain, and FENCE_ALT_MAX risk."
+    )
 
 GOOD_GPS_FIXES = ("3D FIX", "DGPS", "RTK FLOAT", "RTK FIXED")
 FAILSAFE_KEYWORDS = ("failsafe", "battery failsafe", "radio failsafe", "gcs failsafe", "ekf failsafe")
@@ -331,3 +344,157 @@ def play_alarm_sound_async(wav_path: str = ALARM_WAV_PATH) -> tuple:
         return True, f"Alarm played ({os.path.basename(cmd[0])})"
     except Exception as e:
         return False, f"Alarm failed: {e}"
+
+
+# ------------------------------------------------------------------ Part B: Small Autonomous Mission
+SMALL_MISSION_DEFAULT_ALT_M = 6.0
+SMALL_MISSION_DEFAULT_SPEED_MS = 3.0
+SMALL_MISSION_NORMAL_RADIUS_M = 30.0
+SMALL_MISSION_MIN_WPS = 1
+SMALL_MISSION_MAX_WPS = 6
+SMALL_MISSION_HOLD_S = 10.0
+
+
+def geo_dist_m(p1: tuple, p2: tuple) -> float:
+    """Distance in meters between two (lat, lon) points."""
+    lat1, lon1 = float(p1[0]), float(p1[1])
+    lat2, lon2 = float(p2[0]), float(p2[1])
+    dlat = (lat2 - lat1) * 111320.0
+    dlon = (lon2 - lon1) * 111320.0 * math.cos(math.radians(0.5 * (lat1 + lat2)))
+    return math.hypot(dlat, dlon)
+
+
+def point_in_polygon(lat: float, lon: float, poly: list) -> bool:
+    """Ray-casting point-in-polygon check for [(lat, lon), ...]."""
+    if not poly or len(poly) < 3:
+        return False
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        yi, xi = float(poly[i][0]), float(poly[i][1])
+        yj, xj = float(poly[j][0]), float(poly[j][1])
+        if ((yi > lat) != (yj > lat)) and (lon < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def validate_small_mission(
+    home_lat,
+    home_lon,
+    waypoints: list,
+    alt_m: float,
+    speed_ms: float,
+    params: dict = None,
+    fence_poly: list = None,
+    require_fence_param: bool = True,
+) -> tuple:
+    """Validate small autonomous mission (1-6 waypoints).
+    Returns (blocks: list[str], warnings: list[str])."""
+    blocks = []
+    warnings = []
+    params = params or {}
+
+    if home_lat is None or home_lon is None or (abs(float(home_lat)) < 1e-5 and abs(float(home_lon)) < 1e-5):
+        blocks.append("Valid GPS launch position required (cannot be 0,0)")
+    if not waypoints or len(waypoints) < SMALL_MISSION_MIN_WPS:
+        blocks.append(f"Click at least {SMALL_MISSION_MIN_WPS} waypoint on the map")
+    elif len(waypoints) > SMALL_MISSION_MAX_WPS:
+        blocks.append(f"At most {SMALL_MISSION_MAX_WPS} waypoints allowed (got {len(waypoints)})")
+
+    if alt_m <= 0:
+        blocks.append("Mission height must be > 0 m")
+    if speed_ms <= 0:
+        blocks.append("Mission speed must be > 0 m/s")
+
+    if require_fence_param and params.get("FENCE_ENABLE") != 1.0:
+        blocks.append("Fence is not enabled (FENCE_ENABLE != 1)")
+
+    fence_alt = params.get("FENCE_ALT_MAX")
+    if fence_alt is not None and float(fence_alt) > 0:
+        if float(alt_m) > float(fence_alt) - 2.0:
+            blocks.append(
+                f"Height {alt_m:.1f} m must be at least 2 m below FENCE_ALT_MAX ({float(fence_alt):.1f} m)"
+            )
+
+    # Check circle fence if enabled (bit 1 = 2)
+    ftype = int(params.get("FENCE_TYPE") or 0)
+    frad = float(params.get("FENCE_RADIUS") or 0.0)
+    if (ftype & 2) and frad > 0 and home_lat is not None and home_lon is not None:
+        for i, wp in enumerate(waypoints or (), 1):
+            d = geo_dist_m((home_lat, home_lon), wp)
+            if d > frad:
+                blocks.append(f"Waypoint {i} ({d:.1f} m) is outside FENCE_RADIUS ({frad:.0f} m)")
+
+    # Check polygon fence if stored on drone (bit 2 = 4)
+    if fence_poly and len(fence_poly) >= 3:
+        if home_lat is not None and home_lon is not None and not point_in_polygon(float(home_lat), float(home_lon), fence_poly):
+            blocks.append("Launch position is outside the drone's polygon fence")
+        for i, wp in enumerate(waypoints or (), 1):
+            if not point_in_polygon(float(wp[0]), float(wp[1]), fence_poly):
+                blocks.append(f"Waypoint {i} is outside the drone's polygon fence")
+    elif (ftype & 4) and require_fence_param:
+        blocks.append("Polygon fence enabled (FENCE_TYPE bit 2) but no fence vertices loaded from drone")
+
+    # Part A2: soft warnings (outside normal range -> confirm, do not hard-block)
+    if alt_m < 3.0 or alt_m > 10.0:
+        warnings.append(
+            f"Height {alt_m:.1f} m is outside normal range (3-10 m). "
+            "What could happen: too low risks ground obstacles; too high increases wind drift and battery draw."
+        )
+    if speed_ms < 1.0 or speed_ms > 6.0:
+        warnings.append(
+            f"Speed {speed_ms:.1f} m/s is outside normal range (1-6 m/s). "
+            "What could happen: fast speed increases overshoot in small areas."
+        )
+    if home_lat is not None and home_lon is not None:
+        for i, wp in enumerate(waypoints or (), 1):
+            d = geo_dist_m((home_lat, home_lon), wp)
+            if d > SMALL_MISSION_NORMAL_RADIUS_M:
+                warnings.append(
+                    f"Waypoint {i} is {d:.1f} m from launch (normal <= {SMALL_MISSION_NORMAL_RADIUS_M:.0f} m). "
+                    "What could happen: farther flights reduce visual line-of-sight and reserve battery."
+                )
+
+    return blocks, warnings
+
+
+def build_small_mission_items(home_lat: float, home_lon: float, waypoints: list,
+                              alt_m: float, speed_ms: float) -> list:
+    """Build MAVLink mission tuples (frame, cmd, p, lat, lon, alt) for SharedDroneHub.upload_small_mission."""
+    items = [
+        # Seq 0: Home
+        (0, 16, [0.0, 0.0, 0.0, 0.0], float(home_lat), float(home_lon), 0.0),
+        # Seq 1: NAV_TAKEOFF
+        (3, 22, [0.0, 0.0, 0.0, 0.0], float(home_lat), float(home_lon), float(alt_m)),
+        # Seq 2: DO_CHANGE_SPEED (p1=0 airspeed/default, p2=speed_ms, p3=-1 throttle unchanged)
+        (2, 178, [0.0, float(speed_ms), -1.0, 0.0], 0.0, 0.0, 0.0),
+    ]
+    for lat, lon in waypoints:
+        items.append((3, 16, [0.0, 0.0, 0.0, 0.0], float(lat), float(lon), float(alt_m)))
+    # Final: NAV_LAND at launch point
+    items.append((3, 21, [0.0, 0.0, 0.0, 0.0], float(home_lat), float(home_lon), 0.0))
+    return items
+
+
+def describe_gcs_link_loss_behavior(params: dict) -> str:
+    """Part B4: Plain-English description of what the drone does on GCS link loss with its present settings."""
+    if not params:
+        return "GCS link loss behavior: parameters not loaded yet."
+    fs_en = int(round(float(params.get("FS_GCS_ENABLE") or 0)))
+    fs_opt = int(round(float(params.get("FS_OPTIONS") or 0)))
+    rtl_m = float(params.get("RTL_ALT") or 1500.0) / 100.0
+    if fs_en == 0:
+        return "LINK LOST ACTION (FS_GCS_ENABLE=0): GCS failsafe OFF — drone keeps hovering in GUIDED or continuing AUTO."
+    act_map = {
+        1: f"RTL at {rtl_m:.1f} m",
+        3: f"SmartRTL or RTL at {rtl_m:.1f} m",
+        4: "SmartRTL or LAND",
+        5: "LAND immediately",
+        6: f"AUTO DO_LAND_START or RTL at {rtl_m:.1f} m",
+    }
+    act = act_map.get(fs_en, f"mode action {fs_en}")
+    auto_txt = "AUTO continues mission (FS_OPTIONS bit 1=2)" if (fs_opt & 2) else f"AUTO triggers {act}"
+    land_txt = " | LAND continues (bit 3=8)" if (fs_opt & 8) else ""
+    return f"LINK LOST ACTION (FS_GCS_ENABLE={fs_en}, FS_OPTIONS={fs_opt}): In GUIDED -> {act}. In {auto_txt}.{land_txt}"

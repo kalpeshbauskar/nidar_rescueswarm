@@ -90,14 +90,45 @@ NOMINAL_ENDURANCE_MIN = 30.0      # Tattu 22Ah 6S pack ~30 min nominal endurance
 ANGLE_STEP_DEG = 5
 NUM_SPLIT_POSITIONS = 21          # >= 20 dividing line positions
 
-LIMITS = {
+NORMAL_LIMITS = {
     "alt1": (10.0, 100.0),
     "alt2": (10.0, 100.0),
     "speed": (1.0, 12.0),
     "overlap": (0.0, 60.0),
     "hfov": (20.0, 120.0),
-    "margin": (3.0, 30.0),        # "Distance from fence" (3 m requires RTK confirmed)
+    "margin": (3.0, 30.0),
 }
+
+# Spinbox bounds allow any reasonable value the drone accepts; outside NORMAL_LIMITS shows a warning + confirm.
+LIMITS = {
+    "alt1": (2.0, 200.0),
+    "alt2": (2.0, 200.0),
+    "speed": (0.5, 25.0),
+    "overlap": (0.0, 90.0),
+    "hfov": (10.0, 160.0),
+    "margin": (3.0, 50.0),        # hard minimum 3 m (5 m without RTK) stays enforced
+}
+
+
+def check_plan_settings_warnings(settings: "PlanSettings") -> list:
+    """Part A2: Return warnings with normal range, typed value, and what could happen."""
+    checks = (
+        ("D1 height", settings.alt1, NORMAL_LIMITS["alt1"], "m",
+         "Too low risks obstacles/narrow swath; too high reduces detection resolution or nears fence ceiling."),
+        ("D2 height", settings.alt2, NORMAL_LIMITS["alt2"], "m",
+         "Too low risks obstacles or narrowing separation; too high risks exceeding FENCE_ALT_MAX."),
+        ("Speed", settings.speed, NORMAL_LIMITS["speed"], "m/s",
+         "Too slow drains battery; too fast causes motion blur, missed survivors, and wider turns."),
+        ("Overlap", settings.overlap, NORMAL_LIMITS["overlap"], "%",
+         "Low overlap risks gaps between lanes; excessive overlap adds lanes and flight time."),
+        ("Camera HFOV", settings.hfov, NORMAL_LIMITS["hfov"], "deg",
+         "Wrong HFOV corrupts lane spacing and mine() swath width on board."),
+    )
+    warns = []
+    for label, val, (lo, hi), unit, risk in checks:
+        if val < lo or val > hi:
+            warns.append(f"{label}: typed {val:g} {unit} (normal {lo:g}-{hi:g} {unit}). {risk}")
+    return warns
 
 
 @dataclass

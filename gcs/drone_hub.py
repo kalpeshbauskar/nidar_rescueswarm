@@ -441,6 +441,7 @@ class SharedDroneHub:
     def _run_drone(self, did: int, gen: int):
         from pymavlink import mavutil
 
+        from pymavlink import mavutil
         M = mavutil.mavlink
         drone = self.drones[did]
         cst = self.check_states[did]
@@ -1608,6 +1609,7 @@ class SharedDroneHub:
         if not is_local_127_endpoint(self.ports.get(did, "")):
             return False, "BLOCKED: Plan upload to real drone is disabled in Stage 1 (watch & ABORT only)."
 
+        from pymavlink import mavutil
         M = mavutil.mavlink
         try:
             route, fence = up.rows(plan)
@@ -1741,6 +1743,58 @@ class SharedDroneHub:
                             f"Checking {label} {n + 1}/{len(items)}")
         with self.send_locks[did]:
             conn.mav.mission_ack_send(did, 1, 0, kind)
+
+    def upload_small_mission(self, did: int, items: list, progress_cb=None) -> tuple:
+        """Upload & read-back verify a single-drone small mission [(frame, cmd, p, lat, lon, alt), ...]."""
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok():
+            return False, f"FAILED: Drone {did} not connected."
+        with self.drones[did].lock:
+            if self.drones[did].armed:
+                return False, f"FAILED: Drone {did} is armed. Disarm first."
+        from pymavlink import mavutil
+        M = mavutil.mavlink
+        try:
+            self._upload_kind(conn, did, items, 0, progress_cb, 0, 50, M, 20.0)
+            self._verify_kind(conn, did, items, 0, progress_cb, 50, 50, 20.0)
+            return True, f"OK: {len(items) - 1} mission items uploaded & verified"
+        except Exception as e:
+            return False, f"FAILED: {e}"
+
+    def fetch_drone_fence(self, did: int, timeout: float = 4.0) -> list:
+        """Read stored polygon fence vertices [(lat, lon), ...] from the drone (mission_type=1)."""
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok():
+            return []
+        with self._mission_cond[did]:
+            for q in self._mission_boxes[did].values():
+                q.clear()
+        with self.send_locks[did]:
+            conn.mav.mission_request_list_send(did, 1, 1)
+        c = self._wait_mission_msg(
+            did, ("MISSION_COUNT",), timeout,
+            lambda m: getattr(m, "mission_type", -1) == 1,
+        )
+        if c is None or c.count <= 0:
+            return []
+        pts = []
+        for n in range(int(c.count)):
+            got = None
+            for _ in range(3):
+                with self.send_locks[did]:
+                    conn.mav.mission_request_int_send(did, 1, n, 1)
+                got = self._wait_mission_msg(
+                    did, ("MISSION_ITEM_INT",), 1.0,
+                    lambda m, seq=n: m.mission_type == 1 and m.seq == seq,
+                )
+                if got is not None:
+                    break
+            if got is not None and got.command in (5001, 5003):  # FENCE_POLYGON_VERTEX_INCLUSION / RETURN
+                if got.command == 5001:
+                    pts.append((got.x / 1e7, got.y / 1e7))
+        with self.send_locks[did]:
+            conn.mav.mission_ack_send(did, 1, 0, 1)
+        return pts
 
     # ------------------------------------------------------------------ Abort (always works + cancels launch)
     def trigger_abort_rtl(self):

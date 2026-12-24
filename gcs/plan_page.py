@@ -923,6 +923,18 @@ class PlanPage(QWidget):
             self.lbl_routes.setText("ERROR: Load a valid area and set launch point inside it first.")
             self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
             return
+        settings = self.current_settings()
+        swarns = logic.check_plan_settings_warnings(settings)
+        if swarns:
+            ans = QMessageBox.warning(
+                self, "Settings Outside Normal Range",
+                "The following typed values are outside the normal range:\n\n"
+                + "\n".join(f"- {w}" for w in swarns)
+                + "\n\nUse these values anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
         self._making = True
         self.btn_make.setEnabled(False)
         self.lbl_routes.setText("Optimizing lane angle (every 5°) and split...")

@@ -22,6 +22,7 @@ import control_centre as cc
 from gcs import logic
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
+from nidar_ardupilot import nidar_core as nc
 from gcs.connect_page import DroneConnectCard
 from gcs.drone_hub import SharedDroneHub
 from gcs.service_page import ServicePage
@@ -398,6 +399,77 @@ def test_fake_drone_flows_and_screenshots():
         d_pilot.stop()
 
 
+def test_route_checksum_1000_routes_and_11cm():
+    import random
+    rng = random.Random(42)
+    false_alarms = 0
+    missed_11cm = 0
+    for _ in range(1000):
+        n = rng.randint(5, 60)
+        alt_m = round(rng.uniform(20.0, 45.0), 1)
+        wps = [
+            (-35.3625 + rng.uniform(-0.005, 0.005), 149.1652 + rng.uniform(-0.005, 0.005))
+            for _ in range(n)
+        ]
+        app_csum = nc.plan_checksum(wps, alt_m)
+        # Simulate Pixhawk MISSION_ITEM_INT int32 (1e7) storage & readback
+        rb_wps = [(round(la * 1e7) / 1e7, round(lo * 1e7) / 1e7) for la, lo in wps]
+        rb_csum = nc.plan_checksum(rb_wps, alt_m)
+        if rb_csum != app_csum:
+            false_alarms += 1
+        # Shift one random waypoint by 11 cm north
+        idx = rng.randrange(n)
+        shifted = list(rb_wps)
+        la, lo = shifted[idx]
+        shifted[idx] = (la + 0.11 / 111320.0, lo)
+        if nc.plan_checksum(shifted, alt_m) == app_csum:
+            missed_11cm += 1
+    assert false_alarms == 0, f"Checksum false alarms: {false_alarms}/1000"
+    assert missed_11cm == 0, f"11 cm shifts missed: {missed_11cm}/1000"
+    print("PASS test_route_checksum_1000_routes_and_11cm (0/1000 false alarms, 1000/1000 11cm noticed)", flush=True)
+
+
+def test_small_mission_and_part_a_limits():
+    # Part A2: takeoff height & planner warnings
+    assert sfl.check_takeoff_height_warning(5.0) == ""
+    assert "outside normal range" in sfl.check_takeoff_height_warning(15.0)
+    assert "outside normal range" in sl.check_param_range_warning("RTL_ALT", 500.0)
+    assert sl.check_param_range_warning("RTL_ALT", 1500.0) == ""
+    ps_bad = logic.PlanSettings(alt1=150.0, alt2=32.0, speed=18.0, overlap=20.0, hfov=53.0)
+    assert len(logic.check_plan_settings_warnings(ps_bad)) == 2
+
+    # Part B: Small mission validation
+    home = (-35.3625433, 149.1652370)
+    fence = [
+        (-35.3629, 149.1648), (-35.3629, 149.1657),
+        (-35.3621, 149.1657), (-35.3621, 149.1648),
+    ]
+    params_ok = {"FENCE_ENABLE": 1.0, "FENCE_TYPE": 5.0, "FENCE_ALT_MAX": 30.0, "FS_GCS_ENABLE": 1.0, "FS_OPTIONS": 18.0, "RTL_ALT": 1500.0}
+    wp_in = [(-35.36245, 149.16525), (-35.36240, 149.16535)]
+    blocks, warns = sfl.validate_small_mission(home[0], home[1], wp_in, 6.0, 3.0, params_ok, fence_poly=fence)
+    assert blocks == [] and warns == [], (blocks, warns)
+    # > 30 m inside fence -> soft warning only
+    b_far, w_far = sfl.validate_small_mission(home[0], home[1], [(-35.3623, 149.1654)], 6.0, 3.0, params_ok, fence_poly=fence)
+    assert b_far == [] and len(w_far) == 1, (b_far, w_far)
+
+    # Blocks: height > FENCE_ALT_MAX - 2, outside fence, 0 wps, 7 wps
+    b_alt, _ = sfl.validate_small_mission(home[0], home[1], wp_in, 29.0, 3.0, params_ok, fence_poly=fence)
+    assert any("FENCE_ALT_MAX" in b for b in b_alt), b_alt
+    b_out, _ = sfl.validate_small_mission(home[0], home[1], [(-35.3600, 149.1652)], 6.0, 3.0, params_ok, fence_poly=fence)
+    assert any("polygon fence" in b for b in b_out), b_out
+    b_0, _ = sfl.validate_small_mission(home[0], home[1], [], 6.0, 3.0, params_ok, fence_poly=fence)
+    assert b_0
+    b_7, _ = sfl.validate_small_mission(home[0], home[1], wp_in * 4, 6.0, 3.0, params_ok, fence_poly=fence)
+    assert any("At most 6" in b for b in b_7), b_7
+
+    # Link loss behavior text
+    t_cont = sfl.describe_gcs_link_loss_behavior({"FS_GCS_ENABLE": 1, "FS_OPTIONS": 18, "RTL_ALT": 1500})
+    assert "AUTO continues" in t_cont and "15.0 m" in t_cont, t_cont
+    t_rtl = sfl.describe_gcs_link_loss_behavior({"FS_GCS_ENABLE": 1, "FS_OPTIONS": 16, "RTL_ALT": 2000})
+    assert "AUTO triggers RTL" in t_rtl and "20.0 m" in t_rtl, t_rtl
+    print("PASS test_small_mission_and_part_a_limits", flush=True)
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     test_usb_vs_hm30_detection()
@@ -405,6 +477,8 @@ def main():
     test_confirmation_resets_and_control_classification()
     test_sound_and_auto_disarm_isolation()
     test_warning_rate_limit_and_log_rotation()
+    test_route_checksum_1000_routes_and_11cm()
+    test_small_mission_and_part_a_limits()
     test_fake_drone_flows_and_screenshots()
     print("ALL SINGLE FLIGHT UNIT & FAKE DRONE TESTS PASSED", flush=True)
 

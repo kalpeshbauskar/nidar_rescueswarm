@@ -23,9 +23,10 @@ from pymavlink import mavutil
 
 import control_centre as cc
 from gcs.drone_hub import SharedDroneHub
+from gcs import single_flight_logic as sfl
 from gcs.single_flight_page import SingleFlightPage
 
-MAX_TOTAL_S = 150.0
+MAX_TOTAL_S = 180.0
 
 
 def _kill_proc_group(proc):
@@ -45,6 +46,8 @@ def _kill_proc_group(proc):
 
 def main():
     t_suite_start = time.monotonic()
+    signal.signal(signal.SIGALRM, lambda _s, _f: (_ for _ in ()).throw(TimeoutError("Hard SIGALRM 180s")))
+    signal.alarm(int(MAX_TOTAL_S))
 
     def check_deadline(step_name: str):
         if (time.monotonic() - t_suite_start) > MAX_TOTAL_S:
@@ -72,6 +75,7 @@ def main():
         cwd="/home/aastha/ardupilot/ArduCopter",
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env={k: v for k, v in os.environ.items() if k != "DISPLAY"},
         preexec_fn=os.setsid,
     )
     hub = None
@@ -198,6 +202,54 @@ def main():
             app.processEvents()
             time.sleep(0.2)
         print("PASS CYCLE 4: pilot mode takeover -> PILOT HAS CONTROL", flush=True)
+
+        # 5. Small Autonomous Mission: USE DRONE GPS -> 2 WPs -> UPLOAD & VERIFY -> START (GUIDED -> 10s hold -> AUTO)
+        #    + link loss in AUTO (FS_OPTIONS=18 keeps AUTO) + pilot takeover
+        page._on_sm_use_gps()
+        home = page._sm_home[1]
+        assert home is not None
+        page._sm_wps[1] = [
+            (home[0] + 15.0 / 111320.0, home[1]),
+            (home[0] + 15.0 / 111320.0, home[1] + 15.0 / (111320.0 * 0.815)),
+        ]
+        items = sfl.build_small_mission_items(home[0], home[1], page._sm_wps[1], 6.0, 3.0)
+        u_ok, u_msg = hub.upload_small_mission(1, items)
+        assert u_ok, u_msg
+        page._sm_verified[1] = True
+        print(f"PASS CYCLE 5 UPLOAD & VERIFY: {u_msg}", flush=True)
+
+        page._sm_cancel[1].clear()
+        page._run_small_mission_seq(1, 6.0)
+        app.processEvents()
+        tel = hub.drones[1].snapshot()
+        assert tel["armed"] and tel["mode"] == "AUTO", tel
+        print(f"PASS CYCLE 5 START -> AUTO (alt={tel['rel_alt_m']:.1f}m)", flush=True)
+
+        # Link loss in AUTO -> FS_OPTIONS=18 continues AUTO
+        hub.connect_drone(1, "tcp:127.0.0.1:5999")
+        time.sleep(6.0)
+        hub.connect_drone(1, "tcp:127.0.0.1:5800")
+        while not hub.get_conn_snapshot(1).get("link_ok"):
+            check_deadline("cycle5_reconnect")
+            app.processEvents()
+            time.sleep(0.1)
+        assert hub.drones[1].snapshot()["mode"] == "AUTO"
+        print("PASS CYCLE 5 LINK LOSS IN AUTO: FS_OPTIONS=18 continued AUTO", flush=True)
+
+        # Pilot takeover in AUTO -> PILOT HAS CONTROL
+        hub.send_command_long_ack(1, 176, p1=1, p2=5.0, timeout=2.0)  # LOITER
+        t_m2 = time.monotonic()
+        while time.monotonic() - t_m2 < 3.0 and hub.drones[1].snapshot().get("mode") != "LOITER":
+            check_deadline("cycle5_pilot")
+            app.processEvents()
+            time.sleep(0.1)
+        assert page._control_state_for(1) == "PILOT HAS CONTROL"
+        hub.send_command_long_ack(1, 176, p1=1, p2=9.0, timeout=2.0)  # LAND
+        while hub.drones[1].snapshot().get("armed"):
+            check_deadline("cycle5_land")
+            app.processEvents()
+            time.sleep(0.2)
+        print("PASS CYCLE 5 PILOT TAKEOVER IN SMALL MISSION", flush=True)
         print("ALL REAL SITL SINGLE FLIGHT CYCLES PASSED", flush=True)
     finally:
         if page is not None:

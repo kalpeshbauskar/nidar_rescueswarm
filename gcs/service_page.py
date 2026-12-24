@@ -238,7 +238,7 @@ class ServicePage(QWidget):
         l_pre.addWidget(self.lbl_prearm)
         grid.addWidget(c_pre, 0, 0, 1, 2)
 
-        c_hlth, l_hlth = _card("SENSORS, BATTERY, VIBRATION & RANGEFINDER")
+        c_hlth, l_hlth = _card("SENSORS, BATTERY & VIBRATION")
         self.lbl_sensors = QLabel("--")
         self.lbl_sensors.setWordWrap(True)
         self.lbl_sensors.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
@@ -471,8 +471,8 @@ class ServicePage(QWidget):
 
         m_row = QHBoxLayout()
         self.sp_motor_idx = QSpinBox(); self.sp_motor_idx.setRange(1, 8); self.sp_motor_idx.setPrefix("M")
-        self.sp_motor_thr = QDoubleSpinBox(); self.sp_motor_thr.setRange(1.0, 10.0); self.sp_motor_thr.setValue(6.0); self.sp_motor_thr.setSuffix(" %")
-        self.sp_motor_dur = QDoubleSpinBox(); self.sp_motor_dur.setRange(0.5, 2.0); self.sp_motor_dur.setValue(1.5); self.sp_motor_dur.setSuffix(" s")
+        self.sp_motor_thr = QDoubleSpinBox(); self.sp_motor_thr.setRange(1.0, 100.0); self.sp_motor_thr.setValue(15.0); self.sp_motor_thr.setSuffix(" %")
+        self.sp_motor_dur = QDoubleSpinBox(); self.sp_motor_dur.setRange(0.1, 30.0); self.sp_motor_dur.setValue(1.5); self.sp_motor_dur.setSuffix(" s")
         self.btn_motor_test = QPushButton("RUN MOTOR TEST")
         self.btn_motor_test.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
         self.btn_motor_test.clicked.connect(self._on_motor_test)
@@ -481,8 +481,8 @@ class ServicePage(QWidget):
         l_arm.addLayout(m_row)
         grid.addWidget(c_arm, 0, 0)
 
-        # Kit Bay & Lidar & RC Failsafe
-        c_kit, l_kit = _card("KIT BAY, LIDAR & RC FAILSAFE TESTS")
+        # Kit Bay & RC Failsafe (Lidar removed)
+        c_kit, l_kit = _card("KIT BAY & RC FAILSAFE TESTS")
         k_row = QHBoxLayout()
         self.sp_bay = QSpinBox(); self.sp_bay.setRange(1, 5); self.sp_bay.setPrefix("Bay ")
         self.btn_bay_open = QPushButton("OPEN BAY")
@@ -492,14 +492,6 @@ class ServicePage(QWidget):
         for x in (self.sp_bay, self.btn_bay_open, self.btn_bay_close):
             k_row.addWidget(x)
         l_kit.addLayout(k_row)
-
-        ld_row = QHBoxLayout()
-        self.ed_lidar_ref = QLineEdit(); self.ed_lidar_ref.setPlaceholderText("Measured height (m)")
-        self.btn_lidar_cmp = QPushButton("COMPARE LIDAR")
-        self.btn_lidar_cmp.clicked.connect(self._on_lidar_compare)
-        self.lbl_lidar_live = QLabel("Lidar: --")
-        ld_row.addWidget(self.ed_lidar_ref); ld_row.addWidget(self.btn_lidar_cmp); ld_row.addWidget(self.lbl_lidar_live)
-        l_kit.addLayout(ld_row)
 
         fs_row = QHBoxLayout()
         self.btn_rc_fs = QPushButton("CHECK RC FAILSAFE")
@@ -694,11 +686,19 @@ class ServicePage(QWidget):
         )
         if not ok:
             return
-        ans = QMessageBox.question(
-            self, f"Confirm Write — {self._drone_name()}",
+        warn_rng = sl.check_param_range_warning(name, val)
+        prompt_txt = (
             f"Write {name} on {self._drone_name()}?\n\n"
             f"Old: {old_v:g} ({sl.format_param_human(name, old_v)})\n"
-            f"New: {val:g} ({sl.format_param_human(name, val)})",
+            f"New: {val:g} ({sl.format_param_human(name, val)})"
+        )
+        if warn_rng:
+            prompt_txt += f"\n\n{warn_rng}"
+        ans = QMessageBox.warning(
+            self, f"Confirm Write — {self._drone_name()}",
+            prompt_txt,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No if warn_rng else QMessageBox.Yes,
         )
         if ans != QMessageBox.Yes:
             return
@@ -936,8 +936,16 @@ class ServicePage(QWidget):
             QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", msg)
             return
         m_idx = self.sp_motor_idx.value()
-        ans = QMessageBox.question(self, f"Confirm Motor Test — {self._drone_name(did)}",
-                                   f"Spin Motor {m_idx} on {self._drone_name(did)} at {thr:.0f}% for {dur:.1f} s?")
+        warn_txt = sl.check_motor_test_warning(thr, dur)
+        prompt = f"Spin Motor {m_idx} on {self._drone_name(did)} at {thr:.0f}% for {dur:.1f} s?"
+        if warn_txt:
+            prompt = f"WARNING — OUTSIDE NORMAL MOTOR TEST RANGE:\n{warn_txt}\n\n{prompt}"
+            ans = QMessageBox.warning(
+                self, f"Confirm Motor Test — {self._drone_name(did)}",
+                prompt, QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+        else:
+            ans = QMessageBox.question(self, f"Confirm Motor Test — {self._drone_name(did)}", prompt)
         if ans != QMessageBox.Yes:
             return
         # Item 1 & 8: Re-read tick & safety checks AFTER confirmation box closes
@@ -1017,20 +1025,6 @@ class ServicePage(QWidget):
         passed, verdict = sl.confirm_kit_bay_observation(expected_bay, moved)
         self._test_records[did]["kit_bays"] = verdict
         self._set_reply(f"[{self._drone_name(did)}] Kit bay: {verdict}", "#34d399" if passed else "#f87171")
-
-    def _on_lidar_compare(self):
-        did = self.selected_did
-        rf = self.hub.service_snapshot(did).get("rangefinder_m")
-        if rf is None:
-            return self._set_reply(f"{self._drone_name(did)}: No rangefinder data.", "#fbbf24")
-        try:
-            ref = float(self.ed_lidar_ref.text().strip())
-        except ValueError:
-            return self._set_reply("Enter measured height (m).", "#fbbf24")
-        err = abs(rf - ref)
-        ok = err <= 0.25
-        self._test_records[did]["lidar"] = "PASS" if ok else f"FAIL (diff {err:.2f}m)"
-        self._set_reply(f"{self._drone_name(did)} Lidar: {rf:.2f} m vs {ref:.2f} m (diff {err:.2f} m)", "#34d399" if ok else "#f87171")
 
     def _on_rc_failsafe_check(self):
         did = self.selected_did
@@ -1241,14 +1235,12 @@ class ServicePage(QWidget):
         hlth_s = ", ".join(f"{n}:{st}" for n, st in hlth)
         vib = snap["vibration"]
         vib_s = f"X={vib[0]:.1f} Y={vib[1]:.1f} Z={vib[2]:.1f} (clip {vib[3]}/{vib[4]}/{vib[5]})" if vib else "--"
-        rf_s = f"{snap['rangefinder_m']:.2f} m" if snap["rangefinder_m"] is not None else "--"
         batt_s = f"{tel.get('battery_v') or 0:.2f} V, {tel.get('battery_a') or 0:.1f} A, {tel.get('battery_pct') or '--'}%"
         fw_s = snap["conn"].get("firmware_version") or "--"
         self.lbl_sensors.setText(
             f"Firmware:    {fw_s}\n"
             f"GPS / Sats:  {tel.get('gps_fix') or '--'} ({tel.get('satellites') or '--'} sats)\n"
             f"Battery:     {batt_s}\n"
-            f"Rangefinder: {rf_s}\n"
             f"Vibration:   {vib_s}\n"
             f"Sensors:     {hlth_s}"
         )
@@ -1274,7 +1266,6 @@ class ServicePage(QWidget):
             f"{'ARMED' if tel.get('armed') else 'DISARMED'} | Mode: {tel.get('mode') or '--'} | "
             f"Out: {servos[:4] if servos else '--'}"
         )
-        self.lbl_lidar_live.setText(f"Lidar: {rf_s}")
 
         # Camera Test live preview
         vr = self.video_readers.get(did)
