@@ -207,12 +207,22 @@ def order_targets(start, targets):
     return out
 
 
-def pad_landing_items(frame, wait_pt_ll, pad_ll, fly_alt, hold_s):
+def pad_landing_items(frame, wait_pt_ll, pad_ll, fly_alt, hold_s, use_rtl_on_timeout=False):
     """Safe one-at-a-time normal landing: hold at wait_pt (>=25 m from pads) at
-    travel height for hold_s seconds, then fly over own pad and LAND.
-    If PAD_CLEAR arrives early, jump to the over-pad waypoint."""
+    travel height for hold_s seconds.
+      - D1 (use_rtl_on_timeout=False): [WAIT(hold_s), PAD_OVER, LAND]
+      - D2 (use_rtl_on_timeout=True):  [WAIT(hold_s), RTL(->rally), PAD_OVER, LAND]
+    D2 NEVER lands on the pad without PAD_CLEAR (which jumps straight to PAD_OVER).
+    Returns (items, pad_over_offset_from_start)."""
     wlat, wlon = wait_pt_ll
     plat, plon = pad_ll
+    if use_rtl_on_timeout:
+        return [
+            item(WAYPOINT, wlat, wlon, fly_alt, p1=hold_s),
+            item(RTL),
+            item(WAYPOINT, plat, plon, fly_alt, p1=1),
+            item(LAND, plat, plon, 0),
+        ]
     return [
         item(WAYPOINT, wlat, wlon, fly_alt, p1=hold_s),
         item(WAYPOINT, plat, plon, fly_alt, p1=1),

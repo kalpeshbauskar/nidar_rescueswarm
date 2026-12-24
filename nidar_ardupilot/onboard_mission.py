@@ -17,6 +17,7 @@ import csv
 import json
 import math
 import os
+import random
 import threading
 import time
 
@@ -33,7 +34,16 @@ CMD_RELEASE_SURV = M.MAV_CMD_USER_2       # 31011: reserved for Stage 2
 CMD_PAD_CLEAR = M.MAV_CMD_USER_3          # 31012: grant normal-mission pad landing
 DEFAULT_GCS_SYSID = 254
 PAD_WAIT_DIST_M = 28.0                    # >= 25 m from pads while waiting to land
-PAD_WAIT_DEFAULT_S = {1: 30, 2: 120}      # failsafe hold if no PAD_CLEAR arrives
+# Both drones hold 120 s (> D2's ~58 s full landing time from wait point incl. wind margin)
+# D2's timeout hits RTL -> its OWN ABORT rally point (never lands on pad without PAD_CLEAR)
+PAD_WAIT_DEFAULT_S = {1: 120, 2: 120}
+_B36 = '0123456789abcdefghijklmnopqrstuvwxyz'
+
+
+def _new_session_code():
+    """Short 2-char random base36 session ID (1296 values) so restarts aren't ignored as old."""
+    n = random.SystemRandom().randint(0, 36 * 36 - 1)
+    return _B36[n // 36] + _B36[n % 36]
 
 
 class Onboard:
@@ -69,6 +79,7 @@ class Onboard:
         self.last_elapsed = 0
         # G8: never send anything until autopilot HEARTBEAT reveals our real sysid
         self.sysid_known = False
+        self.session_code = _new_session_code()
         self.flight_num = 0
         self.gcs_sysid = getattr(a, 'gcs_sysid', DEFAULT_GCS_SYSID)
         # Pad wait / normal-mission LAND sequence tracking (Item 2)
@@ -484,23 +495,28 @@ class Onboard:
         last_ne = ((self.targets[-1]['n'], self.targets[-1]['e'])
                    if self.targets else self.plan['frame'].ne(*self.gps[-1][1:3]))
         wait_ll = self._compute_pad_wait_point(last_ne)
+        is_d2 = (self.m.target_system == 2)
         hold_s = PAD_WAIT_DEFAULT_S.get(self.m.target_system, 120)
         land_tail = pad_landing_items(self.plan['frame'], wait_ll, self.home,
-                                      self.plan['alt'], hold_s)
+                                      self.plan['alt'], hold_s,
+                                      use_rtl_on_timeout=is_d2)
         if self.targets:
             self.items = delivery_items(self.plan['frame'], self.targets, self.plan['alt'],
                                         self.a.drop_alt, self.a.speed, self.a.first_servo,
                                         self.a.open, landing_tail=land_tail)
         else:
-            # No own survivors: still use safe pad wait -> LAND (never RTL onto peer's pad)
+            # No own survivors: still use safe pad wait -> (D2: RTL rally | D1: LAND pad)
             self.items = list(land_tail)
         # LAND stands between "return home" and the deliveries. Without it, a drone
         # that never got the jump would land and stay armed, because ArduCopter
         # goes on to the next item. LAND makes it stop the motors.
         whole = self.search_items() + [item(LAND)]
         self.first, self.used = len(whole), 0
-        self.pad_wait_seq = self.first + len(self.items) - 3
-        self.pad_land_seq = self.first + len(self.items) - 2
+        tail_start = self.first + len(self.items) - len(land_tail)
+        self.pad_wait_seq = tail_start
+        # D1: [WAIT, PAD_OVER, LAND] -> PAD_OVER at +1
+        # D2: [WAIT, RTL(->rally), PAD_OVER, LAND] -> PAD_OVER at +2
+        self.pad_land_seq = tail_start + (2 if is_d2 else 1)
         self.pad_cleared = False
         whole += self.items
         self.dirty = True
@@ -561,15 +577,17 @@ class Onboard:
             st = 'LANDED' if (not self.armed and self.ever_landed) else self.state
             sec = int(now - self.took_off_at) if self.took_off_at else self.last_elapsed
             fps = self._cam_fps()
-            # Keep <= 50 chars including 'NIDAR ' prefix
-            self._send_nidar_raw(f'ST {st} f{self.flight_num} t={sec} s={len(snap)} k={self.used} fps={fps:.1f}')
+            # Keep <= 50 chars including 'NIDAR ' prefix (e.g. r7k-12)
+            self._send_nidar_raw(
+                f'ST {st} r{self.session_code}-{self.flight_num} t={sec} s={len(snap)} k={self.used} fps={fps:.1f}'
+            )
         if snap and self.flight_num > 0 and now - self.last_surv_tx >= 1.0:
             self.last_surv_tx = now
             idx = self.surv_tx_idx % len(snap)
             self.surv_tx_idx = idx + 1
             sid, lat, lon, st = snap[idx]
-            # Keep <= 50 chars including 'NIDAR ' prefix
-            self._send_nidar_raw(f'SR {sid} f{self.flight_num} {lat:.6f} {lon:.6f} {st}')
+            # Keep <= 50 chars including 'NIDAR ' prefix (e.g. r7k-12)
+            self._send_nidar_raw(f'SR {sid} r{self.session_code}-{self.flight_num} {lat:.6f} {lon:.6f} {st}')
 
     def step(self):
         self.pump(0.05)
@@ -618,7 +636,7 @@ class Onboard:
             if self.plan is not None:
                 self.tracker = SurvivorTracker(self.a.merge, self.a.min_hits)
             self.state = 'SEARCH'
-            self.say(f'search started f{self.flight_num}')
+            self.say(f'search started r{self.session_code}-{self.flight_num}')
         if self.state == 'DELIVER':
             done = sum(1 for i in self.items[:max(0, self.seq - self.first)] if i['cmd'] == SERVO)
             if done > self.used:

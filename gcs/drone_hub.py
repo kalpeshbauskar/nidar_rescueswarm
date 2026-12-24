@@ -548,23 +548,73 @@ class SharedDroneHub:
                 self.event_cb("PAD", f"D{did} disarmed — pad released")
         self._grant_pending_pad()
 
+    def _d1_safe_for_d2_pad(self) -> bool:
+        """Fix 2: D2 may ONLY get the pad if D1 is DISARMED, or has a fresh link
+        and is in AUTO in SEARCH, DELIVER, or PAD_WAIT (NOT RTL/LANDING/STOPPED)."""
+        d1 = self.drones[1]
+        now = time.monotonic()
+        with d1.lock:
+            if d1.armed is False:
+                return True
+            if d1.armed is None:
+                return False
+            link_ok = d1.is_link_ok(now)
+            return bool(
+                link_ok
+                and d1.mode == "AUTO"
+                and d1.raw_state in ("SEARCH", "DELIVER", "PAD_WAIT")
+            )
+
+    def _d2_safe_for_d1_pad(self) -> bool:
+        """Mirror safety check before clearing D1 to land on the pad."""
+        d2 = self.drones[2]
+        now = time.monotonic()
+        with d2.lock:
+            if d2.armed is False:
+                return True
+            if d2.armed is None:
+                return False
+            link_ok = d2.is_link_ok(now)
+            if not link_ok:
+                return False
+            # If D2 is in AUTO (SEARCH/DELIVER/PAD_WAIT), or RTL (goes to rally point >=20m away)
+            return bool(
+                (d2.mode == "AUTO" and d2.raw_state in ("SEARCH", "DELIVER", "PAD_WAIT"))
+                or (d2.mode == "RTL" and (d2.rel_alt_m or 0.0) >= 20.0)
+            )
+
     def _grant_pending_pad(self):
         with self._pad_lock:
             self._pad_timer_pending = False
             if self.pad_owner is not None or not self._pad_waiters:
                 return
-            # Lowest battery goes first (unknown battery treated as 100%)
+            eligible = []
+            for d in self._pad_waiters:
+                if d == 2 and not self._d1_safe_for_d2_pad():
+                    continue
+                if d == 1 and not self._d2_safe_for_d1_pad():
+                    continue
+                eligible.append(d)
+            if not eligible:
+                # Re-check periodically while waiting drone holds safely
+                if not getattr(self, "_pad_timer_pending", False):
+                    self._pad_timer_pending = True
+                    t = threading.Timer(0.5, self._grant_pending_pad)
+                    t.daemon = True
+                    t.start()
+                return
+            # Lowest battery goes first among eligible waiters (unknown = 100%)
             def batt_key(d):
                 bp = self.drones[d].battery_pct
                 return (bp if bp is not None else 100, d)
-            chosen = min(self._pad_waiters, key=batt_key)
+            chosen = min(eligible, key=batt_key)
             if chosen in self._pad_clear_inflight:
                 return
             self.pad_owner = chosen
             self._pad_waiters.discard(chosen)
             self._pad_clear_inflight.add(chosen)
         self.event_cb("PAD", f"Granting pad landing clearance to D{chosen}")
-        self.logger.log_command("PAD_CLEAR", chosen, "GRANTED", "lowest battery waiting")
+        self.logger.log_command("PAD_CLEAR", chosen, "GRANTED", "peer safe; lowest battery waiting")
         threading.Thread(target=self._send_pad_clear_worker, args=(chosen,),
                          daemon=True, name=f"PadClearD{chosen}").start()
 

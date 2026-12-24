@@ -8,6 +8,7 @@ Reuses control_centre.py for FLY and REPORT without editing control_centre.py or
 import argparse
 import fcntl
 import os
+import signal
 import sys
 import threading
 import time
@@ -354,8 +355,10 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def acquire_single_instance_lock(lock_path: str = DEFAULT_LOCK_PATH):
+def acquire_single_instance_lock(lock_path: str = None):
     """G9: Prevent running two copies of the GCS at once."""
+    if lock_path is None:
+        lock_path = os.environ.get("NIDAR_GCS_LOCK_PATH", DEFAULT_LOCK_PATH)
     fh = open(lock_path, "a+")
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -378,6 +381,21 @@ def main():
         sys.exit(2)
     app = QApplication(sys.argv)
     win = GcsMainWindow(args)
+
+    # Fix 7: Clean shutdown on Ctrl+C (SIGINT) / SIGTERM inside Qt event loop
+    def _handle_sig(_signum, _frame):
+        try:
+            win.close()
+        except Exception:
+            pass
+        app.quit()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    sig_timer = QTimer()
+    sig_timer.timeout.connect(lambda: None)
+    sig_timer.start(150)
+
     if args.fullscreen:
         win.showFullScreen()
     else:
@@ -386,6 +404,7 @@ def main():
     try:
         rc = app.exec_()
     finally:
+        sig_timer.stop()
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             lock_fh.close()

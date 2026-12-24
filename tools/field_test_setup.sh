@@ -15,7 +15,11 @@ h=m['plannedHomePosition']
 a=max(x['Altitude'] for x in m['items'] if x['command']==16)
 print('%.7f,%.7f'%(h[0],h[1]),int(a))" "$F/search_drone$d.plan") || exit 1
   [ -n "$alt" ] || { echo "STOP: could not read plan $d"; exit 1; }
-  printf '%s\n' "WPNAV_SPEED 500" "WPNAV_ACCEL 150" "BATT_CAPACITY 22000" "RTL_ALT $((alt * 100))" "DISARM_DELAY 60" "FENCE_TYPE 5" "FENCE_ACTION 1" "FENCE_ALT_MAX 50" "FENCE_ENABLE 1" > "$F/d$d.parm"
+  if [ "$d" -eq 1 ]; then
+    printf '%s\n' "WPNAV_SPEED 500" "WPNAV_ACCEL 150" "BATT_CAPACITY 22000" "RTL_ALT $((alt * 100))" "RTL_LOIT_TIME 5000" "DISARM_DELAY 60" "FENCE_TYPE 5" "FENCE_ACTION 1" "FENCE_ALT_MAX 50" "FENCE_ENABLE 1" > "$F/d$d.parm"
+  else
+    printf '%s\n' "WPNAV_SPEED 500" "WPNAV_ACCEL 150" "BATT_CAPACITY 22000" "RTL_ALT $((alt * 100))" "RTL_LOIT_TIME 60000" "RALLY_INCL_HOME 0" "RALLY_LIMIT_KM 0.3" "DISARM_DELAY 60" "FENCE_TYPE 5" "FENCE_ACTION 1" "FENCE_ALT_MAX 50" "FENCE_ENABLE 1" > "$F/d$d.parm"
+  fi
   cat > "$F/sim$d.sh" <<EOF
 echo "=== DRONE $d SIMULATOR: $alt m ==="
 cd ~/ardupilot/ArduCopter && ../Tools/autotest/sim_vehicle.py -v ArduCopter -N -w -I $i --sysid $d --use-dir "$F/drone$d" --add-param-file "$F/d$d.parm" --custom-location=$home,584,0 --out=127.0.0.1:$out --console --map
