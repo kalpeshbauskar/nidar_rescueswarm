@@ -88,6 +88,15 @@ def load_battery_cells(path: str = BATTERY_CFG_PATH) -> dict:
         return {1: DEFAULT_CELL_COUNT, 2: DEFAULT_CELL_COUNT}
 
 
+def cells_for(did: int, cells: dict, is_simulator: bool, params: dict) -> int:
+    """Cell count to judge the pack with. ONLY a proven simulator may differ from the operator's setting:
+    SITL has its own pack (SIM_BATT_VOLTAGE, 12.6 V = 3 full cells)."""
+    if is_simulator:
+        v = float((params or {}).get("SIM_BATT_VOLTAGE") or 12.6)
+        return max(1, int(round(v / 4.2)))
+    return int((cells or {}).get(did, DEFAULT_CELL_COUNT))
+
+
 def save_battery_cells(cells: dict, path: str = BATTERY_CFG_PATH) -> bool:
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -131,6 +140,11 @@ def evaluate_battery_safety(
         p = float(pct)
         if (p >= 90.0 and vpc < 3.95) or (p <= 20.0 and vpc >= 3.95):
             disagree = True
+
+    if vpc > sfl.MAX_CELL_V:
+        msg = f"CELL COUNT WRONG: {v:.2f}V is {vpc:.2f}V/cell for {c}S"
+        return {"status": STATUS_ACT, "label": msg, "not_full_block": True, "disagree": disagree,
+                "detail": f"ACT NOW: {msg}"}
 
     if not armed:
         if vpc < MIN_CELL_RESTING_V:
@@ -410,7 +424,7 @@ def classify_failsafe_banner(
     report 'NO REACTION - PILOT TAKE OVER'."""
     now = time.monotonic() if now_mono is None else now_mono
     mode_u = (real_mode or "--").upper()
-    reactive_modes = ("RTL", "SMART_RTL", "LAND", "ALT_HOLD")
+    reactive_modes = sfl.FAILSAFE_MODES
 
     if proximity_alert is not None and did == 1:
         dh, dv = proximity_alert
@@ -425,26 +439,36 @@ def classify_failsafe_banner(
     for ts, txt in reversed(statustexts_mono or ()):
         if (now - float(ts)) > 8.0:
             break
+        if not sfl.is_active_failsafe_text(txt) and "low battery" not in (txt or "").lower() and "gps glitch" not in (txt or "").lower():
+            continue          # e.g. "Radio Failsafe Cleared"
         tl = (txt or "").lower()
+        if "cleared" in tl:
+            continue
         kind = None
         if "battery failsafe" in tl or "low battery" in tl:
             kind = "LOW BATTERY FAILSAFE"
         elif "radio failsafe" in tl:
             kind = "LOST RADIO FAILSAFE"
-        elif "gcs failsafe" in tl and "cleared" not in tl and "continuing" not in tl:
+        elif "gcs failsafe" in tl:
             kind = "LOST GCS FAILSAFE"
         elif "fence" in tl and ("breach" in tl or "failsafe" in tl):
             kind = "FENCE BREACH FAILSAFE"
         elif "ekf failsafe" in tl or "gps glitch" in tl or "failsafe: ekf" in tl:
             kind = "EKF / GPS TROUBLE FAILSAFE"
+        elif "failsafe" in tl:
+            kind = (txt or "").strip().upper()
 
         if kind is not None:
-            if armed and mode_u not in reactive_modes:
+            if armed and mode_u not in reactive_modes and "continuing" in tl:
+                doing = f"Drone CONTINUES in {mode_u} (its FS_OPTIONS setting)"
+            elif armed and mode_u not in reactive_modes and (now - float(ts)) < 1.0:
+                doing = f"waiting for the drone's reaction (mode={mode_u})"
+            elif armed and mode_u not in reactive_modes:
                 doing = f"NO REACTION - PILOT TAKE OVER (mode={mode_u})"
             else:
                 doing = f"Drone in {mode_u}"
             return {
-                "key": f"D{did}:{kind}",
+                "key": f"D{did}:{kind}:{float(ts):.1f}",     # a NEW failsafe alarms again after CONFIRM
                 "drone_id": did,
                 "what": kind,
                 "doing": doing,
@@ -474,6 +498,9 @@ def load_mission_timer_state_if_active(
             st = json.load(fh)
         if not st or not st.get("mission_started_wall") or st.get("mission_stopped_wall") is not None:
             return None
+        age = time.time() - float(st["mission_started_wall"])
+        if not 0.0 <= age <= MISSION_LIMIT_S + 600.0:
+            return None         # yesterday's flight, not this one
         if current_flight_sig and st.get("flight_sig") and st.get("flight_sig") != current_flight_sig:
             return None
         return st
@@ -608,11 +635,19 @@ def evaluate_grouped_checks(
         batt_ok_fresh=batt_fresh,
     )
     c_volts = service_snap.get("cell_voltages") or []
-    low_cell_s = f"{min(c_volts) / 1000.0:.2f} V" if c_volts else "not sent"
+    if c_volts and batt_fresh:
+        lo = min(c_volts) / 1000.0
+        cst_ = STATUS_GOOD if (lo >= MIN_CELL_RESTING_V or (armed and lo >= 3.7)) else STATUS_ACT
+        cell_row = ("pwr_cell", "Lowest Cell", cst_, f"{cst_}: {lo:.2f} V (of {len(c_volts)} measured)")
+    elif batt_fresh and tel.get("battery_v") is not None:
+        # No cell monitor on this drone: say so, and judge the average. A weak single cell stays unseen.
+        cell_row = ("pwr_cell", "Average Cell (NO cell monitor)", batt_ev["status"],
+                    f"{batt_ev['status']}: {float(tel['battery_v']) / max(1, cells):.2f} V average")
+    else:
+        cell_row = ("pwr_cell", "Lowest Cell", STATUS_NODATA, "--")
     power_rows = [
         ("pwr_volt", f"Battery ({cells}S)", batt_ev["status"], batt_ev["detail"]),
-        ("pwr_cell", "Lowest Cell", STATUS_GOOD if (c_volts and min(c_volts) >= 4000) else (STATUS_ACT if (c_volts and min(c_volts) < 3700) else STATUS_NODATA),
-         f"GOOD: {low_cell_s}" if (c_volts and min(c_volts) >= 4000) else (f"ACT NOW: {low_cell_s}" if c_volts else "--")),
+        cell_row,
     ]
 
     # 4. Control group
@@ -631,14 +666,15 @@ def evaluate_grouped_checks(
         ),
     )
 
-    # Safety switch from SYS_STATUS sensor bits or PreArm safety text
+    # Safety switch: ArduCopter enables the MOTOR_OUTPUTS bit only while the switch does not block the motors
     pre_texts = list(service_snap.get("prearm_messages") or ())
-    safety_engaged = any("safety" in (t or "").lower() for t in pre_texts)
-    safety_row = (
-        "ctl_safety", "Safety Switch",
-        STATUS_NODATA if not link_ok else (STATUS_ACT if safety_engaged else STATUS_GOOD),
-        "--" if not link_ok else ("ACT NOW: Safety switch engaged" if safety_engaged else "GOOD: Ready / Bypassed"),
-    )
+    mot_bit = 1 << 15
+    if not sys_fresh or not (pres & mot_bit):
+        safety_row = ("ctl_safety", "Safety Switch", STATUS_NODATA, "--")
+    elif enab & mot_bit:
+        safety_row = ("ctl_safety", "Safety Switch", STATUS_GOOD, "GOOD: Motors allowed (off or no switch)")
+    else:
+        safety_row = ("ctl_safety", "Safety Switch", STATUS_ACT, "ACT NOW: Safety switch blocks the motors")
     mode_row = (
         "ctl_mode", "Flight Mode",
         STATUS_NODATA if not is_msg_fresh(msg_ts, "heartbeat", now, link_ok) else STATUS_GOOD,
@@ -659,8 +695,8 @@ def evaluate_grouped_checks(
         gcs_fs_row = ("saf_gcsfs", "Lost GCS Link Action", STATUS_NODATA, "--")
     elif float(gcs_fs) <= 0:
         gcs_fs_row = (
-            "saf_gcsfs", "Lost GCS Link Action", STATUS_WATCH,
-            "WATCH: GCS failsafe is OFF (FS_GCS_ENABLE=0) — drone will NOT return home if laptop link drops",
+            "saf_gcsfs", "Lost GCS Link Action", STATUS_WATCH if is_simulator else STATUS_ACT,
+            f"{'WATCH' if is_simulator else 'ACT NOW'}: GCS failsafe is OFF (FS_GCS_ENABLE=0) — drone will NOT return home if laptop link drops",
         )
     else:
         gcs_fs_row = (
@@ -677,11 +713,11 @@ def evaluate_grouped_checks(
     ]
 
     # 6. Recording group
-    log_bit = 1 << 23   # MAV_SYS_STATUS_LOGGING
+    log_bit = 1 << 24   # MAV_SYS_STATUS_LOGGING
     if not sys_fresh:
         sd_row = ("rec_sd", "Drone SD / Log", STATUS_NODATA, "--")
     elif not (pres & log_bit):
-        sd_row = ("rec_sd", "Drone SD / Log", STATUS_WATCH, "WATCH: Logging sensor bit not reported")
+        sd_row = ("rec_sd", "Drone SD / Log", STATUS_NODATA, "-- (drone does not report logging)")
     elif hlth & log_bit:
         sd_row = ("rec_sd", "Drone SD / Log", STATUS_GOOD, "GOOD: Drone logging OK")
     else:
@@ -736,13 +772,17 @@ def evaluate_grouped_checks(
         ("Pre-Arm (SYS_STATUS)", pa_rows),
     ]
 
-    # Note: WATCH items (like GCS FS off in simulator, or log waiting before first msg) don't block unless ACT NOW or NO DATA,
-    # EXCEPT all legacy checks must be green and power/position/sensors/prearm must be GOOD!
-    blocking_statuses = {STATUS_ACT, STATUS_NODATA}
-    all_green = all(
-        (st not in blocking_statuses) or (k == "pwr_cell" and not c_volts)
-        for _gname, rows in groups
-        for k, _lbl, st, _det in rows
-    )
+    if not is_simulator:
+        ac, mg = params.get("ARMING_CHECK"), params.get("SYSID_MYGCS")
+        for key, title, val, want in (("saf_arming", "ARMING_CHECK", ac, 1.0),
+                                      ("saf_mygcs", "SYSID_MYGCS", mg, float(sfl.GCS_SYSID))):
+            if not link_ok or val is None:
+                safety_rows.append((key, title, STATUS_NODATA, "--"))
+            else:
+                w = STATUS_GOOD if float(val) == want else STATUS_ACT
+                safety_rows.append((key, title, w, f"{w}: {float(val):g} (need {want:g})"))
+
+    # READY needs a measured, not-red result in EVERY row. WATCH rows are named next to READY.
+    all_green = all(st not in (STATUS_ACT, STATUS_NODATA) for _g, rows in groups for _k, _lbl, st, _det in rows)
     return all_green, groups
 

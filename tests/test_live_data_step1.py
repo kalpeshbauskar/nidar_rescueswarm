@@ -81,7 +81,7 @@ def test_staleness_vib_motors_and_grouped_check():
     mb_warn = fl.evaluate_motor_balance([1000, 1000, 1000, 1000, 1500, 1700, 1500, 1700], [5, 6, 7, 8], 200.0, 5.0, True)
     assert mb_warn["status"] == fl.STATUS_WATCH
 
-    # Grouped CHECK: FS_GCS_ENABLE=0 -> WATCH warning; HDOP unitless; SYS_STATUS pre-arm
+    # Grouped CHECK: FS_GCS_ENABLE=0 -> red on a real drone; HDOP unitless; SYS_STATUS pre-arm
     ss = {
         "telemetry": {"link_ok": True, "armed": False, "gps_fix": "3D FIX", "gps_fix_num": 3, "satellites": 12,
                       "battery_v": 25.1, "battery_pct": 99, "mode": "GUIDED"},
@@ -99,7 +99,7 @@ def test_staleness_vib_motors_and_grouped_check():
         rec_status={"active": True, "write_error": None}, now_mono=now,
     )
     flat = {k: (st, det) for _g, rows in groups for k, _lbl, st, det in rows}
-    assert flat["saf_gcsfs"][0] == fl.STATUS_WATCH and "GCS failsafe is OFF" in flat["saf_gcsfs"][1]
+    assert flat["saf_gcsfs"][0] == fl.STATUS_ACT and "GCS failsafe is OFF" in flat["saf_gcsfs"][1]
     assert " m" not in flat["pos_hdop"][1]   # HDOP has no unit!
     assert flat["pa_sys"][0] == fl.STATUS_GOOD
     print("PASS test_staleness_vib_motors_and_grouped_check", flush=True)
@@ -108,7 +108,7 @@ def test_staleness_vib_motors_and_grouped_check():
 def test_mission_timer_rec_and_screenshots(app):
     td = tempfile.mkdtemp(prefix="step1_")
     p_timer = os.path.join(td, "mt.json")
-    fl.save_mission_timer_state({"mission_started_wall": 1000.0, "flight_sig": "f1"}, path=p_timer)
+    fl.save_mission_timer_state({"mission_started_wall": time.time() - 60.0, "flight_sig": "f1"}, path=p_timer)
     # Disarmed -> MUST NOT restore old flight!
     assert fl.load_mission_timer_state_if_active(False, "f1", path=p_timer) is None
     # Armed + same flight -> restores!

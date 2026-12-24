@@ -58,7 +58,7 @@ class DroneCheckCard(QFrame):
         lbl_c = QLabel("Battery:")
         lbl_c.setStyleSheet("color: #cbd5e1; font-size: 11px;")
         self.cmb_cells = QComboBox()
-        for c in (4, 6, 8, 12):
+        for c in (3, 4, 5, 6, 7, 8, 10, 12):
             self.cmb_cells.addItem(f"{c}S", c)
         idx = self.cmb_cells.findData(int(initial_cells))
         if idx >= 0:
@@ -411,13 +411,13 @@ class CheckPage(QWidget):
             cs2 = self.hub.get_conn_snapshot(2)
             ok1, grp1 = fl.evaluate_grouped_checks(
                 1, service_snap=ss1, legacy_checks=e1,
-                cells=self._cells.get(1, fl.DEFAULT_CELL_COUNT),
+                cells=fl.cells_for(1, self._cells, self.hub.is_proven_sim(1), ss1.get("params")),
                 is_simulator=(cs1.get("medium") == "simulator"),
                 rec_status=rec_st,
             )
             ok2, grp2 = fl.evaluate_grouped_checks(
                 2, service_snap=ss2, legacy_checks=e2,
-                cells=self._cells.get(2, fl.DEFAULT_CELL_COUNT),
+                cells=fl.cells_for(2, self._cells, self.hub.is_proven_sim(2), ss2.get("params")),
                 is_simulator=(cs2.get("medium") == "simulator"),
                 rec_status=rec_st,
             )
@@ -428,10 +428,13 @@ class CheckPage(QWidget):
             green_cnt = sum(1 for r in all_rows if r[2] == fl.STATUS_GOOD)
             total_cnt = len(all_rows)
             has_red = any(r[2] == fl.STATUS_ACT for r in all_rows)
+            watch = [f"D{d} {r[1]}" for d, g in ((1, grp1), (2, grp2)) for _g, rows in g for r in rows
+                     if r[2] == fl.STATUS_WATCH]
         else:
             self.cards[1].apply_results(e1)
             self.cards[2].apply_results(e2)
             has_red = any(x[2] == "RED" for x in e1 + e2)
+            watch = []
 
         self.last_ready = ready
         self._refresh_reload_button()
@@ -440,7 +443,9 @@ class CheckPage(QWidget):
         age_str = f" ({age_s:.1f}s)" if age_s is not None else ""
         self.lbl_rtk_chk.setText(f"RTK Base: {st_txt}{age_str}")
         if ready:
-            self.lbl_ready.setText(f"READY  —  {green_cnt} / {total_cnt} checks green")
+            w_txt = f"  |  WATCH: {', '.join(watch)}" if watch else ""
+            self.lbl_ready.setText(f"READY  —  {green_cnt} / {total_cnt} checks green{w_txt}")
+            self.lbl_ready.setWordWrap(True)
             self.lbl_ready.setStyleSheet(
                 "background-color: #064e3b; color: #6ee7b7; border: 2px solid #10b981; "
                 "border-radius: 8px; padding: 8px; font-size: 17px; font-weight: bold;"

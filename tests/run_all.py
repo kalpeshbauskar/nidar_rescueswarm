@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITES = [
@@ -17,15 +18,19 @@ SUITES = [
     ("tests/test_single_flight.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_single_flight.py")]),
     ("tests/test_live_data_step1.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_live_data_step1.py")]),
     ("tests/test_live_data_step2.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_live_data_step2.py")]),
+    ("tests/test_review_findings.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_review_findings.py")]),
     ("tests/test_realistic_missions.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_realistic_missions.py")]),
 ]
 
 
 def main():
     ok = True
+    # Tests must never touch the operator's own ~/.nidar_gcs files
+    env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="gcs_tests_home_"),
+               PYTHONUSERBASE=os.environ.get("PYTHONUSERBASE") or os.path.expanduser("~/.local"))
     for name, cmd in SUITES:
         print(f"\n==================== {name} ====================", flush=True)
-        res = subprocess.run(cmd, cwd=REPO_ROOT)
+        res = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if res.returncode != 0:
             print(f"FAIL: {name} (exit {res.returncode})", flush=True)
             ok = False

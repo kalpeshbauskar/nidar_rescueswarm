@@ -128,6 +128,7 @@ class DroneConnectCard(QFrame):
         cfg.addLayout(btns, 1, 2)
         self.chk_hm30 = QCheckBox("Confirm HM30 / Radio link (not flight controller USB)")
         self.chk_hm30.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.hm30_port = None         # the port this tick was given for; a tick never moves to another port
         self.chk_hm30.toggled.connect(self._on_hm30_toggled)
         cfg.addWidget(self.chk_hm30, 2, 0, 1, 3)
         self.lbl_usb_info = QLabel("")
@@ -292,7 +293,9 @@ class DroneConnectCard(QFrame):
             self.lbl_usb_info.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
         else:
             self.chk_hm30.setEnabled(True)
-            if self.chk_hm30.isChecked() != hm30_ok:
+            # A tick for a port that is not connected yet is kept until CONNECT
+            waiting = self.hm30_port is not None and self.hm30_port != (snap.get("port") or "")
+            if self.chk_hm30.isChecked() != hm30_ok and not waiting:
                 self.chk_hm30.blockSignals(True)
                 self.chk_hm30.setChecked(hm30_ok)
                 self.chk_hm30.blockSignals(False)
@@ -527,24 +530,28 @@ class ConnectPage(QWidget):
 
     def _on_connect_slot(self, did: int, port: str, baud: int):
         self._save_current_ports()
+        card = self.cards[did]
+        ticked = card.chk_hm30.isChecked() and card.hm30_port == port
+        self.hub.connect_drone(did, port, baud)      # forgets the details of the old port
+        self._send_port_meta(did, port, ticked)
+
+    def _send_port_meta(self, did: int, port: str, hm30: bool):
+        """Tell the hub what is plugged into `port` NOW. Unknown serial device: HM30 cannot be confirmed."""
+        serial = port.startswith("/dev/")
+        if serial:
+            self._port_meta = {p["device"]: p for p in logic.list_available_serial_ports()}
         meta = self._port_meta.get(port, {})
-        self.hub.set_port_usb_meta(
-            did,
-            description=meta.get("description", ""),
-            hwid=meta.get("hwid", ""),
-            hm30_confirmed=self.cards[did].chk_hm30.isChecked(),
-        )
-        self.hub.connect_drone(did, port, baud)
+        if serial and hm30 and not (meta.get("hwid") or meta.get("description")):
+            hm30 = False
+            self.lbl_scan.setText(f"DRONE {did}: {port} is not a known USB device, HM30 can NOT be confirmed.")
+        self.hub.set_port_usb_meta(did, description=meta.get("description", ""), hwid=meta.get("hwid", ""),
+                                   hm30_confirmed=hm30)
 
     def _on_hm30_toggled(self, did: int, checked: bool):
         port = self.cards[did].cmb_port.currentText().strip()
-        meta = self._port_meta.get(port, {})
-        self.hub.set_port_usb_meta(
-            did,
-            description=meta.get("description", ""),
-            hwid=meta.get("hwid", ""),
-            hm30_confirmed=bool(checked),
-        )
+        self.cards[did].hm30_port = port if checked else None
+        if port == self.hub.ports[did]:
+            self._send_port_meta(did, port, bool(checked))
 
     def _on_disconnect_slot(self, did: int):
         self.hub.disconnect_drone(did)

@@ -93,10 +93,11 @@ def test_layouts_with_video_and_screenshots(app):
 
             # Inject a failsafe STATUSTEXT and confirm banner stays visible until confirmed
             with win.hub._service_lock[1]:
-                win.hub.service_data[1]["statustexts_mono"].append((time.monotonic(), "Battery Failsafe"))
+                win.hub.service_data[1]["statustexts_mono"].append((time.monotonic() - 1.5, "Battery Failsafe"))
             with win.hub.drones[1].lock:
                 win.hub.drones[1].armed = True
                 win.hub.drones[1].mode = "GUIDED"
+                win.hub.drones[1].last_heartbeat = time.monotonic()
             win._refresh_all()
             QApplication.processEvents()
             assert win.failsafe_frame.isVisible()
@@ -113,6 +114,7 @@ def test_layouts_with_video_and_screenshots(app):
             QApplication.processEvents()
             win.grab().save(os.path.join(ART_DIR, "step2_single_flight_1366x768.png"))
 
+        win.force_close = True      # this test may close with an armed fake drone
         win.close()
     print("PASS test_layouts_with_video_and_screenshots (1366x768 & 1920x1080)", flush=True)
 

@@ -149,31 +149,30 @@ class SingleFlightPage(QWidget):
 
     action_status = pyqtSignal(int, str, str)   # did, text, hex_color
 
-    def __init__(self, hub, parent=None):
+    def __init__(self, hub, parent=None, backup_dir: str = sl.DEFAULT_BACKUP_DIR):
         super().__init__(parent)
         self.hub = hub
+        self.backup_dir = backup_dir
         self.selected_did = 1
         self._conf = {
             1: sfl.DroneConfirmationState(),
             2: sfl.DroneConfirmationState(),
         }
         self._link_good_since = {1: None, 2: None}
-        self._gcs_commanded = {1: False, 2: False}
-        self._gcs_expected_mode = {1: "", 2: ""}
-        self._takeoff_cancel = {1: threading.Event(), 2: threading.Event()}
-        self._takeoff_active = {1: False, 2: False}
-        self._last_param_sig = {1: None, 2: None}
+        self._last_params = {1: {}, 2: {}}
+        self._asked_all_params = {1: 0.0, 2: 0.0}
         self._last_alarm_mono = 0.0
         self._sound_ok = True
         self._sound_msg = "Sound not tested yet"
-        self._backup_cache = {1: (None, False, {}), 2: (None, False, {})}
+        self._backup_cache = {1: (None, None, False, {}), 2: (None, None, False, {})}   # file key, time, full, params
         # Part B: Small Autonomous Mission state per drone
         self._sm_home = {1: None, 2: None}       # (lat, lon)
         self._sm_wps = {1: [], 2: []}            # [(lat, lon), ...] 1..6
         self._sm_fence = {1: [], 2: []}          # [(lat, lon), ...]
-        self._sm_verified = {1: False, 2: False}
-        self._sm_active = {1: False, 2: False}
-        self._sm_cancel = {1: threading.Event(), 2: threading.Event()}
+        self._sm_rev = {1: 0, 2: 0}              # +1 on every edit
+        self._sm_sent = {1: None, 2: None}       # what was uploaded and read back
+        self._sm_vals = {x: {"alt": sfl.SMALL_MISSION_DEFAULT_ALT_M, "spd": sfl.SMALL_MISSION_DEFAULT_SPEED_MS}
+                         for x in (1, 2)}
 
         self.action_status.connect(self._on_action_status)
         self._build_ui()
@@ -249,6 +248,22 @@ class SingleFlightPage(QWidget):
             "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
         )
         root.addWidget(self.lbl_control_banner)
+
+        # LAND / RETURN HOME / ABORT progress, until the drone REPORTS the new mode
+        cmd_row = QHBoxLayout()
+        self.lbl_mode_cmd = QLabel("")
+        self.lbl_mode_cmd.setWordWrap(True)
+        self.lbl_mode_cmd.setVisible(False)
+        self.btn_stop_sending = QPushButton("STOP SENDING")
+        self.btn_stop_sending.setVisible(False)
+        self.btn_stop_sending.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #ffffff; border: 2px solid #f59e0b; "
+            "border-radius: 6px; padding: 8px 12px; font-weight: bold; }")
+        self.btn_stop_sending.clicked.connect(
+            lambda: self.hub.stop_mode_command(self.selected_did, "stopped by operator"))
+        cmd_row.addWidget(self.lbl_mode_cmd, 1)
+        cmd_row.addWidget(self.btn_stop_sending)
+        root.addLayout(cmd_row)
 
         self.lbl_link_alarm = QLabel("LINK ALARM: NO DATA FOR > 2.0 s!")
         self.lbl_link_alarm.setVisible(False)
@@ -483,12 +498,12 @@ class SingleFlightPage(QWidget):
         self.sp_sm_alt.setRange(0.5, 120.0)
         self.sp_sm_alt.setValue(sfl.SMALL_MISSION_DEFAULT_ALT_M)
         self.sp_sm_alt.setSuffix(" m")
-        self.sp_sm_alt.valueChanged.connect(lambda _v: self._invalidate_sm_upload())
+        self.sp_sm_alt.valueChanged.connect(lambda v: self._on_sm_value("alt", v))
         self.sp_sm_spd = QDoubleSpinBox()
         self.sp_sm_spd.setRange(0.5, 25.0)
         self.sp_sm_spd.setValue(sfl.SMALL_MISSION_DEFAULT_SPEED_MS)
         self.sp_sm_spd.setSuffix(" m/s")
-        self.sp_sm_spd.valueChanged.connect(lambda _v: self._invalidate_sm_upload())
+        self.sp_sm_spd.valueChanged.connect(lambda v: self._on_sm_value("spd", v))
         for sp in (self.sp_sm_alt, self.sp_sm_spd):
             sp.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; padding: 4px;")
         sm_r2.addWidget(QLabel("Height:"))
@@ -550,27 +565,50 @@ class SingleFlightPage(QWidget):
         self.btn_disarm.setText(f"DISARM {dname}")
         self.btn_sm_upload.setText(f"UPLOAD & VERIFY {dname}")
         self.btn_sm_start.setText(f"START MISSION {dname}")
+        for sp, k in ((self.sp_sm_alt, "alt"), (self.sp_sm_spd, "spd")):
+            sp.blockSignals(True)          # each drone keeps its own height and speed
+            sp.setValue(self._sm_vals[self.selected_did][k])
+            sp.blockSignals(False)
+        self.live_panel.set_drone(self.selected_did)
         self.refresh_ui()
 
     def _invalidate_sm_upload(self, did: int = None):
         x = did or self.selected_did
-        self._sm_verified[x] = False
+        self._sm_rev[x] += 1
+        self._sm_sent[x] = None
+
+    def _on_sm_value(self, key: str, value: float):
+        self._sm_vals[self.selected_did][key] = float(value)
+        self._invalidate_sm_upload()
+
+    def _sm_block_reason(self, did: int) -> str:
+        """'' only if exactly the shown mission is on the drone and it still stands on its launch point."""
+        sent = self._sm_sent[did]
+        if sent is None or sent["rev"] != self._sm_rev[did]:
+            return "Upload & verify mission first."
+        if sent["epoch"] != self.hub.service_snapshot(did)["conn_epoch"]:
+            return "Drone reconnected or rebooted: upload & verify again."
+        tel = self.hub.drones[did].snapshot()
+        if tel.get("lat") is None or self.hub.data_age(did, "position") > 2.0:
+            return "No live position from the drone."
+        d = sfl.geo_dist_m(sent["home"], (tel["lat"], tel["lon"]))
+        if d > sfl.SMALL_MISSION_MAX_MOVED_M:
+            return f"Drone is {d:.0f} m from the uploaded launch point: USE DRONE GPS and upload again."
+        return ""
 
     def _on_sm_use_gps(self):
         did = self.selected_did
         tel = self.hub.drones[did].snapshot()
         gf = (tel.get("gps_fix") or "").upper()
         lat, lon = tel.get("lat"), tel.get("lon")
-        if not tel.get("link_ok") or gf not in sfl.GOOD_GPS_FIXES or lat is None or lon is None or (abs(lat) < 1e-5 and abs(lon) < 1e-5):
+        if not tel.get("link_ok") or self.hub.data_age(did, "position") > 2.0 or gf not in sfl.GOOD_GPS_FIXES or lat is None or lon is None or (abs(lat) < 1e-5 and abs(lon) < 1e-5):
             QMessageBox.warning(self, f"No GPS Fix — DRONE {did}", "Need fresh 3D FIX (or better) GPS from the drone.")
             return
         self._sm_home[did] = (float(lat), float(lon))
-        self._sm_verified[did] = False
+        self._invalidate_sm_upload(did)
 
         def fetch_f():
-            pts = self.hub.fetch_drone_fence(did)
-            if pts:
-                self._sm_fence[did] = pts
+            self._sm_fence[did] = self.hub.fetch_drone_fence(did)
         threading.Thread(target=fetch_f, daemon=True, name=f"FetchFence{did}").start()
         self.action_status.emit(did, f"Launch set from drone GPS ({lat:.6f}, {lon:.6f})", "#34d399")
         self.refresh_ui()
@@ -581,20 +619,20 @@ class SingleFlightPage(QWidget):
             self.action_status.emit(did, f"Max {sfl.SMALL_MISSION_MAX_WPS} waypoints reached.", "#fbbf24")
             return
         self._sm_wps[did].append((lat, lon))
-        self._sm_verified[did] = False
+        self._invalidate_sm_upload(did)
         self.refresh_ui()
 
     def _on_sm_undo(self):
         did = self.selected_did
         if self._sm_wps[did]:
             self._sm_wps[did].pop()
-            self._sm_verified[did] = False
+            self._invalidate_sm_upload(did)
             self.refresh_ui()
 
     def _on_sm_clear(self):
         did = self.selected_did
         self._sm_wps[did].clear()
-        self._sm_verified[did] = False
+        self._invalidate_sm_upload(did)
         self.refresh_ui()
 
     def _on_sm_upload(self):
@@ -607,10 +645,10 @@ class SingleFlightPage(QWidget):
             return QMessageBox.warning(self, "No Launch GPS", "Click 'USE DRONE GPS' first.")
         ss = self.hub.service_snapshot(did)
         cs = self.hub.get_conn_snapshot(did)
-        alt_m = float(self.sp_sm_alt.value())
-        spd_ms = float(self.sp_sm_spd.value())
+        alt_m, spd_ms = self._sm_vals[did]["alt"], self._sm_vals[did]["spd"]
+        rev, wps = self._sm_rev[did], list(self._sm_wps[did])
         blocks, warns = sfl.validate_small_mission(
-            home[0], home[1], self._sm_wps[did], alt_m, spd_ms,
+            home[0], home[1], wps, alt_m, spd_ms,
             params=ss.get("params") or {},
             fence_poly=self._sm_fence[did],
             require_fence_param=(cs.get("medium") != "simulator"),
@@ -625,106 +663,64 @@ class SingleFlightPage(QWidget):
             )
             if ans != QMessageBox.Yes:
                 return
-        items = sfl.build_small_mission_items(home[0], home[1], self._sm_wps[did], alt_m, spd_ms)
-        self._sm_verified[did] = False
+        items = sfl.build_small_mission_items(home[0], home[1], wps, alt_m, spd_ms)
+        self._sm_sent[did] = None
+        epoch = ss["conn_epoch"]
 
         def work():
             self.action_status.emit(did, "Uploading & reading back small mission...", "#38bdf8")
             u_ok, msg = self.hub.upload_small_mission(did, items)
-            self._sm_verified[did] = u_ok
+            if u_ok and self._sm_rev[did] != rev:
+                u_ok, msg = False, "Mission was CHANGED during the upload: upload again."
+            if u_ok:
+                self._sm_sent[did] = {"rev": rev, "home": home, "alt": alt_m, "items": items, "epoch": epoch}
             self.action_status.emit(did, msg, "#34d399" if u_ok else "#f87171")
         threading.Thread(target=work, daemon=True, name=f"SMUpload{did}").start()
 
     def _on_sm_start(self):
         did = self.selected_did
-        if not self._sm_verified[did]:
-            return QMessageBox.warning(self, "Not Verified", "Upload & verify mission first.")
-        ok, missing = self._is_lock_open_for(did)
-        if not ok:
-            return QMessageBox.warning(self, f"START LOCKED — DRONE {did}", "\n".join(missing))
-        if self._control_state_for(did) == "PILOT HAS CONTROL":
-            return QMessageBox.warning(self, "PILOT HAS CONTROL", "GCS stopped sending commands.")
-        if self._sm_active[did]:
+        why = self._sm_block_reason(did)
+        if why:
+            return QMessageBox.warning(self, f"START BLOCKED — DRONE {did}", why)
+        if not self._may_start(did, "START"):
             return
-        alt_m = float(self.sp_sm_alt.value())
-        self._sm_cancel[did].clear()
-        self._sm_active[did] = True
+        alt_m = self._sm_sent[did]["alt"]
         threading.Thread(target=self._run_small_mission_seq, args=(did, alt_m), daemon=True, name=f"SMStart{did}").start()
 
     def _run_small_mission_seq(self, did: int, target_alt: float):
+        run = self.hub.begin_run(did, "SMALL MISSION")
         try:
-            self.hub.arm_origin[did] = "single_flight"
-            self.action_status.emit(did, "Small Mission: Setting GUIDED...", "#38bdf8")
-            ok_m, _, msg_m = self._send_mode(did, 4, "GUIDED")
-            if not ok_m:
-                self._fallback_on_takeoff_failure(did, f"GUIDED failed ({msg_m})")
-                return
-            if self._sm_cancel[did].is_set():
-                return
-
-            self.action_status.emit(did, "Small Mission: Arming...", "#38bdf8")
-            ok_a, _, msg_a = self.hub.send_command_long_ack(did, 400, p1=1.0, p2=0.0, timeout=3.0)
-            if not ok_a:
-                self._fallback_on_takeoff_failure(did, f"ARM refused ({msg_a})")
-                return
-            t_arm = time.monotonic()
-            while time.monotonic() - t_arm < 3.0 and not self.hub.drones[did].snapshot().get("armed"):
-                if self._sm_cancel[did].is_set():
-                    return
-                if self._control_state_for(did) == "PILOT HAS CONTROL":
-                    self.action_status.emit(did, "PILOT HAS CONTROL — stopped", "#fbbf24")
-                    return
-                time.sleep(0.1)
-
-            self.action_status.emit(did, f"Small Mission: Take off to {target_alt:.1f} m...", "#38bdf8")
-            ok_t, _, msg_t = self.hub.send_command_long_ack(did, 22, p7=target_alt, timeout=3.0)
-            if not ok_t:
-                self._fallback_on_takeoff_failure(did, f"TAKEOFF refused ({msg_t})")
-                return
-
-            t0 = time.monotonic()
-            reached = False
-            while time.monotonic() - t0 < 25.0:
-                if self._sm_cancel[did].is_set():
-                    return
-                if self._control_state_for(did) == "PILOT HAS CONTROL":
-                    self.action_status.emit(did, "PILOT HAS CONTROL — stopped", "#fbbf24")
-                    return
-                if not self.hub.get_conn_snapshot(did).get("link_ok"):
-                    self._fallback_on_takeoff_failure(did, "Link lost during take-off")
-                    return
-                alt = self.hub.drones[did].snapshot().get("rel_alt_m")
-                if alt is not None and abs(float(alt) - target_alt) <= 1.0:
-                    reached = True
-                    break
-                time.sleep(0.2)
-            if not reached:
-                self._fallback_on_takeoff_failure(did, f"Did not reach {target_alt:.1f} m")
+            sent = self._sm_sent[did]
+            why = self._sm_block_reason(did)
+            if not why:
+                ok_v, v_msg = self.hub.verify_small_mission(did, sent["items"])
+                why = "" if ok_v else f"Mission on the drone is not the uploaded one ({v_msg})"
+            if why:
+                return self.action_status.emit(did, f"START stopped: {why}", "#f87171")
+            if not self._climb(did, target_alt, run):
                 return
 
             # Hold 10 s in GUIDED before switching to AUTO
             t_hold = time.monotonic()
             while (time.monotonic() - t_hold) < sfl.SMALL_MISSION_HOLD_S:
-                if self._sm_cancel[did].is_set():
+                if self._stopped(did, run):
                     return
-                if self._control_state_for(did) == "PILOT HAS CONTROL":
-                    self.action_status.emit(did, "PILOT HAS CONTROL — stopped", "#fbbf24")
-                    return
-                if not self.hub.get_conn_snapshot(did).get("link_ok"):
-                    self._fallback_on_takeoff_failure(did, "Link lost during 10 s hold")
-                    return
+                if not self.hub.drones[did].is_link_ok():
+                    return self._fail(did, run, "Link lost during 10 s hold")
                 rem = max(0.0, sfl.SMALL_MISSION_HOLD_S - (time.monotonic() - t_hold))
                 self.action_status.emit(did, f"Small Mission: Holding in GUIDED ({rem:.0f}s before AUTO)...", "#a78bfa")
                 time.sleep(0.25)
 
+            ok, why = self.hub.confirm_control(did, "GUIDED", run=run)
+            if not ok:
+                return self._fail(did, run, f"Control not confirmed before AUTO ({why})")
             self.action_status.emit(did, "Small Mission: Switching to AUTO...", "#38bdf8")
-            ok_auto, _, msg_auto = self._send_mode(did, 3, "AUTO")
-            if not ok_auto:
-                self._fallback_on_takeoff_failure(did, f"AUTO failed ({msg_auto})")
-                return
+            ok, why = self._set_mode(did, 3, "AUTO", run)
+            if not ok:
+                return self._fail(did, run, f"AUTO failed ({why})")
             self.action_status.emit(did, "Small Mission: AUTO started!", "#34d399")
         finally:
-            self._sm_active[did] = False
+            self.hub.end_run(did, run)
 
     def _on_test_sound(self):
         def work():
@@ -763,31 +759,41 @@ class SingleFlightPage(QWidget):
         self.ed_unlock_name.clear()
         self.refresh_ui()
 
+    def _load_backup(self, did: int) -> tuple:
+        """(time, full, params) of the newest backup FILE. Read again whenever a newer file appears."""
+        key = sl.latest_backup_key(did, self.backup_dir)
+        if key != self._backup_cache[did][0]:
+            rec = sl.load_latest_backup(did, self.backup_dir) or {}
+            par = rec.get("params") or {}
+            n = int(rec.get("full_count") or 0)
+            full = n > 0 and len(par) >= n and int(rec.get("drone_id") or 0) == did
+            self._backup_cache[did] = (key, rec.get("timestamp_human"), full, par)
+        return self._backup_cache[did][1:]
+
     def _is_lock_open_for(self, did: int) -> tuple:
         cs = self.hub.get_conn_snapshot(did)
         ss = self.hub.service_snapshot(did)
         tel = ss["telemetry"]
         other_id = 2 if did == 1 else 1
         other_tel = self.hub.drones[other_id].snapshot()
-        other_cs = self.hub.get_conn_snapshot(other_id)
-        is_sim = (cs.get("medium") == "simulator")
+        is_sim = self.hub.is_proven_sim(did)
         now_m = time.monotonic()
         cont_s = (now_m - self._link_good_since[did]) if (cs.get("link_ok") and self._link_good_since[did]) else 0.0
+        b_ts, b_full, b_params = self._load_backup(did)
+        params = ss.get("params") or {}
+        unread = sum(1 for n in b_params if n not in params)
 
-        # Refresh backup cache when needed
-        b_ts, b_full, b_params = self._backup_cache[did]
-        if b_ts is None:
-            latest = sl.load_latest_backup(did)
-            if latest:
-                b_ts = latest.get("timestamp_str")
-                b_full = bool(latest.get("full_backup"))
-                b_params = latest.get("params") or {}
-                self._backup_cache[did] = (b_ts, b_full, b_params)
-
+        ts = ss.get("msg_ts") or {}
+        stale = [name for kind, name in (("position", "position"), ("gps_raw", "GPS"), ("sys_status", "battery/sensors"),
+                                         ("landed_state", "landed state"), ("rc", "radio controller"))
+                 if not fl.is_msg_fresh(ts, kind, now_m, bool(cs.get("link_ok")))]
+        enabled, health = ss["sensors_enabled"], ss["sensors_health"]
+        pa_bit = 1 << 28
+        prearm_ok = bool(health & pa_bit) if (enabled & pa_bit) else None
         rc_fs = any(
-            (now_m - float(ts)) <= 5.0 and "radio failsafe" in (txt or "").lower()
-            for ts, txt in (ss.get("statustexts_mono") or ())
-        )
+            (now_m - float(t)) <= 5.0 and "radio failsafe" in (txt or "").lower() and sfl.is_active_failsafe_text(txt)
+            for t, txt in (ss.get("statustexts_mono") or ())
+        ) or bool(enabled & (1 << 16) and not health & (1 << 16))     # MAV_SYS_STATUS_SENSOR_RC_RECEIVER
         return sfl.evaluate_single_flight_lock(
             did,
             is_simulator=is_sim,
@@ -804,30 +810,27 @@ class SingleFlightPage(QWidget):
             satellites=tel.get("satellites"),
             prearm_messages=ss.get("prearm_messages") or [],
             battery_pct=tel.get("battery_pct"),
-            params=ss.get("params") or {},
+            params=params,
             backup_ts_str=b_ts,
             backup_full=b_full,
             backup_params=b_params,
-            other_link_ok=bool(other_cs.get("link_ok")),
+            backup_params_unread=unread,
+            other_link_ok=bool(other_tel.get("link_ok")),
             other_armed=bool(other_tel.get("armed")),
             battery_v=tel.get("battery_v"),
             battery_cells=fl.load_battery_cells().get(did, fl.DEFAULT_CELL_COUNT),
             now_mono=now_m,
+            stale=stale,
+            prearm_ok=prearm_ok,
+            airborne=self.hub.air_state(did),
         )
 
     def _control_state_for(self, did: int) -> str:
-        ss = self.hub.service_snapshot(did)
-        tel = ss["telemetry"]
-        return sfl.classify_flight_control(
-            armed=bool(tel.get("armed")),
-            current_mode=tel.get("mode") or "",
-            gcs_expected_mode=self._gcs_expected_mode[did],
-            gcs_commanded_flight=self._gcs_commanded[did],
-            statustexts_mono=ss.get("statustexts_mono") or [],
-        )
+        return self.hub.ctrl[did].label()
 
     def _confirm_if_pilot(self, did: int, action_label: str) -> bool:
-        if self._control_state_for(did) == "PILOT HAS CONTROL":
+        # Only ask when the drone reports it NOW. On a lost link the command must not wait for a question.
+        if self.hub.drones[did].is_link_ok() and sfl.is_pilot_label(self._control_state_for(did)):
             ans = QMessageBox.warning(
                 self, f"PILOT HAS CONTROL — DRONE {did}",
                 f"PILOT HAS CONTROL on DRONE {did}.\nSending {action_label} will take control away from the pilot.\n\nProceed?",
@@ -836,41 +839,154 @@ class SingleFlightPage(QWidget):
             return ans == QMessageBox.Yes
         return True
 
-    def _send_mode(self, did: int, custom_mode: int, mode_name: str) -> tuple:
-        self._gcs_expected_mode[did] = mode_name
-        self._gcs_commanded[did] = True
-        return self.hub.send_command_long_ack(did, 176, p1=1, p2=float(custom_mode), timeout=2.0)
+    def _may_start(self, did: int, what: str) -> bool:
+        """Lock + control + nothing else running. Shows why not."""
+        ok, missing = self._is_lock_open_for(did)
+        if not ok:
+            QMessageBox.warning(self, f"{what} LOCKED — DRONE {did}", "\n".join(missing))
+            return False
+        ctrl = self._control_state_for(did)
+        if ctrl != "GCS":
+            QMessageBox.warning(self, f"{what} STOPPED — DRONE {did}", f"{ctrl}\nThe GCS does not take control back by itself.")
+            return False
+        busy = self.hub.active_run(did)
+        if busy:
+            QMessageBox.warning(self, f"{what} STOPPED — DRONE {did}", f"{busy} is still running.")
+            return False
+        return True
+
+    # ---- steps used by ARM, TAKE OFF and START MISSION (worker threads)
+    def _stopped(self, did: int, run) -> bool:
+        """True if a newer action cancelled this one or the drone reports a mode we did not command."""
+        if run.cancelled.is_set():
+            self.action_status.emit(did, f"{run.name} stopped ({run.why})", "#fbbf24")
+            return True
+        if self.hub.ctrl[did].lost_to_other():
+            self.action_status.emit(did, f"{self._control_state_for(did)} — {run.name} stopped, nothing sent", "#fbbf24")
+            return True
+        return False
+
+    def _fail(self, did: int, run, reason: str) -> bool:
+        if not self._stopped(did, run):
+            self.action_status.emit(did, f"{reason}: checking who has control...", "#f87171")
+            self.hub.auto_land_or_disarm(did, reason, lambda t, c: self.action_status.emit(did, t, c), run)
+        return False
+
+    def _set_mode(self, did: int, num: int, name: str, run) -> tuple:
+        """Send a mode and wait until the drone REPORTS it. (ok, why)"""
+        ctrl = self.hub.ctrl[did]
+        why = "no answer"
+        for _ in range(3):
+            with self.hub.run_locks[did]:
+                if run.cancelled.is_set():
+                    return False, "CANCELLED"
+                if ctrl.expected != name or ctrl.lost_to_other():
+                    ctrl.command(name)
+            ok, res, why = self.hub.send_command_long_ack(did, 176, p1=1, p2=float(num), timeout=2.0, run=run)
+            if ok:
+                end = time.monotonic() + 4.0
+                while time.monotonic() < end:
+                    if run.cancelled.is_set():
+                        return False, "CANCELLED"
+                    if ctrl.is_ours(name):
+                        return True, "OK"
+                    if ctrl.lost_to_other():
+                        return False, "drone reports another mode"
+                    time.sleep(0.05)
+                return False, f"drone does not report {name}"
+            if res is not None or ctrl.lost_to_other() or why == "CANCELLED":
+                break
+        ctrl.command_failed()
+        return False, why
+
+    def _arm(self, did: int, run) -> bool:
+        """GUIDED (reported by the drone) -> all locks again -> ARM -> armed (reported by the drone)."""
+        self.hub.stop_mode_command(did, f"{run.name} pressed")
+        self.hub.arm_origin[did] = "single_flight"
+        self.action_status.emit(did, "Setting GUIDED...", "#38bdf8")
+        was_armed = bool(self.hub.drones[did].armed)
+        ok, why = self._set_mode(did, 4, "GUIDED", run)
+        if not ok:
+            if not self._stopped(did, run):
+                self.action_status.emit(did, f"GUIDED not confirmed ({why}): ARM not sent", "#f87171")
+            return False
+        ok, missing = self._is_lock_open_for(did)
+        if not ok:
+            self.action_status.emit(did, f"LOCK CLOSED before ARM: {missing[0]}", "#f87171")
+            return False
+        if was_armed:
+            return True
+        ok, why = self.hub.confirm_control(did, "GUIDED", run=run)
+        if not ok:
+            self.action_status.emit(did, f"Control not confirmed ({why}): NOT armed", "#f87171")
+            return False
+        self.action_status.emit(did, "Arming...", "#38bdf8")
+        ok, _, why = self.hub.send_command_long_ack(did, 400, p1=1.0, p2=0.0, timeout=3.0, run=run)
+        if not ok:
+            return self._fail(did, run, f"ARM refused ({why})")
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end:
+            if self._stopped(did, run):
+                return False
+            if self.hub.drones[did].armed:
+                return True
+            time.sleep(0.05)
+        return self._fail(did, run, "Drone never reported ARMED")
+
+    def _climb(self, did: int, target_alt: float, run) -> bool:
+        """Arm, take off and wait for the height. True only if the height was really reached."""
+        if not self._arm(did, run):
+            return False
+        # ArduCopter accepts NAV_TAKEOFF in LOITER too, so prove GUIDED and ground right before sending it.
+        ok, why = self.hub.confirm_control(did, "GUIDED", run=run)
+        if not ok:
+            return self._fail(did, run, f"Control not confirmed before take-off ({why})")
+        if self.hub.air_state(did) != "GROUND":
+            self.action_status.emit(did, "Drone is not on the ground: TAKE OFF not sent", "#f87171")
+            return False
+        self.action_status.emit(did, f"Take-off to {target_alt:.1f} m...", "#38bdf8")
+        t_sent = time.monotonic()
+        ok, _, why = self.hub.send_command_long_ack(did, 22, p7=target_alt, timeout=3.0, run=run)
+        if not ok:
+            return self._fail(did, run, f"TAKEOFF not accepted ({why})")
+        limit = max(25.0, 15.0 + target_alt / 0.8)
+        near = max(target_alt - 0.7, target_alt * 0.85)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < limit:
+            if self._stopped(did, run):
+                return False
+            if not self.hub.drones[did].is_link_ok():
+                return self._fail(did, run, "Link lost during take-off")
+            alt, age = self.hub.drones[did].rel_alt_m, self.hub.data_age(did, "position")
+            if alt is not None and age < time.monotonic() - t_sent and age <= 1.5 and alt >= near:
+                self.action_status.emit(did, f"Reached {alt:.1f} m — holding in GUIDED", "#34d399")
+                return True
+            time.sleep(0.1)
+        return self._fail(did, run, f"Height did not reach {target_alt:.1f} m within {limit:.0f} s")
 
     def _on_arm_clicked(self):
         did = self.selected_did
-        ok, missing = self._is_lock_open_for(did)
-        if not ok:
-            return QMessageBox.warning(self, f"ARM LOCKED — DRONE {did}", "\n".join(missing))
-        if self._control_state_for(did) == "PILOT HAS CONTROL":
-            return QMessageBox.warning(self, "PILOT HAS CONTROL", "GCS stopped sending commands because pilot took control.")
+        if not self._may_start(did, "ARM"):
+            return
 
         def work():
-            self.hub.arm_origin[did] = "single_flight"
-            self._gcs_expected_mode[did] = "GUIDED"
-            self._gcs_commanded[did] = True
-            self.hub.send_command_long_ack(did, 176, p1=1, p2=4.0, timeout=2.0)
-            ok_arm, _, msg = self.hub.send_command_long_ack(did, 400, p1=1.0, p2=0.0, timeout=3.0)
-            if ok_arm:
-                self.action_status.emit(did, "ARMED in GUIDED", "#34d399")
-            else:
-                self.action_status.emit(did, f"ARM refused: {msg}", "#f87171")
+            run = self.hub.begin_run(did, "ARM")
+            try:
+                if self._arm(did, run):
+                    self.action_status.emit(did, "ARMED in GUIDED", "#34d399")
+            finally:
+                self.hub.end_run(did, run)
         threading.Thread(target=work, daemon=True, name=f"SFArm{did}").start()
 
     def _on_takeoff_clicked(self):
         did = self.selected_did
-        ok, missing = self._is_lock_open_for(did)
-        if not ok:
-            return QMessageBox.warning(self, f"TAKE OFF LOCKED — DRONE {did}", "\n".join(missing))
-        if self._takeoff_active[did]:
+        if not self._may_start(did, "TAKE OFF"):
             return
-        if self._control_state_for(did) == "PILOT HAS CONTROL":
-            return QMessageBox.warning(self, "PILOT HAS CONTROL", "GCS stopped sending commands because pilot took control.")
         target_alt = float(self.sp_alt.value())
+        f_max = float((self.hub.service_snapshot(did)["params"] or {}).get("FENCE_ALT_MAX") or 0.0)
+        if f_max > 0 and target_alt > f_max - 2.0:
+            return QMessageBox.warning(self, f"TAKE OFF LOCKED — DRONE {did}",
+                                       f"{target_alt:.1f} m must be at least 2 m below FENCE_ALT_MAX ({f_max:.1f} m).")
         h_warn = sfl.check_takeoff_height_warning(target_alt)
         if h_warn:
             ans = QMessageBox.warning(
@@ -878,105 +994,44 @@ class SingleFlightPage(QWidget):
                 f"{h_warn}\n\nProceed with {target_alt:.1f} m take-off on DRONE {did}?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
-            if ans != QMessageBox.Yes:
+            # The box can stay open for minutes: check everything again.
+            if ans != QMessageBox.Yes or not self._may_start(did, "TAKE OFF"):
                 return
-        self._takeoff_cancel[did].clear()
-        self._takeoff_active[did] = True
         threading.Thread(target=self._run_takeoff_seq, args=(did, target_alt), daemon=True, name=f"SFTakeoff{did}").start()
 
-    def _fallback_on_takeoff_failure(self, did: int, reason: str):
-        if self._control_state_for(did) == "PILOT HAS CONTROL":
-            self.action_status.emit(did, f"Pilot took control — stopped ({reason})", "#fbbf24")
-            return
-        ss = self.hub.service_snapshot(did)
-        tel = ss["telemetry"]
-        act = sfl.decide_takeoff_failure_action(
-            ss.get("landed_state"), tel.get("rel_alt_m"), bool(tel.get("had_flight"))
-        )
-        if act == "DISARM":
-            ok_dis, _, msg = self.hub.send_command_long_ack(did, 400, p1=0.0, timeout=2.0)
-            if ok_dis:
-                self.action_status.emit(did, f"{reason} -> DISARMED safely on ground", "#fbbf24")
-                return
-            reason = f"{reason}; DISARM refused ({msg})"
-        ok_l, _, _ = self._send_mode(did, 9, "LAND")
-        if ok_l:
-            self.action_status.emit(did, f"{reason} -> LAND sent", "#f87171")
-        else:
-            self._gcs_expected_mode[did] = ""
-            self.action_status.emit(did, f"{reason} -> LAND not sent (no link)", "#f87171")
-
     def _run_takeoff_seq(self, did: int, target_alt: float):
+        run = self.hub.begin_run(did, "TAKE OFF")
         try:
-            self.hub.arm_origin[did] = "single_flight"
-            self.action_status.emit(did, f"Setting GUIDED for {target_alt:.1f} m take-off...", "#38bdf8")
-            ok_m, _, msg_m = self._send_mode(did, 4, "GUIDED")
-            if not ok_m:
-                self._fallback_on_takeoff_failure(did, f"GUIDED failed ({msg_m})")
-                return
-            if self._takeoff_cancel[did].is_set():
-                return
-
-            self.action_status.emit(did, "Arming...", "#38bdf8")
-            ok_a, _, msg_a = self.hub.send_command_long_ack(did, 400, p1=1.0, p2=0.0, timeout=3.0)
-            if not ok_a:
-                self._fallback_on_takeoff_failure(did, f"ARM refused ({msg_a})")
-                return
-
-            # Wait up to 3 s for armed heartbeat
-            t_arm = time.monotonic()
-            while time.monotonic() - t_arm < 3.0:
-                if self._takeoff_cancel[did].is_set():
-                    return
-                if self._control_state_for(did) == "PILOT HAS CONTROL":
-                    self.action_status.emit(did, "PILOT HAS CONTROL — take-off stopped", "#fbbf24")
-                    return
-                if self.hub.drones[did].snapshot().get("armed"):
-                    break
-                time.sleep(0.1)
-
-            self.action_status.emit(did, f"Sending NAV_TAKEOFF to {target_alt:.1f} m...", "#38bdf8")
-            ok_t, _, msg_t = self.hub.send_command_long_ack(did, 22, p7=target_alt, timeout=3.0)
-            if not ok_t:
-                self._fallback_on_takeoff_failure(did, f"TAKEOFF refused ({msg_t})")
-                return
-
-            t0 = time.monotonic()
-            while time.monotonic() - t0 < 25.0:
-                if self._takeoff_cancel[did].is_set():
-                    return
-                if self._control_state_for(did) == "PILOT HAS CONTROL":
-                    self.action_status.emit(did, "PILOT HAS CONTROL — take-off stopped", "#fbbf24")
-                    return
-                cs = self.hub.get_conn_snapshot(did)
-                if not cs.get("link_ok"):
-                    self._fallback_on_takeoff_failure(did, "Link lost during take-off")
-                    return
-                alt = self.hub.drones[did].snapshot().get("rel_alt_m")
-                if alt is not None and abs(float(alt) - target_alt) <= 1.0:
-                    self.action_status.emit(did, f"Reached {float(alt):.1f} m — holding in GUIDED", "#34d399")
-                    return
-                time.sleep(0.2)
-
-            self._fallback_on_takeoff_failure(did, f"Height did not reach {target_alt:.1f} m within 25 s")
+            self._climb(did, target_alt, run)
         finally:
-            self._takeoff_active[did] = False
+            self.hub.end_run(did, run)
 
     def _on_hold_clicked(self):
         did = self.selected_did
         if not self._confirm_if_pilot(did, "HOLD (GUIDED)"):
             return
-        self._takeoff_cancel[did].set()
-        self._sm_cancel[did].set()
+        self.hub.stop_mode_command(did, "HOLD pressed")
+        run = self.hub.begin_run(did, "HOLD")
+        bad = "Use LAND, or PILOT: TAKE OVER."
 
         def work():
-            # Change 3: HOLD = stop and stay in GUIDED (never LOITER or BRAKE)
-            self._send_mode(did, 4, "GUIDED")
-            tel = self.hub.drones[did].snapshot()
-            conn = self.hub.conns.get(did)
-            if conn is not None and tel.get("lat") is not None and tel.get("lon") is not None:
-                alt = float(tel.get("rel_alt_m") or self.sp_alt.value())
-                try:
+            # HOLD = stop and stay in GUIDED (never LOITER or BRAKE)
+            try:
+                if self.hub.air_state(did) == "GROUND":
+                    return self.action_status.emit(did, "HOLD not sent: drone is on the ground (earlier action stopped)", "#fbbf24")
+                self.action_status.emit(did, "HOLD: setting GUIDED...", "#a78bfa")
+                ok, why = self._set_mode(did, 4, "GUIDED", run)
+                if not ok:
+                    return self.action_status.emit(did, f"HOLD NOT CONFIRMED ({why}). {bad}", "#f87171")
+                tel = self.hub.drones[did].snapshot()
+                conn = self.hub.conns.get(did)
+                if (conn is None or self.hub.data_age(did, "position") > 1.5
+                        or None in (tel.get("lat"), tel.get("lon"), tel.get("rel_alt_m"))):
+                    return self.action_status.emit(did, f"HOLD NOT CONFIRMED (no live position). {bad}", "#f87171")
+                alt = float(tel["rel_alt_m"])
+                with self.hub.run_locks[did]:
+                    if run.cancelled.is_set():
+                        return
                     with self.hub.send_locks[did]:
                         conn.mav.set_position_target_global_int_send(
                             0, did, 1,
@@ -986,39 +1041,42 @@ class SingleFlightPage(QWidget):
                             int(round(float(tel["lon"]) * 1e7)),
                             alt, 0, 0, 0, 0, 0, 0, 0, 0,
                         )
-                except Exception:
-                    pass
-            self.action_status.emit(did, "HOLD sent (staying in GUIDED)", "#a78bfa")
+                # Believe it only when the drone reports that it stopped moving for 1 s
+                still, end = None, time.monotonic() + 10.0
+                while time.monotonic() < end:
+                    if self._stopped(did, run):
+                        return
+                    d = self.hub.drones[did]
+                    fresh = self.hub.data_age(did, "position") <= 1.0
+                    if fresh and abs(d.climb_rate or 0.0) < 0.4 and (d.speed_h or 0.0) < 0.7:
+                        still = still or time.monotonic()
+                        if time.monotonic() - still >= 1.0:
+                            return self.action_status.emit(did, f"HOLD CONFIRMED at {d.rel_alt_m:.1f} m (GUIDED)", "#34d399")
+                    else:
+                        still = None
+                    time.sleep(0.05)
+                self.action_status.emit(did, f"HOLD NOT CONFIRMED (drone still moving). {bad}", "#f87171")
+            except Exception as e:
+                self.action_status.emit(did, f"HOLD NOT CONFIRMED ({e}). {bad}", "#f87171")
+            finally:
+                self.hub.end_run(did, run)
         threading.Thread(target=work, daemon=True, name=f"SFHold{did}").start()
 
     def _on_land_clicked(self):
         did = self.selected_did
-        if not self._confirm_if_pilot(did, "LAND"):
-            return
-        self._takeoff_cancel[did].set()
-        self._sm_cancel[did].set()
-
-        def work():
-            ok, _, msg = self._send_mode(did, 9, "LAND")
-            self.action_status.emit(did, "LAND sent" if ok else f"LAND error: {msg}", "#fbbf24" if ok else "#f87171")
-        threading.Thread(target=work, daemon=True, name=f"SFLand{did}").start()
+        if self._confirm_if_pilot(did, "LAND"):
+            self.hub.command_mode_until_confirmed(did, "LAND", "LAND pressed")
+            self.action_status.emit(did, "LAND: sending until the drone reports it", "#fbbf24")
 
     def _on_rtl_clicked(self):
         did = self.selected_did
-        if not self._confirm_if_pilot(did, "RETURN HOME (RTL)"):
-            return
-        self._takeoff_cancel[did].set()
-        self._sm_cancel[did].set()
-
-        def work():
-            ok, _, msg = self._send_mode(did, 6, "RTL")
-            self.action_status.emit(did, "RETURN HOME (RTL) sent" if ok else f"RTL error: {msg}", "#fbbf24" if ok else "#f87171")
-        threading.Thread(target=work, daemon=True, name=f"SFRtl{did}").start()
+        if self._confirm_if_pilot(did, "RETURN HOME (RTL)"):
+            self.hub.command_mode_until_confirmed(did, "RTL", "RETURN HOME pressed")
+            self.action_status.emit(did, "RETURN HOME: sending until the drone reports it", "#fbbf24")
 
     def _on_disarm_clicked(self):
         did = self.selected_did
-        self._takeoff_cancel[did].set()
-        self._sm_cancel[did].set()
+        self.hub.cancel_run(did, "DISARM pressed")
 
         def work():
             ok, _, msg = self.hub.send_command_long_ack(did, 400, p1=0.0, timeout=2.0)
@@ -1037,10 +1095,14 @@ class SingleFlightPage(QWidget):
 
             ss_x = self.hub.service_snapshot(x)
             tel_x = ss_x["telemetry"]
-            psig = tuple(sorted((k, round(float(v), 4)) for k, v in (ss_x.get("params") or {}).items()))
-            p_changed = (self._last_param_sig[x] is not None and psig != self._last_param_sig[x] and len(psig) > 0)
-            if len(psig) > 0:
-                self._last_param_sig[x] = psig
+            params_x = ss_x.get("params") or {}
+            old = self._last_params[x]
+            # A parameter that is read for the first time is not a CHANGED parameter
+            p_changed = any(n in old and abs(old[n] - v) > 1e-4 and not sfl.is_self_changing_param(n)
+                            for n, v in params_x.items())
+            if int(ss_x.get("conn_epoch", 0)) != self._conf[x].conn_epoch:
+                self._link_good_since[x], p_changed = None, False
+            self._last_params[x] = params_x
             reset_why = sfl.check_and_expire_confirmations(
                 self._conf[x],
                 conn_epoch=int(ss_x.get("conn_epoch", 0)),
@@ -1051,8 +1113,12 @@ class SingleFlightPage(QWidget):
             )
             if reset_why and x == self.selected_did:
                 self._on_action_status(x, f"Confirmations cleared ({reset_why})", "#fbbf24")
-            if not tel_x.get("armed"):
-                self._gcs_commanded[x] = False
+            # To compare with the backup, ALL parameters must be read again after each connection
+            backup = self._load_backup(x)[2]
+            if (cs_x.get("link_ok") and tel_x.get("armed") is False and not self.hub.is_proven_sim(x)
+                    and any(n not in params_x for n in backup) and now_m - self._asked_all_params[x] > 40.0):
+                self._asked_all_params[x] = now_m
+                self.hub.request_all_params(x)
 
         did = self.selected_did
         cs = self.hub.get_conn_snapshot(did)
@@ -1068,7 +1134,7 @@ class SingleFlightPage(QWidget):
         # Control banner
         ctrl = self._control_state_for(did)
         self.lbl_control_banner.setText(f"DRONE {did} CONTROL: {ctrl}")
-        if ctrl == "PILOT HAS CONTROL":
+        if ctrl != "GCS" and not ctrl.startswith("FAILSAFE"):
             self.lbl_control_banner.setStyleSheet(
                 "background-color: #78350f; color: #fde68a; border: 2px solid #f59e0b; "
                 "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
@@ -1083,6 +1149,24 @@ class SingleFlightPage(QWidget):
                 "background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; "
                 "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
             )
+
+        # LAND / RETURN HOME / ABORT state (the other drone is shown too: it may be the one in trouble)
+        txts, bad, active = [], False, False
+        for x in (did, 2 if did == 1 else 1):
+            t, b, a = self.hub.mode_command_text(x)
+            if t and (x == did or a):
+                txts.append(t)
+                bad = bad or b
+                active = active or (a and x == did)
+        self.lbl_mode_cmd.setText("\n".join(txts))
+        self.lbl_mode_cmd.setVisible(bool(txts))
+        self.btn_stop_sending.setVisible(active)
+        self.lbl_mode_cmd.setStyleSheet(
+            f"background-color: {'#b91c1c' if bad else '#1e3a5f'}; color: #ffffff; border: 2px solid "
+            f"{'#ffffff' if bad else '#38bdf8'}; border-radius: 6px; padding: 8px; font-size: 16px; font-weight: bold;")
+        if bad and (now_m - self._last_alarm_mono) >= 2.5:
+            self._last_alarm_mono = now_m
+            sfl.play_alarm_sound_async()
 
         # HM30 Link Alarm (> 2.0 s without data when connected_requested)
         age = cs.get("last_rx_age_s")
@@ -1099,9 +1183,12 @@ class SingleFlightPage(QWidget):
         cells = fl.load_battery_cells()
         self.live_panel.update_from_hub(
             self.hub, did,
-            cells=cells.get(did, fl.DEFAULT_CELL_COUNT),
+            cells=fl.cells_for(did, cells, self.hub.is_proven_sim(did), ss.get("params")),
             fence_poly=self._sm_fence.get(did),
             cruise_speed_ms=float(self.sp_sm_spd.value()),
+            failsafe_active=fl.classify_failsafe_banner(
+                did=did, real_mode=tel.get("mode") or "--", armed=bool(tel.get("armed")),
+                statustexts_mono=ss.get("statustexts_mono") or [], proximity_alert=None),
         )
         med = cs.get("medium") or "disconnected"
         self.hm_vals["medium"].setText(f"{med} ({cs.get('port') or '--'})")
@@ -1114,7 +1201,7 @@ class SingleFlightPage(QWidget):
         # Confirmation timestamps
         self.lbl_sticks_ts.setText(conf.sticks_ts if conf.sticks_ts else "Not confirmed")
         self.lbl_loiter_ts.setText(conf.loiter_ts if conf.loiter_ts else "Not confirmed")
-        b_ts, b_full, _ = self._backup_cache[did]
+        b_ts, b_full, _ = self._load_backup(did)
         self.lbl_backup_ts.setText(
             f"Full Parameter Backup: {b_ts}" if (b_ts and b_full) else "Full Parameter Backup: MISSING (make on SERVICE page)"
         )
@@ -1126,9 +1213,10 @@ class SingleFlightPage(QWidget):
 
         # Gate evaluation
         unlocked, missing = self._is_lock_open_for(did)
-        pilot_has = (ctrl == "PILOT HAS CONTROL")
-        self.btn_arm.setEnabled(unlocked and not pilot_has)
-        self.btn_takeoff.setEnabled(unlocked and not pilot_has and not self._takeoff_active[did])
+        pilot_has = (ctrl != "GCS")
+        busy = self.hub.active_run(did)
+        self.btn_arm.setEnabled(unlocked and not pilot_has and not busy)
+        self.btn_takeoff.setEnabled(unlocked and not pilot_has and not busy)
         if unlocked and not pilot_has:
             self.lbl_lock_hdr.setText(f"ARM / TAKE OFF GATE — DRONE {did}: UNLOCKED")
             self.lbl_lock_hdr.setStyleSheet("color: #34d399; font-size: 13px; font-weight: bold;")
@@ -1139,7 +1227,7 @@ class SingleFlightPage(QWidget):
             self.lbl_lock_hdr.setStyleSheet("color: #f87171; font-size: 13px; font-weight: bold;")
             items = list(missing)
             if pilot_has:
-                items.insert(0, "PILOT HAS CONTROL")
+                items.insert(0, ctrl)
             self.lbl_missing.setText("\n".join(f"- {m}" for m in items) if items else "Locked")
             self.lbl_missing.setStyleSheet("color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
 
@@ -1157,11 +1245,12 @@ class SingleFlightPage(QWidget):
             fence_poly=self._sm_fence[did],
             fence_radius=frad,
         )
-        ver_txt = "VERIFIED READY" if self._sm_verified[did] else "not uploaded/verified"
+        sm_why = self._sm_block_reason(did)
+        ver_txt = "VERIFIED READY" if not sm_why else f"NOT READY: {sm_why}"
         self.lbl_sm_info.setText(
             f"Launch GPS: {f'{home[0]:.6f}, {home[1]:.6f}' if home else 'NOT SET'} | "
             f"Waypoints: {len(wps)}/6 | Status: {ver_txt}"
         )
         self.lbl_link_loss_behavior.setText(sfl.describe_gcs_link_loss_behavior(params))
         self.btn_sm_upload.setEnabled(unlocked and not pilot_has and home is not None and 1 <= len(wps) <= 6)
-        self.btn_sm_start.setEnabled(unlocked and not pilot_has and self._sm_verified[did] and not self._sm_active[did])
+        self.btn_sm_start.setEnabled(unlocked and not pilot_has and not sm_why and not busy)

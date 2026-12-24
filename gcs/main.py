@@ -111,6 +111,7 @@ class GcsMainWindow(QMainWindow):
         self.launcher = MissionLauncher(
             self.hub, simulator_flag=bool(args.simulator), d2_delay_s=d2_delay_s
         )
+        self.force_close = False
         self.hub.set_cancel_launch_callback(self.launcher.cancel)
         self.rtk_manager = RtkBaseManager(self.hub)
 
@@ -147,7 +148,7 @@ class GcsMainWindow(QMainWindow):
         sim_ok = bool(args.simulator) and is_local_127_endpoint(ports[1]) and is_local_127_endpoint(ports[2])
         mode_txt = "SIM (127.0.0.1)" if sim_ok else "PILOT ONLY"
         mode_col = "#f59e0b" if sim_ok else "#94a3b8"
-        mode_badge = QLabel(mode_txt)
+        mode_badge = self.mode_badge = QLabel(mode_txt)
         mode_badge.setStyleSheet(
             f"background-color: #090d16; color: {mode_col}; border: 1px solid {mode_col}; "
             "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
@@ -286,6 +287,8 @@ class GcsMainWindow(QMainWindow):
             was_none = self.first_takeoff_wall is None
             self.first_takeoff_wall = wall_t
             self.first_takeoff_monotonic = wall_t
+            if self.mission_started_wall is not None and self.mission_stopped_wall is None:
+                self._save_timer()
             if was_none:
                 self._post_event("TIMER", f"Mission timer started on D{drone_id} take-off")
 
@@ -304,6 +307,13 @@ class GcsMainWindow(QMainWindow):
         if self.plan_page.wait_points:
             self.hub.pad_wait_points = dict(self.plan_page.wait_points)
 
+    def _save_timer(self):
+        fl.save_mission_timer_state({
+            "mission_started_wall": self.mission_started_wall,
+            "first_takeoff_wall": self.first_takeoff_wall,
+            "mission_stopped_wall": self.mission_stopped_wall,
+        })
+
     def _on_mission_started(self):
         # G6: Clear all lists/timers/report state from any previous flight
         self.hub.reset_for_new_flight()
@@ -314,12 +324,7 @@ class GcsMainWindow(QMainWindow):
         self._mission_sound_13_fired = False
         self._mission_sound_27_fired = False
         self.lbl_setup_timer.setVisible(False)
-        fl.save_mission_timer_state({
-            "mission_started_wall": self.mission_started_wall,
-            "first_takeoff_wall": None,
-            "mission_stopped_wall": None,
-            "flight_sig": f"f{getattr(self.hub, '_flight_seq', 1)}",
-        })
+        self._save_timer()
         self.report_page.reset_for_new_flight()
         self._mission_locked = True
         self._needs_kit_reload = False
@@ -408,6 +413,8 @@ class GcsMainWindow(QMainWindow):
         surv_rows = self.hub.survivors.snapshot()
         kit_events = self.hub.survivors.kits_snapshot()
 
+        sim_ok = self.launcher.is_allowed()
+        self.mode_badge.setText("SIM (proven by drones)" if sim_ok else "PILOT ONLY")
         if s1["abort_triggered"] or s2["abort_triggered"]:
             self.lbl_abort_state.setText(
                 f"ABORT: D1 {s1['abort_status']} | D2 {s2['abort_status']}"
@@ -450,6 +457,20 @@ class GcsMainWindow(QMainWindow):
                 statustexts_mono=ssx.get("statustexts_mono") or [],
                 proximity_alert=prox,
             )
+            af0 = self._active_failsafe
+            if af0 is not None and af0["drone_id"] == x:
+                # Keep "NOW" true: what the drone does now, not what it did when the text arrived
+                m_now = sx.get("mode") or "--"
+                if not sx.get("link_ok"):
+                    af0["doing"] = f"NO LINK (last mode {m_now})" + (" - PILOT TAKE OVER" if sx.get("armed") else "")
+                elif not sx.get("armed"):
+                    af0["doing"] = "Drone is DISARMED"
+                elif m_now in sfl.FAILSAFE_MODES:
+                    af0["doing"] = f"Drone in {m_now}"
+                elif ev_fs is not None and ev_fs["key"] == af0["key"]:
+                    af0["doing"] = ev_fs["doing"]
+                else:
+                    af0["doing"] = f"{self.hub.ctrl[x].label()} (mode={m_now})"
             if ev_fs is not None:
                 fs_by_drone[x] = ev_fs
                 if ev_fs["key"] not in self._ack_failsafe_keys:
@@ -557,11 +578,7 @@ class GcsMainWindow(QMainWindow):
             if any_flew and d1_done and d2_done:
                 if self.mission_stopped_wall is None:
                     self.mission_stopped_wall = time.time()
-                    fl.save_mission_timer_state({
-                        "mission_started_wall": self.mission_started_wall,
-                        "first_takeoff_wall": self.first_takeoff_wall,
-                        "mission_stopped_wall": self.mission_stopped_wall,
-                    })
+                    self._save_timer()
                 self._mission_locked = False
                 self._needs_kit_reload = True
                 self.plan_page.set_locked(False)
@@ -569,7 +586,21 @@ class GcsMainWindow(QMainWindow):
                 self.fly_page.set_needs_kit_reload(True)
                 self._post_event("LOCK", "Both drones landed — PLAN unlocked; START locked until KITS RELOADED")
 
+    def armed_drones(self) -> list:
+        """Drones that were ARMED in the last heartbeat we got, also if the link is lost now."""
+        return [x for x in (1, 2) if self.hub.drones[x].armed]
+
     def closeEvent(self, event):
+        flying = self.armed_drones()
+        if flying and not self.force_close:
+            ans = QMessageBox.critical(
+                self, "DRONE IS ARMED",
+                f"DRONE {' and '.join(map(str, flying))} is ARMED. Closing the GCS stops LAND / RETURN HOME commands "
+                "and may start the drone's ground station failsafe.\n\nClose anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
         self.ui_timer.stop()
         self.connect_page.timer.stop()
         self.plan_page.live_timer.stop()
@@ -626,7 +657,16 @@ def main():
     win = GcsMainWindow(args)
 
     # Fix 7: Clean shutdown on Ctrl+C (SIGINT) / SIGTERM inside Qt event loop
+    last_sig = [0.0]
+
     def _handle_sig(_signum, _frame):
+        flying = win.armed_drones()
+        if flying and time.monotonic() - last_sig[0] > 5.0:
+            last_sig[0] = time.monotonic()
+            print(f"DRONE {flying} IS ARMED: GCS stays open. Press Ctrl+C again within 5 s to close anyway.",
+                  file=sys.stderr, flush=True)
+            return
+        win.force_close = True
         try:
             win.close()
         except Exception:

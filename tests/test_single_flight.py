@@ -14,10 +14,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
+sys.path.insert(0, os.path.join(REPO_ROOT, "tests"))
 
 from PyQt5.QtWidgets import QApplication
-from pymavlink import mavutil
 
+from fake_copter import FakeCopter
 import control_centre as cc
 from gcs import logic
 from gcs import service_logic as sl
@@ -41,7 +42,8 @@ def _base_lock_kwargs(now_mono=1000.0):
         unlock_mono=now_mono - 10.0,
         conn_epoch=1,
     )
-    params = {"FENCE_ENABLE": 1.0, "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0, "RTL_ALT": 1500.0}
+    params = {"FENCE_ENABLE": 1.0, "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0, "RTL_ALT": 1500.0,
+              "ARMING_CHECK": 1.0, "FS_GCS_ENABLE": 1.0, "SYSID_MYGCS": 254.0}
     return dict(
         did=1,
         is_simulator=False,
@@ -64,6 +66,8 @@ def _base_lock_kwargs(now_mono=1000.0):
         backup_params=dict(params),
         other_link_ok=False,
         other_armed=False,
+        battery_v=25.0,
+        prearm_ok=True,
         today_str=today,
         now_mono=now_mono,
     )
@@ -113,7 +117,20 @@ def test_every_lock_condition():
         ({"rc_failsafe_active": True}, "Radio failsafe"),
         ({"gps_fix": "2D FIX"}, "GPS fix"),
         ({"satellites": 9}, "Satellites 9 < 10"),
-        ({"prearm_messages": ["PreArm: Compass not calibrated"]}, "Pre-arm"),
+        ({"prearm_ok": False, "prearm_messages": ["PreArm: Compass not calibrated"]}, "Pre-arm"),
+        ({"prearm_ok": False}, "Pre-arm"),
+        ({"prearm_ok": None}, "Pre-arm"),
+        ({"battery_v": None}, "BATTERY voltage"),
+        ({"battery_v": 22.0}, "NOT FULL"),
+        ({"battery_cells": 4}, "CELL COUNT"),
+        ({"stale": ["GPS"]}, "OLD or missing"),
+        ({"airborne": "AIR"}, "IN THE AIR"),
+        ({"airborne": "UNKNOWN"}, "on the ground"),
+        ({"backup_params_unread": 3}, "3 left"),
+        ({"params": dict(kw["params"], ARMING_CHECK=0.0)}, "ARMING_CHECK"),
+        ({"params": dict(kw["params"], FS_GCS_ENABLE=0.0)}, "FS_GCS_ENABLE"),
+        ({"params": dict(kw["params"], SYSID_MYGCS=255.0)}, "SYSID_MYGCS"),
+        ({"other_link_ok": False, "other_armed": True}, "Drone 2 must be"),
         ({"battery_pct": 80.0}, "Battery 80%"),
         ({"params": {"FENCE_ENABLE": 0.0, "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0}}, "Fence"),
         ({"params": {"FENCE_ENABLE": 1.0, "FS_THR_ENABLE": 0.0, "BATT_FS_LOW_ACT": 2.0}}, "Radio failsafe is OFF"),
@@ -150,7 +167,7 @@ def test_every_lock_condition():
     assert not ok_s
     assert any("stick" in m for m in miss_s)
     assert any("5-min" in m for m in miss_s)
-    print("PASS test_every_lock_condition (19 single-condition gates)", flush=True)
+    print(f"PASS test_every_lock_condition ({len(cases) + 3} single-condition gates)", flush=True)
 
 
 def test_confirmation_resets_and_control_classification():
@@ -177,16 +194,42 @@ def test_confirmation_resets_and_control_classification():
     why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=False, now_mono=now_m + 305)
     assert "expired" in why and st.unlock_ts is None
 
-    # PILOT HAS CONTROL vs FAILSAFE
-    assert sfl.classify_flight_control(
-        armed=True, current_mode="LOITER", gcs_expected_mode="GUIDED",
-        gcs_commanded_flight=True, statustexts_mono=[], now_mono=now_m,
-    ) == "PILOT HAS CONTROL"
-
-    assert sfl.classify_flight_control(
-        armed=True, current_mode="RTL", gcs_expected_mode="GUIDED",
-        gcs_commanded_flight=True, statustexts_mono=[(now_m - 1.0, "Battery Failsafe")], now_mono=now_m,
-    ) == "FAILSAFE (RTL)"
+    # PILOT HAS CONTROL vs FAILSAFE, from the modes the drone reports
+    def flying():
+        t = sfl.ControlTracker()
+        t.heartbeat("LOITER", False, now_m)
+        t.command("GUIDED")
+        t.heartbeat("LOITER", False, now_m + 1)      # old mode, still on its way
+        assert not t.lost_to_other() and not t.is_ours("GUIDED", now_m + 1)
+        t.heartbeat("GUIDED", True, now_m + 2)
+        assert t.label() == "GCS" and t.is_ours("GUIDED", now_m + 2) and not t.is_ours("GUIDED", now_m + 5)
+        return t
+    t = flying()
+    t.heartbeat("LOITER", True, now_m + 3)
+    assert t.label() == "PILOT HAS CONTROL"
+    t.heartbeat("GUIDED", True, now_m + 4)
+    assert t.lost_to_other(), "control came back without a button"
+    t = flying()
+    t.note_failsafe(now_m + 3)
+    t.heartbeat("RTL", True, now_m + 3)
+    t.heartbeat("RTL", True, now_m + 90)
+    assert t.label() == "FAILSAFE (RTL)"
+    for text_first in (True, False):                  # both orders were seen in SITL after a 9 s link loss
+        t = flying()
+        if text_first:
+            t.note_failsafe_cleared(now_m + 11.0)
+        t.heartbeat("RTL", True, now_m + 11.3)
+        if not text_first:
+            t.note_failsafe_cleared(now_m + 11.6)
+        assert t.label() == "FAILSAFE (RTL)", (text_first, t.label())
+    t = flying()                                      # no link loss: a pilot's RTL is not called a failsafe
+    t.note_failsafe_cleared(now_m + 2.5)
+    t.heartbeat("RTL", True, now_m + 3)
+    assert t.label().startswith("PILOT HAS CONTROL"), t.label()
+    t = flying()
+    t.command("RTL")
+    t.command_failed()                                # refused: GUIDED is still ours
+    assert t.expected == "GUIDED" and not t.lost_to_other()
 
     # Takeoff fallback: landed_state=IN_AIR (2) overrides low rel_alt
     assert sfl.decide_takeoff_failure_action(2, 0.1, False) == "LAND"
@@ -248,76 +291,10 @@ def test_warning_rate_limit_and_log_rotation():
         logger.close()
 
 
-class _FakeGuidedDrone:
-    """Fake MAVLink drone on local UDP for SingleFlightPage failure/takeover/alarm tests."""
-
-    def __init__(self, port: int, *, refuse_arm=False, refuse_disarm=False, pilot_takeover=False, drop_link=False):
-        self.port = port
-        self.refuse_arm = refuse_arm
-        self.refuse_disarm = refuse_disarm
-        self.pilot_takeover = pilot_takeover
-        self.drop_link = drop_link
-        self.armed = False
-        self.mode = 4
-        self.rel_alt = 0.0
-        self.landed_state = 1
-        self.cmds = []
-        self.stop_ev = threading.Event()
-        self.conn = mavutil.mavlink_connection(f"udpout:127.0.0.1:{port}", source_system=1, source_component=1)
-        self.th = threading.Thread(target=self._run, daemon=True)
-        self.th.start()
-
-    def _run(self):
-        M = mavutil.mavlink
-        last_hb = 0.0
-        t_start = time.monotonic()
-        while not self.stop_ev.is_set():
-            now = time.monotonic()
-            if self.drop_link and (now - t_start) > 1.5 and self.armed:
-                time.sleep(0.05)
-                continue
-            if now - last_hb >= 0.2:
-                last_hb = now
-                bm = M.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (M.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0)
-                self.conn.mav.heartbeat_send(M.MAV_TYPE_QUADROTOR, M.MAV_AUTOPILOT_ARDUPILOTMEGA, bm, self.mode, 3)
-                self.conn.mav.global_position_int_send(0, -353625433, 1491652370, 584000, int(self.rel_alt * 1000), 0, 0, 0, 0)
-                self.conn.mav.gps_raw_int_send(0, 3, -353625433, 1491652370, 584000, 100, 100, 0, 0, 14)
-                self.conn.mav.sys_status_send(0, 0, 0, 0, 16200, 0, 95, 0, 0, 0, 0, 0, 0)
-                self.conn.mav.extended_sys_state_send(0, self.landed_state)
-            msg = self.conn.recv_match(blocking=False)
-            if msg and msg.get_type() == "COMMAND_LONG":
-                cid = int(msg.command)
-                self.cmds.append((cid, float(msg.param1), float(msg.param2), float(msg.param7)))
-                res = M.MAV_RESULT_ACCEPTED
-                if cid == 176:
-                    self.mode = int(msg.param2)
-                elif cid == 400:
-                    if msg.param1 > 0.5:
-                        if self.refuse_arm:
-                            res = M.MAV_RESULT_FAILED
-                        else:
-                            self.armed = True
-                    else:
-                        if self.refuse_disarm:
-                            res = M.MAV_RESULT_FAILED
-                        else:
-                            self.armed = False
-                elif cid == 22:
-                    self.landed_state = 2
-                    if self.pilot_takeover:
-                        self.mode = 5  # LOITER by pilot
-                self.conn.mav.command_ack_send(cid, res)
-            time.sleep(0.02)
-
-    def stop(self):
-        self.stop_ev.set()
-        self.th.join(timeout=2.0)
-
-
 def test_fake_drone_flows_and_screenshots():
     td = tempfile.mkdtemp(prefix="sf_test_")
     logger = cc.SessionLogger(td, {})
-    d_refuse = _FakeGuidedDrone(14770, refuse_arm=True, refuse_disarm=True)
+    d_refuse = FakeCopter(14770, simulator=True, volts=12.6, hb_hz=5.0)
     hub = SharedDroneHub(
         {1: "udpin:127.0.0.1:14770", 2: "udpin:127.0.0.1:14771"},
         logger=logger,
@@ -335,20 +312,33 @@ def test_fake_drone_flows_and_screenshots():
             time.sleep(0.05)
         assert hub.get_conn_snapshot(1).get("link_ok"), "Fake drone 1 failed to connect"
 
-        # Verify simulator unlock works, and refused ARM -> refused DISARM -> sends LAND!
+        def wait(pred, t):
+            end = time.monotonic() + t
+            while time.monotonic() < end and not pred():
+                QApplication.processEvents()
+                time.sleep(0.02)
+            return pred()
+        assert wait(lambda: page._is_lock_open_for(1)[0], 6.0), page._is_lock_open_for(1)
+
+        # ARM refused: the drone is disarmed on the ground, so nothing more may be sent
+        d_refuse.refuse = {400}
         page._run_takeoff_seq(1, 5.0)
-        QApplication.processEvents()
-        sent_modes = [c[2] for c in d_refuse.cmds if c[0] == 176]
-        assert 9.0 in sent_modes, f"Expected LAND (9) fallback when ARM & DISARM refused, got {d_refuse.cmds}"
+        assert not d_refuse.armed and 9.0 not in [c[2 + 1] for c in d_refuse.cmds if c[1] == 176], d_refuse.cmds
+        # Armed, take-off refused, DISARM refused -> LAND
+        d_refuse.refuse = {22}
+        d_refuse.on_cmd = lambda c, m: d_refuse.refuse.add(400) if c == 22 else None
+        page._run_takeoff_seq(1, 5.0)
+        assert d_refuse.mode == 9, f"Expected LAND when TAKEOFF & DISARM refused, got {d_refuse.cmds}"
+        d_refuse.on_cmd, d_refuse.refuse = None, set()
 
         # Service 30s auto-disarm isolation check when single_flight armed
-        n_before = len(d_refuse.cmds)
+        n_before = len(d_refuse.flight_cmds())
         svc._arm_deadline[1] = time.monotonic() - 1.0
         hub.arm_origin[1] = "single_flight"
         svc.refresh_ui()
         time.sleep(0.1)
         assert svc._arm_deadline[1] is None
-        assert len(d_refuse.cmds) == n_before, f"ServicePage sent auto-disarm! {d_refuse.cmds[n_before:]}"
+        assert len(d_refuse.flight_cmds()) == n_before, "ServicePage sent auto-disarm!"
 
         # Capture screenshots: locked (real drone) and unlocked (simulator)
         page.resize(1366, 768)
@@ -373,7 +363,8 @@ def test_fake_drone_flows_and_screenshots():
         d_refuse.stop()
 
     # Test pilot mode takeover during takeoff
-    d_pilot = _FakeGuidedDrone(14772, pilot_takeover=True)
+    d_pilot = FakeCopter(14772, simulator=True, volts=12.6)
+    d_pilot.on_cmd = lambda c, m: threading.Timer(0.3, d_pilot.pilot, ("LOITER",)).start() if c == 22 else None
     hub2 = SharedDroneHub(
         {1: "udpin:127.0.0.1:14772", 2: "udpin:127.0.0.1:14773"},
         logger=logger,
@@ -387,10 +378,14 @@ def test_fake_drone_flows_and_screenshots():
         while time.monotonic() - t0 < 5.0 and not hub2.get_conn_snapshot(1).get("link_ok"):
             QApplication.processEvents()
             time.sleep(0.05)
+        end = time.monotonic() + 6.0
+        while time.monotonic() < end and not page2._is_lock_open_for(1)[0]:
+            QApplication.processEvents()
+            time.sleep(0.02)
         page2._run_takeoff_seq(1, 5.0)
         QApplication.processEvents()
         # After NAV_TAKEOFF triggers mode=5 (LOITER), GCS must NOT send LAND (9) or DISARM (400, 0)
-        assert not any(c[0] == 176 and c[2] == 9.0 for c in d_pilot.cmds), f"GCS overrode pilot with LAND! {d_pilot.cmds}"
+        assert not d_pilot.flight_cmds(after=d_pilot.pilot_took_at), f"GCS overrode pilot! {d_pilot.cmds}"
         assert page2._control_state_for(1) == "PILOT HAS CONTROL"
         print("PASS test_pilot_takeover_during_takeoff", flush=True)
     finally:

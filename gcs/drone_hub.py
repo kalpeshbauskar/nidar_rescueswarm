@@ -21,6 +21,7 @@ if REPO_ROOT not in sys.path:
 import control_centre as cc
 from gcs import logic
 from gcs import rtk
+from gcs import single_flight_logic as sfl
 
 CMD_SHARED_ASSIGN = 31010   # MAV_CMD_USER_1 (Stage 2)
 CMD_RELEASE_SURV = 31011    # MAV_CMD_USER_2 (Stage 2)
@@ -35,7 +36,26 @@ MAV_CMD_NAV_LAND = 21       # Decision 2: ABORT when D2 <= 15 m & <= 10 m from p
 MAV_CMD_ARM_DISARM = 400    # Round 3 Item 1: disarm if armed on ground at ABORT
 ABORT_D2_LOW_ALT_M = 15.0
 ABORT_D2_NEAR_PAD_M = 10.0
-GCS_SYSID = 254
+GCS_SYSID = sfl.GCS_SYSID
+MODE_NUMS = {"AUTO": 3, "GUIDED": 4, "RTL": 6, "LAND": 9}
+MODE_REPEAT_S = 1.0          # LAND / RTL / ABORT are repeated this often until the drone reports the mode
+MODE_WARN_S = 3.0            # after this long without the new mode, show NOT CONFIRMED
+SIM_PROOF_PARAM = "SIM_SPEEDUP"   # exists only in simulator builds (Parameters.cpp, AP_SIM_ENABLED)
+EXTRA_PARAMS = ("FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE", "FS_OPTIONS", "ARMING_CHECK", "SYSID_MYGCS",
+                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT")
+# Streams whose silence means "ask again" (a rebooted flight controller forgets every requested rate)
+WATCHED_STREAMS = ("position", "sys_status", "gps_raw", "rc", "landed_state")
+STREAM_SILENT_S = 4.0
+STREAM_RETRY_S = 5.0
+
+
+class FlightRun:
+    """One multi-step action (arm, take off, small mission, hold). Cancelled by any newer action."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.cancelled = threading.Event()
+        self.why = ""
 
 
 def is_local_127_endpoint(port: str) -> bool:
@@ -105,6 +125,8 @@ class SharedDroneHub:
                 "hb_intervals": collections.deque(maxlen=20),
                 "last_hb_rx_mono": None,
                 "last_rx_mono": None,
+                "sim_proof": "",          # what the drone itself sent that only a simulator sends
+                "hw_board": 0,            # non-zero board id from AUTOPILOT_VERSION = real hardware
             }
             for did in (1, 2)
         }
@@ -143,6 +165,7 @@ class SharedDroneHub:
                 "reboot_needed": False,
                 "conn_epoch": 0,
                 "landed_state": None,
+                "fence_breach": False,
                 "msg_ts": {},             # kind -> last monotonic timestamp
                 "hdop": None,
                 "throttle_pct": None,
@@ -187,9 +210,14 @@ class SharedDroneHub:
         self.proximity_alert = None      # (dh, dv) or None
         self._last_prox_log = 0.0
 
-        # Abort control
-        self._abort_lock = threading.Lock()
-        self._abort_active = False
+        # Who controls each drone, and the one action running per drone
+        self.ctrl = {1: sfl.ControlTracker(), 2: sfl.ControlTracker()}
+        self.run_locks = {1: threading.RLock(), 2: threading.RLock()}
+        self._runs = {1: None, 2: None}
+        self._mode_token = {1: 0, 2: 0}
+        self.mode_cmd = {1: None, 2: None}     # shown on screen, see _set_mode_cmd
+        self._mission_xfer = {1: threading.RLock(), 2: threading.RLock()}
+        self._abort_token = {1: None, 2: None}
         self._cancel_launch_cb = None
 
     def reset_for_new_flight(self):
@@ -261,7 +289,7 @@ class SharedDroneHub:
             self.conn_info[did]["port"] = self.ports[did]
             self.conn_info[did]["baud"] = self.bauds[did]
             self.conn_info[did]["connected_requested"] = True
-            self.conn_info[did]["medium"] = logic.classify_connection(self.ports[did])
+            self.conn_info[did]["medium"] = self._classify(did)
             self.conn_info[did]["seen_sysid"] = None
             self.conn_info[did]["identity_error"] = None
             self.conn_info[did]["last_open_error"] = None
@@ -274,6 +302,18 @@ class SharedDroneHub:
             self._threads.append(t)
             t.start()
 
+    def _classify(self, did: int) -> str:
+        ci = self.conn_info[did]
+        return logic.classify_connection(self.ports.get(did, ""), ci["usb_desc"], ci["usb_hwid"],
+                                         hm30_confirmed=ci["hm30_confirmed"])
+
+    def is_proven_sim(self, did: int) -> bool:
+        """True only if the port is on 127.0.0.1 AND the drone itself proved it is a simulator."""
+        with self._conn_lock:
+            ci = self.conn_info[did]
+            return bool(ci["connected_requested"] and ci["sim_proof"] and not ci["hw_board"]
+                        and is_local_127_endpoint(self.ports.get(did, "")))
+
     def connect_drone(self, did: int, port: str, baud: int = logic.DEFAULT_BAUD):
         """Connect (or reconnect) slot `did` without disturbing the other drone or plans."""
         port = (port or "").strip()
@@ -282,6 +322,10 @@ class SharedDroneHub:
         if not port:
             return
         with self._conn_lock:
+            if port != self.ports[did]:
+                # USB details and the HM30 tick belong to the OLD port
+                self.conn_info[did].update(usb_desc="", usb_hwid="", hm30_confirmed=False,
+                                           usb_looks_like_fc=False, usb_detect_reason="")
             self.ports[did] = port
             self.bauds[did] = baud
             if self.running:
@@ -290,7 +334,7 @@ class SharedDroneHub:
                 self.conn_info[did]["port"] = port
                 self.conn_info[did]["baud"] = baud
                 self.conn_info[did]["connected_requested"] = True
-                self.conn_info[did]["medium"] = logic.classify_connection(port)
+                self.conn_info[did]["medium"] = self._classify(did)
 
     def disconnect_drone(self, did: int, quiet: bool = False):
         """Disconnect slot `did` cleanly without touching the peer drone or loaded plans."""
@@ -320,11 +364,45 @@ class SharedDroneHub:
             cst.wrong_sysid = None
             cst.identity_error = None
             cst.connected_requested = False
-        with self._service_lock[did]:
-            self.service_data[did]["conn_epoch"] += 1
+        self._forget_live_data(did)
+        with d.lock:
+            d.armed, d.mode, d.mode_num = None, None, None
+        self.ctrl[did].reset()
+        self.cancel_run(did, "connection changed")
         if not quiet:
+            self.stop_mode_command(did, "disconnected by operator")
             self.event_cb(f"D{did}_LINK", "Disconnected")
             self.logger.log_message(f"D{did}_LINK", "Disconnected by operator", drone_id=did)
+
+    def _forget_live_data(self, did: int):
+        """New connection or rebooted flight controller: nothing received before may look live."""
+        d, cst = self.drones[did], self.check_states[did]
+        with d.lock:
+            d.lat = d.lon = d.rel_alt_m = d.speed_h = d.climb_rate = d.heading_deg = None
+            d.battery_v = d.battery_a = d.battery_pct = None
+            d.gps_fix = d.satellites = None
+            d.home_lat = d.home_lon = None
+        with cst.lock:
+            cst.params.clear()
+            cst.gps_fix = cst.satellites = cst.battery_pct = cst.battery_v = None
+        with self._service_lock[did]:
+            sd = self.service_data[did]
+            sd["conn_epoch"] += 1
+            sd["msg_ts"].clear()
+            sd["prearm_messages"].clear()
+            sd["current_window"].clear()
+            sd["motor_spread_window"].clear()
+            sd.update(sensors_present=0, sensors_enabled=0, sensors_health=0, vibration=None, imu=None,
+                      ekf_flags=None, ekf_vel_var=None, ekf_pos_var=None, ekf_compass_var=None,
+                      rc_channels=[], servo_outputs=[], cell_voltages=[], param_total_count=0,
+                      landed_state=None, fence_breach=False, hdop=None, throttle_pct=None,
+                      home_lat=None, home_lon=None, wind_speed_ms=None, wind_dir_deg=None,
+                      mah_used=None, min_voltage_v=None, baseline_clips=None, imbalance_since=None)
+        with self._conn_lock:
+            self.conn_info[did]["sim_proof"] = ""
+            self.conn_info[did]["hw_board"] = 0
+            self.conn_info[did]["last_hb_rx_mono"] = None
+            self.conn_info[did]["hb_intervals"].clear()
 
     def has_identity_error(self):
         with self._conn_lock:
@@ -338,20 +416,15 @@ class SharedDroneHub:
                           hm30_confirmed: bool = None):
         with self._conn_lock:
             ci = self.conn_info[did]
-            if description:
-                ci["usb_desc"] = description
-            if hwid:
-                ci["usb_hwid"] = hwid
+            ci["usb_desc"] = description or ""     # empty means unknown, never "same as the last port"
+            ci["usb_hwid"] = hwid or ""
             det = logic.detect_usb_device_kind(self.ports.get(did, ""), ci["usb_desc"], ci["usb_hwid"])
             ci["usb_looks_like_fc"] = det["looks_like_fc"]
             ci["usb_detect_reason"] = det["reason"]
             if hm30_confirmed is not None:
                 ci["hm30_confirmed"] = bool(hm30_confirmed) and (not det["looks_like_fc"])
             if ci["connected_requested"]:
-                ci["medium"] = logic.classify_connection(
-                    self.ports.get(did, ""), ci["usb_desc"], ci["usb_hwid"],
-                    hm30_confirmed=ci["hm30_confirmed"],
-                )
+                ci["medium"] = self._classify(did)
 
     def has_usb_connection(self) -> bool:
         with self._conn_lock:
@@ -371,7 +444,7 @@ class SharedDroneHub:
             return any(
                 self.conn_info[did].get("connected_requested")
                 and self.ports.get(did)
-                and not is_local_127_endpoint(self.ports[did])
+                and not self.is_proven_sim(did)
                 for did in (1, 2)
             )
 
@@ -389,7 +462,7 @@ class SharedDroneHub:
             with self.check_states[did].lock:
                 rtl_cm = self.check_states[did].params.get("RTL_ALT")
             rtl_txt = f"{rtl_cm / 100.0:.1f} m ({rtl_cm:.0f} cm)" if rtl_cm is not None else "unknown (not read yet)"
-            if not is_local_127_endpoint(port):
+            if not self.is_proven_sim(did):
                 lines.append(f"D{did} (REAL {med}): will send RTL — RTL_ALT = {rtl_txt}")
             else:
                 lines.append(f"D{did} (sim): will send RTL — RTL_ALT = {rtl_txt}")
@@ -402,6 +475,8 @@ class SharedDroneHub:
         now = time.monotonic()
         c191 = info.get("comp191_last_seen")
         info["comp191_present"] = (c191 is not None and (now - c191) <= 10.0)
+        if info["medium"] == "simulator" and not self.is_proven_sim(did):
+            info["medium"] = "localhost (not proven simulator)"
         info["link_ok"] = d["link_ok"]
         info["link_age_s"] = d["link_age_s"]
         info["link_quality_pct"] = d["link_quality_pct"]
@@ -460,6 +535,7 @@ class SharedDroneHub:
         drone = self.drones[did]
         cst = self.check_states[did]
         expected_sysid = did
+        opened_before = False
 
         while self.running and self._slot_generation.get(did) == gen:
             with self._conn_lock:
@@ -472,7 +548,7 @@ class SharedDroneHub:
             self.logger.log_message(f"D{did}_LINK", f"Opening shared link {port} @ {baud}", drone_id=did)
 
             try:
-                conn = mavutil.mavlink_connection(port, baud=baud, source_system=254,
+                conn = mavutil.mavlink_connection(port, baud=baud, source_system=GCS_SYSID,
                                                   source_component=M.MAV_COMP_ID_MISSIONPLANNER)
             except Exception as e:
                 with self._conn_lock:
@@ -495,7 +571,14 @@ class SharedDroneHub:
                 self.conns[did] = conn
                 self.conn_info[did]["last_open_error"] = None
 
+            if opened_before:
+                self._forget_live_data(did)
+            opened_before = True
             asked_streams = False
+            asked_streams_at = 0.0
+            asked_proof = 0
+            boot_ms = {}              # message type -> last time_boot_ms, to notice a reboot
+            opened_at = time.monotonic()
             asked_params_at = 0.0
             was_link_ok = False
             last_hb_out = 0.0
@@ -531,16 +614,32 @@ class SharedDroneHub:
                     was_link_ok = False
                     self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s)")
                     self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)", drone_id=did)
-                    # Auto-reconnect on serial/TCP if link stays dead > 6 s
-                    if (not port.lower().startswith("udp")) and (now - last_rx_any) > 6.0:
-                        need_reopen = True
-                        break
+                # Auto-reconnect on serial/TCP if nothing at all arrives for > 8 s
+                if (not port.lower().startswith("udp")) and (now - max(last_rx_any, opened_at)) > 8.0:
+                    self.event_cb(f"D{did}_LINK", "Nothing received for 8 s: reopening the port")
+                    need_reopen = True
+                    break
+
+                if asked_streams and drone.is_link_ok(now) and (now - asked_streams_at) >= STREAM_RETRY_S:
+                    with self._service_lock[did]:
+                        mts = dict(self.service_data[did]["msg_ts"])
+                    if any(now - mts.get(k, asked_streams_at) > STREAM_SILENT_S for k in WATCHED_STREAMS):
+                        asked_streams_at = now
+                        self._request_streams(conn, did, expected_sysid, M)
+                        if all(now - mts[k] > STREAM_SILENT_S - 1.2 for k in ("position", "sys_status") if k in mts) \
+                                and "position" in mts and drone.armed is False:
+                            # Heartbeats but nothing else: the flight controller probably rebooted
+                            self.event_cb(f"D{did}_ALERT", "Live data stopped (reboot?): old data deleted, asking again")
+                            self._forget_live_data(did)
 
                 if cst.sysid is not None and (now - asked_params_at) >= 3.0:
                     with cst.lock:
-                        extra_p = ("FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE",
-                                   "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT")
-                        missing = [n for n in tuple(logic.PARAM_NAMES) + extra_p if n not in cst.params]
+                        missing = [n for n in tuple(logic.PARAM_NAMES) + EXTRA_PARAMS if n not in cst.params]
+                    if is_local_127_endpoint(port) and asked_proof < 10 and not self.conn_info[did]["sim_proof"]:
+                        asked_proof += 1
+                        missing.append(SIM_PROOF_PARAM)
+                    if self.conn_info[did]["sim_proof"] and "SIM_BATT_VOLTAGE" not in cst.params:
+                        missing.append("SIM_BATT_VOLTAGE")
                     if missing:
                         asked_params_at = now
                         for name in missing:
@@ -693,13 +792,17 @@ class SharedDroneHub:
                     if src_comp in (1, cc.MAV_COMP_ONBOARD_COMPUTER):
                         raw_text = msg.text if isinstance(msg.text, str) else msg.text.decode("utf-8", "replace")
                         txt = raw_text.strip("\x00 ").strip()
+                        if src_comp == 1 and sfl.is_active_failsafe_text(txt):
+                            self.ctrl[did].note_failsafe(time.monotonic())
+                        elif src_comp == 1 and "failsafe cleared" in txt.lower():
+                            self.ctrl[did].note_failsafe_cleared(time.monotonic())
                         if src_comp == 1 and not txt.startswith("NIDAR "):
                             with self._service_lock[did]:
                                 sd = self.service_data[did]
                                 sd["statustexts"].append((time.strftime("%H:%M:%S"), txt))
                                 sd["statustexts_mono"].append((time.monotonic(), txt))
                                 tl = txt.lower()
-                                if "prearm" in tl or "arm:" in tl or "check" in tl:
+                                if tl.startswith(("prearm:", "arm:")):
                                     sd["prearm_messages"].append(txt)
                                 if any(k in tl for k in ("calibrat", "place vehicle", "compass", "accel", "gyro", "baro", "success", "failed")):
                                     sd["last_cal_text"] = txt
@@ -726,6 +829,19 @@ class SharedDroneHub:
                 now = time.monotonic()
                 now_wall = time.time()
                 changed = False
+                tb = getattr(msg, "time_boot_ms", None)
+                if tb is not None:
+                    last_tb, last_at = boot_ms.get(mtype, (tb, now))
+                    # Uptime must grow with real time. 5 s are allowed for radio delay.
+                    if tb < last_tb - 2000 or tb < last_tb + (now - last_at) * 1000.0 - 5000:
+                        self.event_cb(f"D{did}_ALERT", "FLIGHT CONTROLLER REBOOTED: old data deleted, confirmations cleared")
+                        self.logger.log_message(f"D{did}_ALERT", "flight controller reboot detected", drone_id=did)
+                        boot_ms.clear()
+                        self._forget_live_data(did)
+                        self.ctrl[did].reset()
+                        self.cancel_run(did, "flight controller rebooted")
+                        asked_streams, asked_proof, asked_params_at = False, 0, 0.0
+                    boot_ms[mtype] = (tb, now)
                 if mtype == "HEARTBEAT":
                     if msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
                         continue
@@ -753,6 +869,8 @@ class SharedDroneHub:
                         drone.armed = new_armed
                         conn.target_system = src_sys
                         conn.target_component = 1
+                        mode_now = drone.mode
+                    self.ctrl[did].heartbeat(mode_now, new_armed, now)
                     if disarmed_now:
                         self._on_drone_disarmed(did)
                     with cst.lock:
@@ -770,6 +888,7 @@ class SharedDroneHub:
                         ci["last_hb_rx_mono"] = now
                     if not asked_streams:
                         asked_streams = True
+                        asked_streams_at = now
                         self._request_streams(conn, did, src_sys, M)
                         self.refresh_params(did)
                         asked_params_at = now
@@ -781,6 +900,25 @@ class SharedDroneHub:
                     fw = f"ArduCopter {maj}.{min_}.{pat}" if v else "ArduCopter"
                     with self._conn_lock:
                         self.conn_info[did]["firmware_version"] = fw
+                        self.conn_info[did]["hw_board"] = int(getattr(msg, "board_version", 0) or 0)
+
+                elif mtype == "SIMSTATE":
+                    with self._conn_lock:
+                        self.conn_info[did]["sim_proof"] = "SIMSTATE message"
+
+                elif mtype == "FENCE_STATUS":
+                    # ArduCopter 4.4.4 sends NO text for a fence breach, only this message
+                    breached = bool(msg.breach_status)
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["fence"] = now
+                        new_breach = breached and not sd["fence_breach"]
+                        sd["fence_breach"] = breached
+                        if new_breach:
+                            sd["statustexts"].append((time.strftime("%H:%M:%S"), "Fence breach"))
+                            sd["statustexts_mono"].append((now, "Fence breach"))
+                    if new_breach:
+                        self.ctrl[did].note_failsafe(now)
 
                 elif mtype == "GLOBAL_POSITION_INT":
                     lat, lon = msg.lat / 1e7, msg.lon / 1e7
@@ -978,8 +1116,8 @@ class SharedDroneHub:
                         sd = self.service_data[did]
                         sd["msg_ts"]["battery"] = now
                         volts = [int(v) for v in (getattr(msg, "voltages", ()) or ()) if 0 < int(v) < 65535]
-                        if volts:
-                            sd["cell_voltages"] = volts
+                        # Without a cell monitor ArduCopter puts the PACK voltage into cell 1
+                        sd["cell_voltages"] = volts if len(volts) >= 2 and max(volts) <= 5000 else []
                         mc = int(getattr(msg, "current_consumed", -1))
                         if mc >= 0:
                             sd["mah_used"] = float(mc)
@@ -1019,6 +1157,9 @@ class SharedDroneHub:
                     pcnt = int(getattr(msg, "param_count", 0))
                     with cst.lock:
                         cst.params[pid] = pval
+                    if pid.startswith("SIM_"):
+                        with self._conn_lock:
+                            self.conn_info[did]["sim_proof"] = f"parameter {pid}"
                     with self._service_lock[did]:
                         self.service_data[did]["param_types"][pid] = ptype
                         self.service_data[did]["param_rx_seq"][pid] = (
@@ -1079,8 +1220,14 @@ class SharedDroneHub:
                 time.sleep(1.0)
 
     def _apply_swapped_ports(self, p1, b1, p2, b2, req1, req2):
+        keys = ("usb_desc", "usb_hwid", "hm30_confirmed", "usb_looks_like_fc", "usb_detect_reason")
+        with self._conn_lock:      # the USB details and HM30 tick move with their port
+            m1, m2 = ({k: self.conn_info[d][k] for k in keys} for d in (1, 2))
         self.disconnect_drone(1, quiet=True)
         self.disconnect_drone(2, quiet=True)
+        with self._conn_lock:
+            self.conn_info[1].update(m2)
+            self.conn_info[2].update(m1)
         if req1 and p1:
             self.connect_drone(1, p1, b1)
         if req2 and p2:
@@ -1135,7 +1282,7 @@ class SharedDroneHub:
         # Per-drone 57600 HM30 link stream rates: keep position 5 Hz, landed_state 2 Hz,
         # attitude 3 Hz, vfr_hud 2 Hz, wind/battery_status 0.5 Hz, others 1 Hz.
         for msg_id, hz in ((30, 3), (33, 5), (24, 1), (1, 1), (42, 1), (74, 2), (242, 0.2),
-                           (65, 1), (36, 1), (241, 1), (193, 1), (245, 2), (147, 0.5), (168, 0.5)):
+                           (65, 1), (36, 1), (241, 1), (193, 1), (245, 2), (147, 0.5), (168, 0.5), (162, 1)):
             try:
                 with self.send_locks[did]:
                     conn.mav.command_long_send(
@@ -1164,10 +1311,7 @@ class SharedDroneHub:
             conn = self.conns.get(did)
             if conn is None:
                 continue
-            for name in tuple(logic.PARAM_NAMES) + (
-                "FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE",
-                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT",
-            ):
+            for name in tuple(logic.PARAM_NAMES) + EXTRA_PARAMS:
                 self._send_param_read(conn, did, did, name)
 
     # ------------------------------------------------------------------ Stage 3 SERVICE Helpers
@@ -1246,13 +1390,17 @@ class SharedDroneHub:
         return False, got, f"MISMATCH: wrote {value:g}, read back {got:g}"
 
     def send_command_long_ack(self, did: int, cmd_id: int, p1=0, p2=0, p3=0, p4=0,
-                              p5=0, p6=0, p7=0, timeout: float = 2.0, target_comp: int = 1):
-        """Send COMMAND_LONG and wait for COMMAND_ACK. Returns (ok, result_int_or_None, msg)."""
+                              p5=0, p6=0, p7=0, timeout: float = 2.0, target_comp: int = 1, run: FlightRun = None):
+        """Send COMMAND_LONG and wait for COMMAND_ACK. Returns (ok, result_int_or_None, msg).
+        With run: never sent once that run is cancelled (checked under the same lock as cancel_run)."""
         if did not in self.conns or not self.drones[did].is_link_ok():
             return False, None, "NO LINK"
         self.clear_acks(did, cmd_id)
-        if not self.send_command_long(did, cmd_id, p1, p2, p3, p4, p5, p6, p7, target_comp=target_comp):
-            return False, None, "SEND ERR"
+        with self.run_locks[did]:
+            if run is not None and run.cancelled.is_set():
+                return False, None, "CANCELLED"
+            if not self.send_command_long(did, cmd_id, p1, p2, p3, p4, p5, p6, p7, target_comp=target_comp):
+                return False, None, "SEND ERR"
         res = self.wait_ack(did, cmd_id, timeout)
         if res is None:
             self.logger.log_command(f"SVC_CMD_{cmd_id}", did, "NO_REPLY", "")
@@ -1384,6 +1532,7 @@ class SharedDroneHub:
                 "reboot_needed": sd["reboot_needed"],
                 "conn_epoch": sd["conn_epoch"],
                 "landed_state": sd["landed_state"],
+                "fence_breach": sd["fence_breach"],
                 "msg_ts": dict(sd["msg_ts"]),
                 "hdop": sd["hdop"],
                 "throttle_pct": sd["throttle_pct"],
@@ -1408,9 +1557,267 @@ class SharedDroneHub:
 
     def run_prearm_checks(self, did: int) -> tuple:
         """Send MAV_CMD_RUN_PREARM_CHECKS (401) on the single shared connection."""
+        ok, res, msg = self.send_command_long_ack(did, 401, timeout=2.5)
+        # Old texts are deleted when SYS_STATUS says the checks pass, never just because we asked.
+        return ok, res, msg
+
+    # ------------------------------------------------------------------ Who may command, and is it flying?
+    def data_age(self, did: int, kind: str) -> float:
         with self._service_lock[did]:
-            self.service_data[did]["prearm_messages"].clear()
-        return self.send_command_long_ack(did, 401, timeout=2.5)
+            ts = self.service_data[did]["msg_ts"].get(kind)
+        return float("inf") if ts is None else time.monotonic() - ts
+
+    def air_state(self, did: int) -> str:
+        """'GROUND', 'AIR' or 'UNKNOWN', from FRESH data only."""
+        d = self.drones[did]
+        if not d.is_link_ok():
+            return "UNKNOWN"
+        with d.lock:
+            armed, alt = d.armed, d.rel_alt_m
+        if armed is False:
+            return "GROUND"           # ArduCopter's motors are stopped
+        with self._service_lock[did]:
+            landed = self.service_data[did]["landed_state"]
+        if landed in (1, 2, 3, 4) and self.data_age(did, "landed_state") <= 2.5:
+            return "GROUND" if landed == 1 else "AIR"
+        if alt is not None and alt > 1.0 and self.data_age(did, "position") <= 2.0:
+            return "AIR"
+        return "UNKNOWN"
+
+    def begin_run(self, did: int, name: str) -> FlightRun:
+        with self.run_locks[did]:
+            self.cancel_run(did, f"replaced by {name}")
+            self._runs[did] = FlightRun(name)
+            return self._runs[did]
+
+    def end_run(self, did: int, run: FlightRun):
+        with self.run_locks[did]:
+            if self._runs[did] is run:
+                self._runs[did] = None
+
+    def active_run(self, did: int) -> str:
+        r = self._runs[did]
+        return r.name if r is not None else ""
+
+    def cancel_run(self, did: int, why: str):
+        with self.run_locks[did]:
+            r = self._runs[did]
+            if r is not None:
+                r.why = why
+                r.cancelled.set()
+                self._runs[did] = None
+
+    def confirm_control(self, did: int, mode: str, settle_s: float = 0.0, run: FlightRun = None) -> tuple:
+        """Ask the drone NOW whether it is still in `mode` commanded by this GCS.
+
+        Needed before every automatic command. Asks for a fresh HEARTBEAT (MAV_CMD_REQUEST_MESSAGE) and
+        only believes one that arrived after the drone's ACK, so a mode the pilot chose before the ACK is seen
+        even on a slow link. settle_s also watches the mode for that long first.
+        Returns (ok, why); why is 'OK', 'CANCELLED', 'NOT OURS' or 'NO LINK'."""
+        ctrl = self.ctrl[did]
+
+        def state():
+            if run is not None and run.cancelled.is_set():
+                return "CANCELLED"
+            if ctrl.lost_to_other() or ctrl.expected != mode:
+                return "NOT OURS"
+            return "OK" if ctrl.is_ours(mode) else "NO LINK"
+
+        end = time.monotonic() + settle_s
+        while time.monotonic() < end:
+            if state() != "OK":
+                return False, state()
+            time.sleep(0.05)
+        for _ in range(2):
+            self.clear_acks(did, 512)
+            if self.send_command_long(did, 512, p1=0):
+                ts = self._wait_ack_time(did, 512, 1.2)
+                t_end = time.monotonic() + 1.6
+                while ts is not None and time.monotonic() < t_end:
+                    st = state()
+                    if st in ("CANCELLED", "NOT OURS"):
+                        return False, st
+                    if ctrl.last_hb is not None and ctrl.last_hb > ts:
+                        return st == "OK", st
+                    time.sleep(0.02)
+            if state() in ("CANCELLED", "NOT OURS"):
+                return False, state()
+        return False, "NO LINK"
+
+    # ------------------------------------------------------------------ LAND / RTL / ABORT until confirmed
+    def _set_mode_cmd(self, did: int, token: int, **kw):
+        with self.run_locks[did]:
+            if self._mode_token[did] != token:
+                return
+            cur = dict(self.mode_cmd[did] or {})
+            cur.update(kw)
+            self.mode_cmd[did] = cur
+        if self._abort_token[did] == token and "state" in kw:
+            names = {"CONFIRMED": "ACCEPTED", "ON GROUND": "ACCEPTED"}
+            d = self.drones[did]
+            with d.lock:
+                d.abort_status = names.get(kw["state"], kw["state"])
+                d.abort_detail = cur.get("detail", "")
+
+    def mode_command_text(self, did: int) -> tuple:
+        """(text, is_problem, still_sending) for the screen."""
+        mc = self.mode_cmd[did]
+        if not mc:
+            return "", False, False
+        st, tgt = mc["state"], mc["target"]
+        if st == "NOT CONFIRMED":
+            return (f"DRONE {did}: {tgt} NOT CONFIRMED after {time.monotonic() - mc['t0']:.0f} s "
+                    f"({mc.get('detail', '')}). PILOT: TAKE OVER WITH THE RADIO CONTROLLER."), True, bool(mc["active"])
+        if st == "SENDING":
+            return f"DRONE {did}: sending {tgt} ({mc.get('detail', '')})", False, True
+        if st == "WAITING":
+            return f"DRONE {did}: {mc.get('detail', '')}", True, True
+        return f"DRONE {did}: {tgt}: {st} {mc.get('detail', '')}".rstrip(), False, False
+
+    def stop_mode_command(self, did: int, why: str):
+        with self.run_locks[did]:
+            self._mode_token[did] += 1
+            mc = self.mode_cmd[did]
+            if mc and mc["active"]:
+                self.mode_cmd[did] = dict(mc, active=False, state="STOPPED", detail=f"({why})")
+
+    def _new_mode_token(self, did: int, target: str, source: str) -> int:
+        with self.run_locks[did]:
+            self.cancel_run(did, f"{source}")
+            self._mode_token[did] += 1
+            self.mode_cmd[did] = {"target": target, "source": source, "state": "SENDING", "detail": "",
+                                  "active": True, "t0": time.monotonic()}
+            return self._mode_token[did]
+
+    def command_mode_until_confirmed(self, did: int, target: str, source: str):
+        """A PERSON pressed LAND or RETURN HOME: send at once, even on a dead-looking link, and repeat."""
+        tok = self._new_mode_token(did, target, source)
+        threading.Thread(target=self._repeat_mode, args=(did, tok, target), daemon=True, name=f"{target}{did}").start()
+
+    def _repeat_mode(self, did: int, tok: int, target: str, cmd_id: int = 176, until_refused: bool = False) -> str:
+        """Repeat until the drone REPORTS the mode, somebody else changes the mode, or a newer command."""
+        ctrl = self.ctrl[did]
+        before = ctrl.mode
+        ctrl.command(target)
+        first = None
+        last, tries, acked, refused, hold_fire = -1e9, 0, None, "", False
+        t0 = time.monotonic()
+        while self.running:
+            now = time.monotonic()
+            with ctrl.lock:
+                mode, hb, owner, armed = ctrl.mode, ctrl.last_hb, ctrl.owner, ctrl.armed
+            new_hb = first is not None and hb is not None and hb > first
+            if new_hb and mode == target:
+                self._set_mode_cmd(did, tok, state="CONFIRMED", detail=f"(drone reports {target})", active=False)
+                self.logger.log_command(f"MODE_{target}", did, "CONFIRMED", f"{tries} sent")
+                return "CONFIRMED"
+            if new_hb and armed is False and hb > first + 1.0:
+                self._set_mode_cmd(did, tok, state="ON GROUND", detail="(drone reports DISARMED)", active=False)
+                return "ON GROUND"
+            if new_hb and owner == "OTHER":
+                self._set_mode_cmd(did, tok, state="STOPPED", detail=f"({ctrl.label()}, drone reports {mode})", active=False)
+                self.logger.log_command(f"MODE_{target}", did, "STOPPED", f"drone reports {mode}")
+                return "OTHER"
+            if owner == "NONE":
+                ctrl.command(target)      # link was reopened or drone rebooted meanwhile
+            # An ACK means ArduCopter DID change mode. If a later heartbeat still shows a pilot mode, the pilot
+            # switched back before we saw it: stop sending, only watch.
+            if acked is not None and hb is not None and hb > acked and mode == before and before not in sfl.GCS_MODES:
+                hold_fire = True
+            if not hold_fire and now - last >= MODE_REPEAT_S:
+                with self.run_locks[did]:
+                    if self._mode_token[did] != tok:
+                        return "REPLACED"
+                    self.clear_acks(did, cmd_id)
+                    if cmd_id == 176:
+                        sent = self.send_command_long(did, 176, p1=1, p2=float(MODE_NUMS[target]))
+                    else:
+                        sent = self.send_command_long(did, cmd_id, confirmation=min(tries, 255))
+                last = now
+                if sent:
+                    tries += 1
+                    first = first if first is not None else time.monotonic()
+                    self.logger.log_command(f"MODE_{target}", did, "SENT", f"attempt {tries}")
+            got = self._pop_ack(did, cmd_id)
+            if got is not None:
+                if got[1] == 0:
+                    acked, refused = got[0], ""
+                else:
+                    refused = cc.MAV_RESULT_NAMES.get(got[1], f"CODE_{got[1]}")
+                    if until_refused:
+                        return "REFUSED"
+            age = "no data from drone" if hb is None or now - hb > 2.0 else f"drone reports {mode}"
+            det = f"{age}, sent {tries}x" + (f", drone answered {refused}" if refused else "")
+            det += ", port is closed" if did not in self.conns else ""
+            det += ", stopped sending" if hold_fire else ""
+            st = "NOT CONFIRMED" if now - t0 > MODE_WARN_S else "SENDING"
+            self._set_mode_cmd(did, tok, state=st, detail=det)
+            if self._mode_token[did] != tok:
+                return "REPLACED"
+            time.sleep(0.05)
+        return "STOPPED"
+
+    def auto_land_or_disarm(self, did: int, reason: str, status_cb, run: FlightRun):
+        """A step FAILED and no person pressed anything. Make the drone safe, but only while the drone proves
+        that this GCS still has control. If the link is lost, wait for it: never send blind."""
+        with self.run_locks[did]:
+            if run.cancelled.is_set():
+                return
+            tok = self._new_mode_token(did, "LAND", reason)
+        ctrl = self.ctrl[did]
+        hold = ctrl.expected
+        settle = 3.0
+        while self.running and self._mode_token[did] == tok:
+            ok, why = self.confirm_control(did, hold, settle_s=settle)
+            if self._mode_token[did] != tok:
+                return
+            if why == "NOT OURS":
+                who = ctrl.label() if ctrl.armed else "drone is disarmed or not in our mode"
+                self._set_mode_cmd(did, tok, state="STOPPED", detail=f"({who})", active=False)
+                status_cb(f"{reason}. Nothing sent: {who}", "#fbbf24")
+                return
+            if not ok:
+                self._set_mode_cmd(did, tok, state="WAITING",
+                                   detail=f"{reason}: LAND will be sent when the link is back. PILOT: BE READY.")
+                settle = 0.5
+                time.sleep(0.2)
+                continue
+            air = self.air_state(did)
+            if ctrl.armed is False:
+                self._set_mode_cmd(did, tok, state="ON GROUND", detail="(disarmed)", active=False)
+                status_cb(f"{reason}. Drone is DISARMED on the ground", "#fbbf24")
+                return
+            if air == "GROUND":
+                with self.run_locks[did]:
+                    if self._mode_token[did] != tok:
+                        return
+                    self.clear_acks(did, MAV_CMD_ARM_DISARM)
+                    self.send_command_long(did, MAV_CMD_ARM_DISARM, p1=0)
+                if self.wait_ack(did, MAV_CMD_ARM_DISARM, 2.0) == 0:
+                    self._set_mode_cmd(did, tok, state="ON GROUND", detail="(disarmed)", active=False)
+                    status_cb(f"{reason} -> DISARMED on the ground", "#fbbf24")
+                    return
+                ok, why = self.confirm_control(did, hold)     # DISARM refused: land, if still ours
+                if not ok:
+                    continue
+            with self.run_locks[did]:
+                if self._mode_token[did] != tok or not ctrl.is_ours(hold):
+                    continue
+                ctrl.command("LAND")
+                self.clear_acks(did, 176)
+                self.send_command_long(did, 176, p1=1, p2=9.0)
+            status_cb(f"{reason} -> LAND sent", "#f87171")
+            t_end = time.monotonic() + 2.5
+            while time.monotonic() < t_end and not ctrl.lost_to_other():
+                if ctrl.is_ours("LAND"):
+                    self._set_mode_cmd(did, tok, state="CONFIRMED", detail="(drone reports LAND)", active=False)
+                    status_cb(f"{reason} -> drone is LANDING", "#fbbf24")
+                    return
+                time.sleep(0.05)
+            if not ctrl.lost_to_other():
+                ctrl.command_failed()       # still in our old mode: check control and try again
+            self._set_mode_cmd(did, tok, state="NOT CONFIRMED", detail=f"{reason}, trying again")
+            settle = 0.0
 
     # ------------------------------------------------------------------ Commands
     def send_command_long(self, did: int, cmd_id: int, p1=0, p2=0, p3=0, p4=0,
@@ -1576,7 +1983,7 @@ class SharedDroneHub:
             return False
         d2 = self.drones[2]
         with d2.lock:
-            if not d2.is_link_ok(now_mono) or d2.abort_triggered:
+            if not d2.is_link_ok(now_mono) or d2.abort_triggered or self._pilot_mode(2):
                 return False
             batt = d2.battery_pct
             t_start = d2.took_off_at
@@ -1634,10 +2041,18 @@ class SharedDroneHub:
         threading.Thread(target=self._send_pad_clear_worker, args=(chosen,),
                          daemon=True, name=f"PadClearD{chosen}").start()
 
+    def _pilot_mode(self, did: int) -> bool:
+        """Reported mode is one only a pilot flies (Loiter, AltHold, ...): send nothing by ourselves."""
+        m = self.ctrl[did].mode
+        return bool(m) and m not in sfl.GCS_MODES + ("RTL", "LAND")
+
     def _send_pad_clear_worker(self, did: int):
         try:
             for attempt in range(1, 6):
                 if not self.running or self.drones[did].abort_triggered:
+                    return
+                if self._pilot_mode(did):
+                    self.logger.log_command("PAD_CLEAR", did, "SKIPPED", "pilot has control")
                     return
                 self.clear_acks(did, CMD_PAD_CLEAR)
                 self.send_command_int(did, CMD_PAD_CLEAR, p1=1.0,
@@ -1719,6 +2134,24 @@ class SharedDroneHub:
                     return None
                 self._ack_cond[did].wait(timeout=min(0.1, rem))
 
+    def _pop_ack(self, did: int, cmd_id: int):
+        """(time, result) of a waiting ACK, or None. Does not wait."""
+        with self._ack_cond[did]:
+            for idx, (ts, cid, res) in enumerate(self._ack_boxes[did]):
+                if cid == cmd_id:
+                    del self._ack_boxes[did][idx]
+                    return ts, res
+        return None
+
+    def _wait_ack_time(self, did: int, cmd_id: int, timeout: float):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and self.running:
+            got = self._pop_ack(did, cmd_id)
+            if got is not None:
+                return got[0]
+            time.sleep(0.01)
+        return None
+
     # ------------------------------------------------------------------ Upload via shared link
     def _wait_mission_msg(self, did: int, kinds: tuple, timeout: float, predicate=None):
         end = time.monotonic() + timeout
@@ -1744,7 +2177,7 @@ class SharedDroneHub:
         id_err, id_msg = self.has_identity_error()
         if id_err:
             return False, f"BLOCKED: {id_msg}"
-        if not is_local_127_endpoint(self.ports.get(did, "")):
+        if not self.is_proven_sim(did):
             return False, "BLOCKED: Plan upload to real drone is disabled in Stage 1 (watch & ABORT only)."
 
         from pymavlink import mavutil
@@ -1817,6 +2250,10 @@ class SharedDroneHub:
 
     def _upload_kind(self, conn, did, items, kind, progress_cb, base_pct, span_pct, M, timeout):
         label = {0: "mission", 1: "fence", 2: "rally"}.get(kind, f"type{kind}")
+        with self._mission_xfer[did]:
+            self._upload_kind_locked(conn, did, items, kind, label, progress_cb, base_pct, span_pct, M, timeout)
+
+    def _upload_kind_locked(self, conn, did, items, kind, label, progress_cb, base_pct, span_pct, M, timeout):
         with self._mission_cond[did]:
             for q in self._mission_boxes[did].values():
                 q.clear()
@@ -1852,6 +2289,13 @@ class SharedDroneHub:
 
     def _verify_kind(self, conn, did, items, kind, progress_cb, base_pct, span_pct, timeout):
         label = {0: "mission", 1: "fence", 2: "rally"}.get(kind, f"type{kind}")
+        with self._mission_xfer[did]:
+            self._verify_kind_locked(conn, did, items, kind, label, progress_cb, base_pct, span_pct)
+
+    def _verify_kind_locked(self, conn, did, items, kind, label, progress_cb, base_pct, span_pct):
+        with self._mission_cond[did]:
+            for q in self._mission_boxes[did].values():
+                q.clear()
         with self.send_locks[did]:
             conn.mav.mission_request_list_send(did, 1, kind)
         c = self._wait_mission_msg(
@@ -1876,6 +2320,10 @@ class SharedDroneHub:
             if (got is None or got.command != cmd or abs(got.x - lat * 1e7) > 2
                     or abs(got.y - lon * 1e7) > 2 or abs(got.z - alt) > 0.05):
                 raise RuntimeError(f"Stored {label} item {n} differs.")
+            if kind == 0 and cmd in (16, 21, 22) and (got.frame in (3, 6)) != (frame in (3, 6)):
+                raise RuntimeError(f"Stored {label} item {n} has another height reference.")
+            if kind == 0 and cmd == 178 and abs(got.param2 - p[1]) > 0.05:
+                raise RuntimeError(f"Stored {label} item {n} has another speed.")
             if progress_cb:
                 progress_cb(int(base_pct + span_pct * (n + 1) / max(1, len(items))),
                             f"Checking {label} {n + 1}/{len(items)}")
@@ -1887,8 +2335,13 @@ class SharedDroneHub:
         conn = self.conns.get(did)
         if conn is None or not self.drones[did].is_link_ok():
             return False, f"FAILED: Drone {did} not connected."
+        id_err = self.conn_info[did].get("identity_error")
+        if id_err:
+            return False, f"BLOCKED: {id_err}"
         with self.drones[did].lock:
-            if self.drones[did].armed:
+            if self.drones[did].sysid != did:
+                return False, f"FAILED: wrong system ID (got {self.drones[did].sysid}, expected {did})."
+            if self.drones[did].armed is not False:
                 return False, f"FAILED: Drone {did} is armed. Disarm first."
         from pymavlink import mavutil
         M = mavutil.mavlink
@@ -1899,7 +2352,22 @@ class SharedDroneHub:
         except Exception as e:
             return False, f"FAILED: {e}"
 
+    def verify_small_mission(self, did: int, items: list) -> tuple:
+        """Read the stored mission back again (just before START) and compare."""
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok():
+            return False, "no link"
+        try:
+            self._verify_kind(conn, did, items, 0, None, 0, 100, 10.0)
+            return True, "OK"
+        except Exception as e:
+            return False, str(e)
+
     def fetch_drone_fence(self, did: int, timeout: float = 4.0) -> list:
+        with self._mission_xfer[did]:
+            return self._fetch_drone_fence_locked(did, timeout)
+
+    def _fetch_drone_fence_locked(self, did: int, timeout: float) -> list:
         """Read stored polygon fence vertices [(lat, lon), ...] from the drone (mission_type=1)."""
         conn = self.conns.get(did)
         if conn is None or not self.drones[did].is_link_ok():
@@ -1938,24 +2406,22 @@ class SharedDroneHub:
     def trigger_abort_rtl(self):
         if self._cancel_launch_cb is not None:
             self._cancel_launch_cb()
-        with self._abort_lock:
-            if self._abort_active:
-                return
-            self._abort_active = True
         for did in (1, 2):
             with self.drones[did].lock:
                 self.drones[did].abort_triggered = True
         self.event_cb("ABORT", "ABORT ALL / RETURN HOME confirmed — cancelling launch & sending RTL")
         self.logger.log_command("ABORT_RTL", 0, "CONFIRMED", "Operator confirmed ABORT ALL")
         for did in (1, 2):
-            threading.Thread(target=self._abort_drone_worker, args=(did,), daemon=True,
+            tok = self._new_mode_token(did, "RTL", "ABORT")
+            self._abort_token[did] = tok
+            threading.Thread(target=self._abort_drone_worker, args=(did, tok), daemon=True,
                              name=f"AbortD{did}").start()
 
     def _d2_low_near_pad(self) -> bool:
         """Decision 2: True if D2 is armed, <= 15 m alt, and within 10 m of its pad."""
         d2 = self.drones[2]
         with d2.lock:
-            if not d2.armed or not d2.is_link_ok():
+            if not d2.armed or not d2.is_link_ok() or self.data_age(2, "position") > 2.0:
                 return False
             if d2.rel_alt_m is None or d2.rel_alt_m > ABORT_D2_LOW_ALT_M:
                 return False
@@ -1964,109 +2430,47 @@ class SharedDroneHub:
             return cc.geo_dist_m((d2.lat, d2.lon), (d2.home_lat, d2.home_lon)) <= ABORT_D2_NEAR_PAD_M
 
     def _armed_on_ground(self, did: int) -> bool:
-        """Round 3 Item 1: True if drone is armed on the ground (< 1.0 m alt) -> DISARM, not RTL."""
+        """Armed and FRESH data says on the ground: DISARM, not RTL. Old height never counts."""
         d = self.drones[did]
         with d.lock:
-            return bool(d.armed is True and (d.rel_alt_m is None or d.rel_alt_m < 1.0))
+            armed, alt = d.armed, d.rel_alt_m
+        if armed is not True or self.air_state(did) == "AIR" or not d.is_link_ok():
+            return False
+        return alt is not None and alt < 1.0 and self.data_age(did, "position") <= 2.0
 
-    def _abort_drone_worker(self, did: int):
-        drone = self.drones[did]
-        accepted = False
-        try:
-            # Round 3 Item 1: If armed on the ground (< 1 m), DISARM — never send RTL!
-            if self._armed_on_ground(did):
-                for attempt in range(1, cc.ABORT_MAX_RETRIES + 1):
-                    self.clear_acks(did, MAV_CMD_ARM_DISARM)
-                    with drone.lock:
-                        drone.abort_status = "DISARMING"
-                        drone.abort_detail = f"armed on ground ({attempt}/{cc.ABORT_MAX_RETRIES})"
-                    self.send_command_long(did, MAV_CMD_ARM_DISARM, p1=0, confirmation=attempt - 1)
-                    self.logger.log_command("ABORT_DISARM", did, "SENT", f"attempt {attempt}")
-                    res = self.wait_ack(did, MAV_CMD_ARM_DISARM, cc.ABORT_RETRY_INTERVAL_S)
-                    with drone.lock:
-                        is_disarmed = (drone.armed is False)
-                    if res == 0 or is_disarmed:
-                        with drone.lock:
-                            drone.abort_status = "ACCEPTED"
-                            drone.abort_detail = "DISARMED ON GROUND"
-                        self.event_cb(f"D{did} ABORT", "DISARMED on ground (no RTL sent)")
-                        self.logger.log_command("ABORT_DISARM", did, "ACCEPTED", "disarmed on ground")
+    def _abort_drone_worker(self, did: int, tok: int):
+        with self._conn_lock:
+            wanted = self.conn_info[did]["connected_requested"] and bool(self.ports.get(did))
+        if not wanted:
+            self._set_mode_cmd(did, tok, state="NOT CONNECTED", detail="", active=False)
+            self.logger.log_command("ABORT_RTL", did, "NOT_CONNECTED", "")
+            return
+        # ArduCopter refuses DISARM unless it has landed, so trying it first is safe.
+        if self._armed_on_ground(did):
+            for attempt in range(1, 4):
+                with self.run_locks[did]:
+                    if self._mode_token[did] != tok:
                         return
-                return
-
-            # Decision 2: When D2 is <= 15 m and <= 10 m from its pad, send LAND FIRST!
-            # If LAND is not accepted, immediately fall back to RTL with retries.
-            if did == 2 and self._d2_low_near_pad():
-                self.clear_acks(did, MAV_CMD_NAV_LAND)
-                with drone.lock:
-                    drone.abort_status = "SENDING LAND"
-                    drone.abort_detail = "D2 low near pad"
-                self.send_command_long(did, MAV_CMD_NAV_LAND)
-                self.logger.log_command("ABORT_LAND", did, "SENT", "D2 <=15m & <=10m from pad")
-                res = self.wait_ack(did, MAV_CMD_NAV_LAND, cc.ABORT_RETRY_INTERVAL_S)
-                with drone.lock:
-                    in_land = (drone.mode == "LAND")
-                if res == 0 or in_land:
-                    detail = "LAND ACK ACCEPTED" if res == 0 else "MODE LAND"
-                    with drone.lock:
-                        drone.abort_status = "ACCEPTED"
-                        drone.abort_detail = detail
-                    self.event_cb("D2 ABORT", f"LAND ACCEPTED (staying down near pad)")
-                    self.logger.log_command("ABORT_LAND", did, "ACCEPTED", detail)
+                    self.clear_acks(did, MAV_CMD_ARM_DISARM)
+                    self.send_command_long(did, MAV_CMD_ARM_DISARM, p1=0, confirmation=attempt - 1)
+                self._set_mode_cmd(did, tok, state="SENDING", detail=f"DISARM, armed on ground ({attempt}/3)")
+                self.logger.log_command("ABORT_DISARM", did, "SENT", f"attempt {attempt}")
+                res = self.wait_ack(did, MAV_CMD_ARM_DISARM, 1.0)
+                if res == 0:
+                    self._set_mode_cmd(did, tok, state="ON GROUND", detail="DISARMED ON GROUND", active=False)
+                    self.event_cb(f"D{did} ABORT", "DISARMED on ground (no RTL sent)")
+                    self.logger.log_command("ABORT_DISARM", did, "ACCEPTED", "disarmed on ground")
                     return
-                reason = cc.MAV_RESULT_NAMES.get(res, "NO ACK") if isinstance(res, int) else "NO ACK"
-                self.event_cb("D2 ABORT", f"LAND not accepted ({reason}) — falling back to RTL")
-                self.logger.log_command("ABORT_LAND", did, "NOT_ACCEPTED", f"{reason}; fallback RTL")
-
-            for attempt in range(1, cc.ABORT_MAX_RETRIES + 1):
-                if not self.running:
-                    break
-                if did not in self.conns:
-                    with drone.lock:
-                        drone.abort_status = "NO LINK"
-                        drone.abort_detail = f"no connection ({attempt}/{cc.ABORT_MAX_RETRIES})"
-                    self.logger.log_command("ABORT_RTL", did, "NO_CONN",
-                                            f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}")
-                    time.sleep(cc.ABORT_RETRY_INTERVAL_S)
-                    continue
-
-                self.clear_acks(did, cc.MAV_CMD_RTL)
-                with drone.lock:
-                    drone.abort_status = "SENDING" if attempt == 1 else f"RETRY {attempt}/{cc.ABORT_MAX_RETRIES}"
-                    drone.abort_detail = f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}"
-                self.send_command_long(did, cc.MAV_CMD_RTL, confirmation=attempt - 1)
-                self.logger.log_command("ABORT_RTL", did, "SENT",
-                                        f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}")
-
-                res = self.wait_ack(did, cc.MAV_CMD_RTL, cc.ABORT_RETRY_INTERVAL_S)
-                with drone.lock:
-                    in_rtl = (drone.mode == "RTL")
-                if res == 0 or in_rtl:
-                    detail = "ACK ACCEPTED" if res == 0 else "MODE RTL"
-                    with drone.lock:
-                        drone.abort_status = "ACCEPTED"
-                        drone.abort_detail = detail
-                        # G4: DO NOT set finished_at on ABORT accept; wait for actual landing/disarm!
-                    self.event_cb(f"D{did} ABORT", f"RTL ACCEPTED ({detail})")
-                    self.logger.log_command("ABORT_RTL", did, "ACCEPTED", detail)
-                    accepted = True
-                    break
-                reason = cc.MAV_RESULT_NAMES.get(res, "NO ACK") if isinstance(res, int) else "NO ACK"
-                self.event_cb(f"D{did} ABORT", f"RTL not accepted ({reason}), retrying...")
-                self.logger.log_command("ABORT_RTL", did, "NOT_ACCEPTED",
-                                        f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}: {reason}")
-
-            if not accepted:
-                with drone.lock:
-                    if drone.mode == "RTL":
-                        drone.abort_status, drone.abort_detail = "ACCEPTED", "MODE RTL"
-                    else:
-                        drone.abort_status, drone.abort_detail = "FAILED", f"no ACK after {cc.ABORT_MAX_RETRIES} tries"
-                if drone.abort_status == "FAILED":
-                    self.event_cb(f"D{did}_ERR", f"ABORT FAILED after {cc.ABORT_MAX_RETRIES} attempts")
-                    self.logger.log_command("ABORT_RTL", did, "FAILED",
-                                            f"no ACK after {cc.ABORT_MAX_RETRIES} attempts")
-        finally:
-            if did == 2:
-                with self._abort_lock:
-                    self._abort_active = False
+                if res is not None:
+                    break                   # refused: it is not on the ground
+        if did == 2 and self._d2_low_near_pad():
+            self._set_mode_cmd(did, tok, target="LAND")
+            res = self._repeat_mode(did, tok, "LAND", cmd_id=MAV_CMD_NAV_LAND, until_refused=True)
+            self.event_cb("D2 ABORT", f"LAND near pad: {res}")
+            if res != "REFUSED":
+                return
+            self.ctrl[did].command_failed()
+            self._set_mode_cmd(did, tok, target="RTL")
+        res = self._repeat_mode(did, tok, "RTL", cmd_id=cc.MAV_CMD_RTL)
+        self.event_cb(f"D{did} ABORT", f"RTL: {res}")
+        self.logger.log_command("ABORT_RTL", did, res, "")

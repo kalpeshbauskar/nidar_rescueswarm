@@ -131,6 +131,10 @@ class LiveTelemetryPanel(QFrame):
         if not collapsible:
             self.btn_more.setVisible(False)
 
+    def set_drone(self, did: int):
+        self.did = did
+        self.lbl_title.setText(f"D{did}")
+
     def _toggle_details(self):
         self._details_open = not self._details_open
         self.details_box.setVisible(self._details_open)
@@ -179,7 +183,10 @@ class LiveTelemetryPanel(QFrame):
         if ls_ok and ls in (1, 2, 3, 4):
             self.lbl_air.setText("ON GROUND" if ls == 1 else "IN AIR")
             self.lbl_air.setStyleSheet(f"color: {'#94a3b8' if ls == 1 else '#38bdf8'}; font-size: 11px; font-weight: bold;")
-        elif hb_ok and tel.get("rel_alt_m") is not None:
+        elif hb_ok and not armed:
+            self.lbl_air.setText("ON GROUND")
+            self.lbl_air.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold;")
+        elif hb_ok and fl.is_msg_fresh(msg_ts, "position", now, link_ok) and tel.get("rel_alt_m") is not None:
             in_air = armed and float(tel["rel_alt_m"]) > 0.5
             self.lbl_air.setText("IN AIR" if in_air else "ON GROUND")
             self.lbl_air.setStyleSheet(f"color: {'#38bdf8' if in_air else '#94a3b8'}; font-size: 11px; font-weight: bold;")
@@ -292,8 +299,13 @@ class LiveTelemetryPanel(QFrame):
             self._set_val(self.nvals["climb"], "--", fl.STATUS_NODATA)
 
         # Item 9: Failsafe status
+        ctrl = hub.ctrl[x].label()
         if failsafe_active:
             self._set_val(self.nvals["fs"], f"ACT NOW: {failsafe_active['what']}", fl.STATUS_ACT)
+        elif ss.get("fence_breach"):
+            self._set_val(self.nvals["fs"], "ACT NOW: OUTSIDE FENCE", fl.STATUS_ACT)
+        elif ctrl.startswith("FAILSAFE"):
+            self._set_val(self.nvals["fs"], f"ACT NOW: {ctrl}", fl.STATUS_ACT)
         elif hb_ok:
             self._set_val(self.nvals["fs"], "GOOD: NONE", fl.STATUS_GOOD)
         else:

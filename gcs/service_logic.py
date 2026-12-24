@@ -232,6 +232,7 @@ def save_param_backup(did: int, params: dict, backup_dir: str = DEFAULT_BACKUP_D
         "timestamp_human": stamp_human,
         "timestamp_epoch": t,
         "param_count": len(params),
+        "full_count": int(expected_count or 0),     # how many the drone said it has (0 = not checked)
         "params": {str(k): float(v) for k, v in sorted(params.items())},
     }
     try:
@@ -243,6 +244,17 @@ def save_param_backup(did: int, params: dict, backup_dir: str = DEFAULT_BACKUP_D
         return True, path, record
     except Exception as e:
         return False, f"Backup write failed: {e}", None
+
+
+def latest_backup_key(did: int, backup_dir: str = DEFAULT_BACKUP_DIR):
+    """(name, mtime) of the newest backup file, to notice a new one without reading it."""
+    try:
+        names = [f for f in os.listdir(backup_dir) if f.startswith(f"drone{did}_backup_") and f.endswith(".json")]
+        if not names:
+            return None
+        return max(names), os.path.getmtime(os.path.join(backup_dir, max(names)))
+    except OSError:
+        return None
 
 
 def load_latest_backup(did: int, backup_dir: str = DEFAULT_BACKUP_DIR):

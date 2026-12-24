@@ -82,6 +82,8 @@ class Round2Drone:
             "RALLY_LIMIT_KM": 0.3,
             "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0, "FS_GCS_ENABLE": 1.0,
             "GPS_HDOP_GOOD": 140.0, "FS_EKF_THRESH": 0.8, "BATT_LOW_VOLT": 21.0,
+            "ARMING_CHECK": 1.0, "SYSID_MYGCS": 254.0,
+            "SIM_SPEEDUP": 1.0, "SIM_BATT_VOLTAGE": 25.2,    # proof that this is a simulator
         }
         self._conn = self._comp = None
 
@@ -134,7 +136,7 @@ class Round2Drone:
                 conn.mav.home_position_send(int(self.home_lat * 1e7), int(self.home_lon * 1e7), 584000,
                                             0, 0, 0, [1, 0, 0, 0], 0, 0, 0)
                 conn.mav.gps_raw_int_send(0, 6, int(self.lat * 1e7), int(self.lon * 1e7), 584000, 70, 90, 0, 0, 18)
-                s_bits = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 23) | (1 << 28)
+                s_bits = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 15) | (1 << 24) | (1 << 28)   # 24 = logging
                 conn.mav.sys_status_send(s_bits, s_bits, s_bits, 500, 24800, 1200, self.batt, 0, 0, 0, 0, 0, 0)
                 conn.mav.ekf_status_report_send(31, 0.05, 0.05, 0.05, 0.05, 0.05)
                 conn.mav.vibration_send(0, 4.0, 4.0, 5.0, 0, 0, 0)
@@ -266,6 +268,11 @@ def test_round2_app(app):
     assert win.plan_page.d2_rally is not None and win.plan_page.d2_rally[2] == 20.0 and win.plan_page.rally_ok
     assert win.plan_page.wait_ok and 1 in win.plan_page.wait_points and 2 in win.plan_page.wait_points
     win.plan_page.chk_rally_clear.setChecked(True)
+    # Plan upload stays BLOCKED until each drone has proved that it is a simulator
+    end = time.time() + 10.0
+    while time.time() < end and not (win.hub.is_proven_sim(1) and win.hub.is_proven_sim(2)):
+        app.processEvents()
+        time.sleep(0.02)
     ok1, _ = win.hub.upload_plan(1, win.plan_page.plans[1], rally_point=None,
                                  wait_point=win.plan_page.wait_points[1])
     ok2, _ = win.hub.upload_plan(2, win.plan_page.plans[2], rally_point=win.plan_page.d2_rally,
@@ -352,6 +359,7 @@ def test_round2_app(app):
     print("PASS Link lost before PAD_CLEAR -> D2 hold expired -> RTL to rally (NOT pad)")
 
     t_c = time.monotonic()
+    win.force_close = True      # this test may close with an armed fake drone
     win.close(); d1.stop(); d2.stop()
     assert time.monotonic() - t_c <= 3.0
     print(f"PASS clean close with video enabled in {time.monotonic() - t_c:.2f} s")

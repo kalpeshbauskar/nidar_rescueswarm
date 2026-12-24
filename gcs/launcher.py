@@ -1,6 +1,7 @@
 """Safe simulator-only launch sequencer for START MISSION.
 
-Strictly refuses to run unless --simulator is set AND both drone ports are on 127.0.0.1.
+Strictly refuses to run unless --simulator is set AND both drones are on 127.0.0.1 AND both proved
+themselves that they are simulators. Stops without a command when a drone reports a mode we did not set.
 Sequence per drone:
   GUIDED -> ARM -> TAKEOFF 10 m -> confirm height -> AUTO -> confirm 'search started'
 Drone 2 launches 30 s after Drone 1. If Drone 1 fails, Drone 2 is NOT launched.
@@ -10,7 +11,7 @@ import threading
 import time
 
 import control_centre as cc
-from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
+from gcs.drone_hub import SharedDroneHub
 
 MAV_CMD_DO_SET_MODE = 176
 MAV_CMD_NAV_TAKEOFF = 22
@@ -49,12 +50,13 @@ class MissionLauncher:
         self.cancel_event = threading.Event()
         self.running = False
         self._thread = None
+        self._run_obj = None
 
     def is_allowed(self) -> bool:
         return (
             bool(self.simulator_flag)
-            and is_local_127_endpoint(self.hub.ports[1])
-            and is_local_127_endpoint(self.hub.ports[2])
+            and self.hub.is_proven_sim(1)
+            and self.hub.is_proven_sim(2)
         )
 
     def cancel(self):
@@ -87,6 +89,8 @@ class MissionLauncher:
                 return False, "CANCELLED by ABORT"
             if not drone.is_link_ok():
                 return False, f"link lost during {step_name}"
+            if self.hub.ctrl[did].lost_to_other():
+                return False, f"{self.hub.ctrl[did].label()} during {step_name}"
             if pred():
                 return True, "OK"
             time.sleep(0.05)
@@ -98,9 +102,21 @@ class MissionLauncher:
             return False, "CANCELLED by ABORT"
         if not drone.is_link_ok():
             return False, f"link lost before {step_name}"
+        run = self._run_obj
+        if cmd_id == MAV_CMD_DO_SET_MODE and step_name == "GUIDED":
+            self.hub.ctrl[did].command("GUIDED")
+        else:
+            ok, why = self.hub.confirm_control(did, "GUIDED", run=run)
+            if not ok:
+                return False, f"control not confirmed before {step_name} ({why})"
+            if cmd_id == MAV_CMD_DO_SET_MODE:
+                self.hub.ctrl[did].command(step_name)
         self.hub.clear_acks(did, cmd_id)
-        if not self.hub.send_command_long(did, cmd_id, **kwargs):
-            return False, f"failed to send {step_name}"
+        with self.hub.run_locks[did]:
+            if run is not None and run.cancelled.is_set():
+                return False, "CANCELLED"
+            if not self.hub.send_command_long(did, cmd_id, **kwargs):
+                return False, f"failed to send {step_name}"
         res = self.hub.wait_ack(did, cmd_id, ack_timeout, self.cancel_event)
         if res == "CANCELLED":
             return False, "CANCELLED by ABORT"
@@ -108,10 +124,25 @@ class MissionLauncher:
             return False, f"no ACK for {step_name}"
         if res != 0:
             rname = cc.MAV_RESULT_NAMES.get(res, f"CODE_{res}")
+            if cmd_id == MAV_CMD_DO_SET_MODE:
+                self.hub.ctrl[did].command_failed()
             return False, f"{step_name} refused ({rname})"
         return True, "OK"
 
     def _launch_one(self, did: int):
+        """Run the steps; a step that fails before AUTO must not leave the drone hovering."""
+        run = self._run_obj = self.hub.begin_run(did, "START MISSION")
+        try:
+            ok, msg = self._launch_steps(did)
+            ctrl = self.hub.ctrl[did]
+            if not ok and not run.cancelled.is_set() and ctrl.armed and ctrl.expected == "GUIDED":
+                self.hub.auto_land_or_disarm(did, msg, lambda t, _c: self._emit(t, "ERR"), run)
+            return ok, msg
+        finally:
+            self.hub.end_run(did, run)
+            self._run_obj = None
+
+    def _launch_steps(self, did: int):
         drone = self.hub.drones[did]
         self.hub.search_started[did].clear()
 

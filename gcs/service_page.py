@@ -83,6 +83,7 @@ class ServicePage(QWidget):
         self._prop_tick_checked = {1: False, 2: False}
         self._prop_tick_ts = {1: None, 2: None}
         self._arm_deadline = {1: None, 2: None}
+        self._arm_mode = {}
         self._conn_epochs = {1: 0, 2: 0}
         self._rc_cal_active = False
         self._rc_cal_minmax = {}
@@ -914,6 +915,7 @@ class ServicePage(QWidget):
             return
         self.hub.arm_origin[did] = "service"
         self._arm_deadline[did] = time.monotonic() + sl.AUTO_DISARM_TIMEOUT_S
+        self._arm_mode[did] = self.hub.drones[did].mode     # another mode later = a pilot took over
 
         def worker():
             a_ok, _r, a_msg = self.hub.send_command_long_ack(did, sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=0)
@@ -1174,7 +1176,10 @@ class ServicePage(QWidget):
             dl = self._arm_deadline.get(d_chk)
             if dl is not None and time.monotonic() >= dl:
                 self._arm_deadline[d_chk] = None
-                if sl.should_auto_disarm(
+                if self.hub.air_state(d_chk) != "GROUND" or tel_chk.get("mode") != self._arm_mode.get(d_chk):
+                    self._set_reply(f"{self._drone_name(d_chk)}: STILL ARMED. Not disarmed automatically "
+                                    "(mode changed or not surely on the ground). Press DISARM.", "#f87171")
+                elif sl.should_auto_disarm(
                     bool(tel_chk.get("armed")), tel_chk.get("rel_alt_m"),
                     tel_chk.get("mode"), bool(tel_chk.get("had_flight")),
                     arm_origin=origin_chk,

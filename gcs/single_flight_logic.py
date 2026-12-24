@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 import wave
 
@@ -39,8 +41,139 @@ def check_takeoff_height_warning(alt_m: float) -> str:
         "battery drain, and FENCE_ALT_MAX risk."
     )
 
-GOOD_GPS_FIXES = ("3D FIX", "DGPS", "RTK FLOAT", "RTK FIXED")
-FAILSAFE_KEYWORDS = ("failsafe", "battery failsafe", "radio failsafe", "gcs failsafe", "ekf failsafe")
+GOOD_GPS_FIXES = ("3D FIX", "3D DGPS", "DGPS", "RTK FLOAT", "RTK FIXED")
+GCS_SYSID = 254                # must equal SYSID_MYGCS on the drone, or its GCS failsafe watches somebody else
+MAX_CELL_V = 4.35              # above this the configured cell count must be wrong
+FAILSAFE_MODES = ("RTL", "SMART_RTL", "LAND", "ALT_HOLD", "BRAKE", "AUTO RTL")
+GCS_MODES = ("GUIDED", "AUTO") # modes only a computer flies; all others can be the pilot's switch
+
+# Parameters ArduCopter 4.4.4 changes by itself (boot counter, flight time, ground pressure, gyro start-up
+# calibration, number of stored mission/fence/rally items). They are not "unexplained changes".
+_SELF_CHANGING = re.compile(
+    r"^(STAT_.*|BARO\d?_GND_(PRESS|TEMP)|INS_GYR\d?OFFS_[XYZ]|INS_GYR\d?_CALTEMP|"
+    r"MIS_TOTAL|FENCE_TOTAL|RALLY_TOTAL)$")
+
+
+def is_self_changing_param(name: str) -> bool:
+    return bool(_SELF_CHANGING.match(name or ""))
+
+
+def is_active_failsafe_text(txt: str) -> bool:
+    """True for texts that say a failsafe STARTED ("Radio Failsafe - ..."), not "... Failsafe Cleared"."""
+    t = (txt or "").lower()
+    if "cleared" in t:
+        return False
+    return "failsafe" in t or ("fence" in t and "breach" in t)
+
+
+class ControlTracker:
+    """Who controls one drone. Decided ONLY from the modes the drone itself reports.
+
+    owner: NONE  = this GCS has not commanded this flight
+           GCS   = the drone is in (or on its way to) the mode this GCS commanded
+           OTHER = the drone reported a mode this GCS did not command (pilot or failsafe).
+                   It stays OTHER until a person presses a GCS button again.
+    """
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.mode, self.armed, self.last_hb, self.changed_at = "", None, None, None
+        self.fs_at, self.fs_latched = None, False
+        self.gap_before_change, self.fs_cleared_at = 0.0, None
+        self._clear_owner()
+
+    def _clear_owner(self):
+        self.owner, self.expected, self.before, self.confirmed = "NONE", "", "", False
+        self._prev = None
+
+    def reset(self):
+        """New connection or rebooted drone: nothing known, nothing owned."""
+        with self.lock:
+            self.mode, self.armed, self.last_hb, self.changed_at = "", None, None, None
+            self.fs_at, self.fs_latched = None, False
+            self.gap_before_change, self.fs_cleared_at = 0.0, None
+            self._clear_owner()
+
+    def command(self, mode: str):
+        """Call just BEFORE sending a mode command."""
+        with self.lock:
+            self._prev = (self.owner, self.expected, self.before, self.confirmed)
+            self.owner, self.expected, self.before, self.confirmed = "GCS", mode, self.mode, False
+
+    def command_failed(self):
+        """The drone refused the mode: go back to who had control before."""
+        with self.lock:
+            if self._prev is not None and self.owner == "GCS" and not self.confirmed:
+                self.owner, self.expected, self.before, self.confirmed = self._prev
+            self._prev = None
+
+    def heartbeat(self, mode: str, armed: bool, now: float):
+        with self.lock:
+            was_armed = self.armed
+            if mode != self.mode:
+                self.gap_before_change = 0.0 if self.last_hb is None else now - self.last_hb
+                self.changed_at, self.fs_latched = now, False
+            self.mode, self.armed, self.last_hb = mode, bool(armed), now
+            self._check_cleared()
+            if was_armed and not armed:
+                self._clear_owner()       # flight is over
+                return
+            if self.owner != "GCS":
+                return
+            if mode == self.expected:
+                self.confirmed = True
+            elif not self.before and not self.confirmed:
+                self.before = mode        # first mode we ever hear
+            elif self.confirmed or mode != self.before:
+                self.owner = "OTHER"
+
+    def note_failsafe(self, now: float):
+        with self.lock:
+            self.fs_at = now
+
+    def note_failsafe_cleared(self, now: float):
+        with self.lock:
+            self.fs_cleared_at = now
+            self._check_cleared()
+
+    def _check_cleared(self):
+        """After a long link loss we only hear "... Failsafe Cleared", before OR after the first heartbeat:
+        the failsafe started, and changed the mode, while we heard nothing."""
+        if (self.fs_cleared_at is not None and self.changed_at is not None and self.mode in FAILSAFE_MODES
+                and self.gap_before_change >= 4.0 and abs(self.fs_cleared_at - self.changed_at) <= 5.0):
+            self.fs_latched = True
+
+    def is_ours(self, mode: str, now: float = None, max_age: float = 2.0) -> bool:
+        """True only if the drone freshly REPORTS the mode this GCS commanded."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            return (self.owner == "GCS" and self.confirmed and self.expected == mode and self.mode == mode
+                    and self.last_hb is not None and now - self.last_hb <= max_age)
+
+    def lost_to_other(self) -> bool:
+        with self.lock:
+            return self.owner != "GCS"
+
+    def label(self) -> str:
+        with self.lock:
+            if not self.armed:
+                return "GCS"
+            if (self.mode in FAILSAFE_MODES and self.fs_at is not None and self.changed_at is not None
+                    and self.changed_at - 10.0 <= self.fs_at <= self.changed_at + 5.0):
+                self.fs_latched = True
+            if self.fs_latched:
+                return f"FAILSAFE ({self.mode})"
+            if self.owner == "GCS":
+                return "GCS"
+            if self.owner == "NONE" and self.mode in GCS_MODES:
+                return f"UNKNOWN ({self.mode} NOT STARTED BY THIS GCS)"
+            if self.mode in ("RTL", "SMART_RTL", "LAND", "BRAKE"):
+                return f"PILOT HAS CONTROL (OR FAILSAFE: {self.mode})"
+            return "PILOT HAS CONTROL"
+
+
+def is_pilot_label(label: str) -> bool:
+    return (label or "").startswith("PILOT HAS CONTROL")
 ALARM_WAV_PATH = "/tmp/nidar_gcs_alarm.wav"
 
 
@@ -123,6 +256,24 @@ def check_and_expire_confirmations(
     return ""
 
 
+def _pv(params: dict, name: str) -> str:
+    v = (params or {}).get(name)
+    return "not read" if v is None else f"{float(v):g}"
+
+
+def resting_battery_problem(battery_v, cells) -> str:
+    """'' if a resting pack is full, else the reason. No voltage is a problem, never a skip."""
+    if battery_v is None or float(battery_v) <= 0.0:
+        return "BATTERY voltage not known"
+    n = max(1, int(cells or 1))
+    vpc = float(battery_v) / n
+    if vpc > MAX_CELL_V:
+        return f"BATTERY CELL COUNT WRONG ({float(battery_v):.2f}V is {vpc:.2f}V/cell for {n}S)"
+    if vpc < 4.0:
+        return f"BATTERY NOT FULL ({float(battery_v):.2f}V = {vpc:.2f}V/cell < 4.0V/cell)"
+    return ""
+
+
 def evaluate_single_flight_lock(
     did: int,
     *,
@@ -150,8 +301,15 @@ def evaluate_single_flight_lock(
     battery_cells: int = 6,
     today_str: str = None,
     now_mono: float = None,
+    stale: list = (),
+    prearm_ok: bool = None,
+    airborne: str = "GROUND",
+    backup_params_unread: int = 0,
 ) -> tuple:
     """Evaluate all Section B lock rules for ARM & TAKE OFF.
+    stale: names of live values that are missing or too old.
+    prearm_ok: the drone's own pre-arm result (None = pre-arm checks switched off or not reported).
+    airborne: 'GROUND', 'AIR' or 'UNKNOWN'.
     Returns (unlocked: bool, missing: list[str])."""
     missing = []
     now_m = time.monotonic() if now_mono is None else now_mono
@@ -161,15 +319,22 @@ def evaluate_single_flight_lock(
     if not link_ok:
         missing.append(f"Drone {did} link not active")
 
-    if other_link_ok and other_armed:
+    if airborne == "AIR":
+        missing.append(f"Drone {did} is already IN THE AIR (use HOLD, LAND or RETURN HOME)")
+    elif airborne != "GROUND":
+        missing.append("Drone has not confirmed that it is on the ground")
+    if stale:
+        missing.append(f"OLD or missing live data: {', '.join(stale)}")
+
+    if other_armed:      # also when its link is lost: it may still be flying
         other_id = 2 if did == 1 else 1
         missing.append(f"Drone {other_id} must be disconnected or disarmed")
 
     if is_simulator:
         if battery_pct is not None and battery_pct <= MIN_BATTERY_PCT:
             missing.append(f"Battery {battery_pct:.0f}% (must be > {MIN_BATTERY_PCT:.0f}%)")
-        if prearm_messages:
-            missing.append(f"Pre-arm message: {prearm_messages[-1]}")
+        if prearm_ok is False or (prearm_ok is None and prearm_messages):
+            missing.append(f"Pre-arm message: {prearm_messages[-1] if prearm_messages else 'check failing'}")
         return (len(missing) == 0), missing
 
     # --- REAL DRONE STRICT GATES (Section B) ---
@@ -198,15 +363,17 @@ def evaluate_single_flight_lock(
         missing.append(f"GPS fix is {gps_fix or 'NONE'} (need 3D FIX or better)")
     if satellites is None or int(satellites) < MIN_SATELLITES:
         missing.append(f"Satellites {satellites if satellites is not None else 0} < {MIN_SATELLITES}")
-    if prearm_messages:
-        missing.append(f"Pre-arm active: {prearm_messages[-1]}")
+    if prearm_ok is False or (prearm_ok is None and prearm_messages):
+        why = prearm_messages[-1] if prearm_messages else "drone reports a failed check"
+        missing.append(f"Pre-arm active: {why}")
+    elif prearm_ok is None:
+        missing.append("Pre-arm result not reported by the drone")
     if battery_pct is None or float(battery_pct) <= MIN_BATTERY_PCT:
         pct_s = f"{battery_pct:.0f}%" if battery_pct is not None else "--"
         missing.append(f"Battery {pct_s} (must be > {MIN_BATTERY_PCT:.0f}%)")
-    if battery_v is not None and battery_cells and float(battery_v) / max(1, int(battery_cells)) < 4.0:
-        missing.append(
-            f"BATTERY NOT FULL ({float(battery_v):.2f}V = {float(battery_v)/max(1, int(battery_cells)):.2f}V/cell < 4.0V/cell)"
-        )
+    b_msg = resting_battery_problem(battery_v, battery_cells)
+    if b_msg:
+        missing.append(b_msg)
 
     if not params or params.get("FENCE_ENABLE") != 1.0:
         missing.append("Fence is not enabled (FENCE_ENABLE != 1)")
@@ -214,12 +381,22 @@ def evaluate_single_flight_lock(
         missing.append("Radio failsafe is OFF (FS_THR_ENABLE <= 0)")
     if not params or (params.get("BATT_FS_LOW_ACT") or 0) <= 0:
         missing.append("Low battery failsafe is OFF (BATT_FS_LOW_ACT <= 0)")
+    prm = params or {}
+    if prm.get("ARMING_CHECK") != 1.0:
+        missing.append(f"All arming checks must be on (ARMING_CHECK = {_pv(prm, 'ARMING_CHECK')}, need 1)")
+    if not 1 <= (prm.get("FS_GCS_ENABLE") or 0) <= 6:
+        missing.append(f"Ground station failsafe is OFF (FS_GCS_ENABLE = {_pv(prm, 'FS_GCS_ENABLE')})")
+    if prm.get("SYSID_MYGCS") != float(GCS_SYSID):
+        missing.append(f"SYSID_MYGCS = {_pv(prm, 'SYSID_MYGCS')}, must be {GCS_SYSID} (this GCS)")
 
     # Backup today & no unexplained changes
     if not backup_full or not is_timestamp_today(backup_ts_str, today_str):
         missing.append("Full parameter backup made today required")
     elif backup_params:
-        changes = sl.compute_param_changes(backup_params, params or {})
+        changes = [c for c in sl.compute_param_changes(backup_params, params or {})
+                   if not is_self_changing_param(c["name"])]
+        if backup_params_unread > 0:
+            missing.append(f"Reading parameters to compare with the backup ({backup_params_unread} left)")
         if changes:
             names = ", ".join(c["name"] for c in changes[:4])
             missing.append(f"Unexplained parameter change(s): {names}")
@@ -233,41 +410,6 @@ def evaluate_single_flight_lock(
         missing.append(f"Type 'DRONE {did}' to unlock (5-min window)")
 
     return (len(missing) == 0), missing
-
-
-def classify_flight_control(
-    *,
-    armed: bool,
-    current_mode: str,
-    gcs_expected_mode: str,
-    gcs_commanded_flight: bool,
-    statustexts_mono: list,
-    now_mono: float = None,
-) -> str:
-    """Return 'GCS', 'PILOT HAS CONTROL', or 'FAILSAFE (<mode>)'."""
-    mode_u = (current_mode or "").upper()
-    exp_u = (gcs_expected_mode or "").upper()
-    now_m = time.monotonic() if now_mono is None else now_mono
-
-    if not armed:
-        return "GCS"
-
-    # Check if a failsafe message appeared in the last 10 s
-    has_recent_fs = False
-    for ts, txt in (statustexts_mono or ()):
-        if (now_m - float(ts)) <= 10.0:
-            tl = (txt or "").lower()
-            if any(k in tl for k in FAILSAFE_KEYWORDS):
-                has_recent_fs = True
-                break
-
-    if has_recent_fs and mode_u in ("RTL", "SMART_RTL", "LAND", "ALT_HOLD"):
-        return f"FAILSAFE ({mode_u})"
-
-    if gcs_commanded_flight and exp_u and mode_u and mode_u != exp_u:
-        return "PILOT HAS CONTROL"
-
-    return "GCS"
 
 
 def decide_takeoff_failure_action(landed_state, rel_alt_m, had_flight: bool) -> str:
@@ -359,6 +501,7 @@ SMALL_MISSION_NORMAL_RADIUS_M = 30.0
 SMALL_MISSION_MIN_WPS = 1
 SMALL_MISSION_MAX_WPS = 6
 SMALL_MISSION_HOLD_S = 10.0
+SMALL_MISSION_MAX_MOVED_M = 5.0   # drone must still stand this close to the uploaded launch point
 
 
 def geo_dist_m(p1: tuple, p2: tuple) -> float:

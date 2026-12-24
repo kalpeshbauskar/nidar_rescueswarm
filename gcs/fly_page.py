@@ -407,7 +407,8 @@ class FlyPage(QWidget):
             f_poly = getattr(pl, "fence", None) if pl else None
             self.tel_panels[did_p].update_from_hub(
                 self.hub, did_p,
-                cells=cells.get(did_p, fl.DEFAULT_CELL_COUNT),
+                cells=fl.cells_for(did_p, cells, self.hub.is_proven_sim(did_p),
+                                   self.hub.service_snapshot(did_p).get("params")),
                 kits_left=kits_p,
                 fence_poly=f_poly,
                 failsafe_active=fs_map.get(did_p),
