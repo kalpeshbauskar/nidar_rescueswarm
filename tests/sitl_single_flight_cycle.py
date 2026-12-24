@@ -118,6 +118,19 @@ def main():
         time.sleep(1.0)
         app.processEvents()
 
+        # Measure real SITL bytes/s & compare live screen values with SITL telemetry
+        time.sleep(2.5)
+        page.refresh_ui()
+        app.processEvents()
+        cs_sitl = hub.get_conn_snapshot(1)
+        ss_sitl = hub.service_snapshot(1)
+        tel_sitl = ss_sitl["telemetry"]
+        rx_bps = float(cs_sitl.get("rx_bps") or 0.0)
+        print(f"SITL LINK LOAD: {rx_bps:.0f} B/s (57600 baud cap ~5760 B/s, safe ~4000 B/s)", flush=True)
+        assert 50.0 < rx_bps < 4000.0, f"Unexpected SITL rx_bps={rx_bps}"
+        assert page.live_panel.lbl_mode.text() == tel_sitl["mode"]
+        print(f"SITL SCREEN VS DRONE LOG: mode={tel_sitl['mode']} alt={tel_sitl['rel_alt_m']:.2f}m batt={tel_sitl['battery_v']}V sats={tel_sitl['satellites']}", flush=True)
+
         # 1. ARM -> TAKE OFF 5m -> HOLD (GUIDED) -> LAND
         page._takeoff_cancel[1].clear()
         page._run_takeoff_seq(1, 5.0)

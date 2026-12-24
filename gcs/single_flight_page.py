@@ -19,6 +19,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import flight_logic as fl
+from gcs.live_panel import LiveTelemetryPanel
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
 
@@ -333,25 +335,25 @@ class SingleFlightPage(QWidget):
         al.addWidget(self.lbl_action_status)
         mid.addWidget(act_box, 1)
 
-        # Right: Telemetry & HM30 Link Health
+        # Right: Unified LiveTelemetryPanel + HM30 Link Health
         hm_box = QFrame()
         hm_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 8px;")
         hl = QVBoxLayout(hm_box)
-        hl.setContentsMargins(12, 10, 12, 10)
+        hl.setContentsMargins(8, 8, 8, 8)
         hl.setSpacing(6)
-        hhdr = QLabel("HM30 LINK & TELEMETRY HEALTH")
-        hhdr.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
+        self.live_panel = LiveTelemetryPanel(1, "#38bdf8", collapsible=False)
+        hl.addWidget(self.live_panel)
+
+        hhdr = QLabel("HM30 RADIO LINK HEALTH")
+        hhdr.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: bold;")
         hl.addWidget(hhdr)
 
         hg = QGridLayout()
-        hg.setHorizontalSpacing(10)
-        hg.setVerticalSpacing(4)
+        hg.setHorizontalSpacing(8)
+        hg.setVerticalSpacing(3)
         self.hm_vals = {}
         hm_fields = (
             ("medium", "Connection"),
-            ("mode", "Mode / Armed"),
-            ("alt", "Rel Alt / Landed"),
-            ("gps", "GPS / Sats / Batt"),
             ("lost", "Messages Lost"),
             ("delay", "HB Delay"),
             ("rate", "Data Rate"),
@@ -359,9 +361,9 @@ class SingleFlightPage(QWidget):
         )
         for r, (k, title) in enumerate(hm_fields):
             kl = QLabel(title + ":")
-            kl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            kl.setStyleSheet("color: #94a3b8; font-size: 10px;")
             vl = QLabel("--")
-            vl.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+            vl.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
             hg.addWidget(kl, r, 0)
             hg.addWidget(vl, r, 1)
             self.hm_vals[k] = vl
@@ -808,6 +810,8 @@ class SingleFlightPage(QWidget):
             backup_params=b_params,
             other_link_ok=bool(other_cs.get("link_ok")),
             other_armed=bool(other_tel.get("armed")),
+            battery_v=tel.get("battery_v"),
+            battery_cells=fl.load_battery_cells().get(did, fl.DEFAULT_CELL_COUNT),
             now_mono=now_m,
         )
 
@@ -1091,18 +1095,16 @@ class SingleFlightPage(QWidget):
                 self._last_alarm_mono = now_m
                 sfl.play_alarm_sound_async()
 
-        # Telemetry & HM30 metrics
+        # Unified Live Panel + HM30 metrics
+        cells = fl.load_battery_cells()
+        self.live_panel.update_from_hub(
+            self.hub, did,
+            cells=cells.get(did, fl.DEFAULT_CELL_COUNT),
+            fence_poly=self._sm_fence.get(did),
+            cruise_speed_ms=float(self.sp_sm_spd.value()),
+        )
         med = cs.get("medium") or "disconnected"
         self.hm_vals["medium"].setText(f"{med} ({cs.get('port') or '--'})")
-        self.hm_vals["mode"].setText(f"{tel.get('mode') or '--'} | {'ARMED' if tel.get('armed') else 'DISARMED'}")
-        ls_map = {1: "ON_GROUND", 2: "IN_AIR", 3: "TAKEOFF", 4: "LANDING"}
-        ls = ls_map.get(ss.get("landed_state"), "--")
-        alt = tel.get("rel_alt_m")
-        self.hm_vals["alt"].setText(f"{alt:.1f} m ({ls})" if alt is not None else f"-- ({ls})")
-        batt = tel.get("battery_pct")
-        self.hm_vals["gps"].setText(
-            f"{tel.get('gps_fix') or '--'} | {tel.get('satellites') or 0} sats | {f'{batt:.0f}%' if batt is not None else '--'}"
-        )
         self.hm_vals["lost"].setText(str(cs.get("msg_lost_count", 0)))
         dly = cs.get("hb_delay_ms")
         self.hm_vals["delay"].setText(f"{dly:.0f} ms" if dly is not None else "--")

@@ -188,9 +188,22 @@ class ReportPage(QWidget):
         self.lbl_saved.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
 
     def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
-                   first_takeoff_wall):
+                   first_takeoff_wall, mission_started_wall=None, mission_stopped_wall=None):
         self._last_snapshot = (s1, s2, surv_rows, kit_events, first_takeoff_wall)
         report, _text = build_report_data(s1, s2, surv_rows, kit_events, first_takeoff_wall)
+        if mission_started_wall is not None:
+            end_w = mission_stopped_wall if mission_stopped_wall is not None else time.time()
+            m_el = max(0.0, end_w - mission_started_wall)
+            mm, ss = divmod(int(m_el), 60)
+            to_s = "--:--"
+            if first_takeoff_wall is not None:
+                tm, ts = divmod(int(max(0.0, end_w - first_takeoff_wall)), 60)
+                to_s = f"{tm:02d}:{ts:02d}"
+            report["mission_elapsed_s"] = round(m_el, 1)
+            self.lbl_summary.setText(
+                f"Mission (from START): {mm:02d}:{ss:02d}  |  From First Take-Off: {to_s}  |  "
+                f"Survivors: {report.get('survivors_total', 0)}  |  Kits: {report.get('kits_total', 0)}"
+            )
 
         if first_takeoff_wall is not None:
             bonus = "YES" if report["within_15m_bonus"] else "NO"

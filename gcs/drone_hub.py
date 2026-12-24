@@ -143,6 +143,20 @@ class SharedDroneHub:
                 "reboot_needed": False,
                 "conn_epoch": 0,
                 "landed_state": None,
+                "msg_ts": {},             # kind -> last monotonic timestamp
+                "hdop": None,
+                "throttle_pct": None,
+                "yaw_rate_dps": 0.0,
+                "home_lat": None, "home_lon": None,
+                "wind_speed_ms": None, "wind_dir_deg": None,
+                "cell_voltages": [],      # mV per cell if BATTERY_STATUS sends it
+                "mah_used": None,
+                "min_voltage_v": None,
+                "baseline_clips": None,
+                "current_window": collections.deque(maxlen=30),   # (ts, amps)
+                "motor_spread_window": collections.deque(maxlen=20), # (ts, spread_us)
+                "imbalance_since": None,
+                "armed_since": None,
             }
             for did in (1, 2)
         }
@@ -524,7 +538,9 @@ class SharedDroneHub:
 
                 if cst.sysid is not None and (now - asked_params_at) >= 3.0:
                     with cst.lock:
-                        missing = [n for n in logic.PARAM_NAMES if n not in cst.params]
+                        extra_p = ("FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE",
+                                   "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT")
+                        missing = [n for n in tuple(logic.PARAM_NAMES) + extra_p if n not in cst.params]
                     if missing:
                         asked_params_at = now
                         for name in missing:
@@ -713,6 +729,8 @@ class SharedDroneHub:
                 if mtype == "HEARTBEAT":
                     if msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
                         continue
+                    with self._service_lock[did]:
+                        self.service_data[did]["msg_ts"]["heartbeat"] = now
                     was_ok = drone.is_link_ok(now)
                     disarmed_now = False
                     with drone.lock:
@@ -769,6 +787,8 @@ class SharedDroneHub:
                     rel_alt = msg.relative_alt / 1000.0
                     vx, vy, vz = msg.vx / 100.0, msg.vy / 100.0, msg.vz / 100.0
                     took_off_now = False
+                    with self._service_lock[did]:
+                        self.service_data[did]["msg_ts"]["position"] = now
                     with drone.lock:
                         drone.lat, drone.lon, drone.rel_alt_m = lat, lon, rel_alt
                         if drone.max_alt_m is None or rel_alt > drone.max_alt_m:
@@ -793,6 +813,10 @@ class SharedDroneHub:
                         drone.speed_h = float(msg.groundspeed)
                         drone.climb_rate = float(msg.climb)
                         drone.heading_deg = float(msg.heading)
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["vfr_hud"] = now
+                        sd["throttle_pct"] = int(getattr(msg, "throttle", 0))
                     changed = True
 
                 elif mtype == "ATTITUDE":
@@ -800,10 +824,15 @@ class SharedDroneHub:
                         drone.roll_deg = math.degrees(msg.roll)
                         drone.pitch_deg = math.degrees(msg.pitch)
                         drone.heading_deg = (math.degrees(msg.yaw) + 360.0) % 360.0
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["attitude"] = now
+                        sd["yaw_rate_dps"] = math.degrees(float(getattr(msg, "yawspeed", 0.0)))
                     changed = True
 
                 elif mtype == "SYS_STATUS":
                     with drone.lock:
+                        is_armed_now = bool(drone.armed)
                         if msg.battery_remaining >= 0:
                             bp = int(msg.battery_remaining)
                             drone.battery_pct = bp
@@ -813,6 +842,8 @@ class SharedDroneHub:
                             drone.battery_v = msg.voltage_battery / 1000.0
                         if msg.current_battery != -1:
                             drone.battery_a = msg.current_battery / 100.0
+                        batt_v_now = drone.battery_v
+                        batt_a_now = drone.battery_a
                     with cst.lock:
                         if msg.battery_remaining >= 0:
                             cst.battery_pct = int(msg.battery_remaining)
@@ -820,17 +851,36 @@ class SharedDroneHub:
                             cst.battery_v = msg.voltage_battery / 1000.0
                     with self._service_lock[did]:
                         sd = self.service_data[did]
+                        sd["msg_ts"]["sys_status"] = now
+                        sd["msg_ts"]["battery"] = now
                         sd["sensors_present"] = int(getattr(msg, "onboard_control_sensors_present", 0))
                         sd["sensors_enabled"] = int(getattr(msg, "onboard_control_sensors_enabled", 0))
                         sd["sensors_health"] = int(getattr(msg, "onboard_control_sensors_health", 0))
+                        # Clear stale pre-arm messages when SYS_STATUS pre-arm bit (1<<28) is healthy
+                        if (sd["sensors_enabled"] & (1 << 28)) and (sd["sensors_health"] & (1 << 28)):
+                            sd["prearm_messages"].clear()
+                        if is_armed_now and batt_v_now is not None:
+                            if sd["min_voltage_v"] is None or batt_v_now < sd["min_voltage_v"]:
+                                sd["min_voltage_v"] = batt_v_now
+                        elif not is_armed_now:
+                            sd["min_voltage_v"] = None
+                        if batt_a_now is not None:
+                            sd["current_window"].append((now, float(batt_a_now)))
                     changed = True
 
                 elif mtype == "VIBRATION":
+                    with drone.lock:
+                        is_armed_v = bool(drone.armed)
                     with self._service_lock[did]:
-                        self.service_data[did]["vibration"] = (
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["vibration"] = now
+                        clips = (int(msg.clipping_0), int(msg.clipping_1), int(msg.clipping_2))
+                        sd["vibration"] = (
                             float(msg.vibration_x), float(msg.vibration_y), float(msg.vibration_z),
-                            int(msg.clipping_0), int(msg.clipping_1), int(msg.clipping_2),
+                            *clips,
                         )
+                        if not is_armed_v or sd["baseline_clips"] is None:
+                            sd["baseline_clips"] = clips
 
                 elif mtype == "RAW_IMU":
                     with self._service_lock[did]:
@@ -843,25 +893,63 @@ class SharedDroneHub:
                 elif mtype == "EKF_STATUS_REPORT":
                     with self._service_lock[did]:
                         sd = self.service_data[did]
+                        sd["msg_ts"]["ekf"] = now
                         sd["ekf_flags"] = int(msg.flags)
                         sd["ekf_vel_var"] = float(msg.velocity_variance)
                         sd["ekf_pos_var"] = float(msg.pos_horiz_variance)
                         sd["ekf_compass_var"] = float(msg.compass_variance)
 
                 elif mtype == "RANGEFINDER":
-                    with self._service_lock[did]:
-                        self.service_data[did]["rangefinder_m"] = float(msg.distance)
-                        self.service_data[did]["rangefinder_v"] = float(msg.voltage)
+                    pass  # Lidar removed (Part A1)
 
                 elif mtype == "RC_CHANNELS":
                     chans = [int(getattr(msg, f"chan{i}_raw", 0)) for i in range(1, 17)]
                     with self._service_lock[did]:
-                        self.service_data[did]["rc_channels"] = chans
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["rc"] = now
+                        sd["rc_channels"] = chans
 
                 elif mtype == "SERVO_OUTPUT_RAW":
-                    servos = [int(getattr(msg, f"servo{i}_raw", 0)) for i in range(1, 9)]
+                    servos = [int(getattr(msg, f"servo{i}_raw", 0)) for i in range(1, 17)]
+                    with drone.lock:
+                        roll_d = float(drone.roll_deg or 0.0)
+                        pitch_d = float(drone.pitch_deg or 0.0)
+                        armed_s = bool(drone.armed)
+                    with cst.lock:
+                        params_s = dict(cst.params)
                     with self._service_lock[did]:
-                        self.service_data[did]["servo_outputs"] = servos
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["servo"] = now
+                        sd["servo_outputs"] = servos
+                        from gcs import flight_logic as fl
+                        mchs = fl.find_motor_channels(params_s)
+                        if armed_s and len(mchs) >= 2:
+                            mvals = [servos[ch - 1] for ch in mchs if 0 <= ch - 1 < len(servos)]
+                            if len(mvals) >= 2:
+                                sp = float(max(mvals) - min(mvals))
+                                sd["motor_spread_window"].append((now, sp))
+                                steady = (
+                                    abs(roll_d) < fl.STEADY_ATT_DEG
+                                    and abs(pitch_d) < fl.STEADY_ATT_DEG
+                                    and abs(float(sd["yaw_rate_dps"] or 0.0)) < fl.STEADY_YAW_DPS
+                                )
+                                avg_sp = sum(v for t, v in sd["motor_spread_window"] if (now - t) <= 5.0) / max(
+                                    1, sum(1 for t, _ in sd["motor_spread_window"] if (now - t) <= 5.0)
+                                )
+                                if steady and avg_sp > fl.MOTOR_IMBALANCE_US:
+                                    if sd["imbalance_since"] is None:
+                                        sd["imbalance_since"] = now
+                                else:
+                                    sd["imbalance_since"] = None
+                        else:
+                            sd["imbalance_since"] = None
+
+                elif mtype == "WIND":
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["wind"] = now
+                        sd["wind_dir_deg"] = float(msg.direction) % 360.0
+                        sd["wind_speed_ms"] = float(msg.speed)
 
                 elif mtype == "LOG_ENTRY":
                     with self._log_cond[did]:
@@ -886,6 +974,15 @@ class SharedDroneHub:
                                 drone.min_battery_pct = bp
                         if msg.current_battery != -1:
                             drone.battery_a = msg.current_battery / 100.0
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["battery"] = now
+                        volts = [int(v) for v in (getattr(msg, "voltages", ()) or ()) if 0 < int(v) < 65535]
+                        if volts:
+                            sd["cell_voltages"] = volts
+                        mc = int(getattr(msg, "current_consumed", -1))
+                        if mc >= 0:
+                            sd["mah_used"] = float(mc)
                     changed = True
 
                 elif mtype == "GPS_RAW_INT":
@@ -893,6 +990,9 @@ class SharedDroneHub:
                     sats = int(msg.satellites_visible)
                     eph_raw = int(getattr(msg, "eph", 65535))
                     eph_m = (eph_raw / 100.0) if (0 < eph_raw < 65535) else None
+                    with self._service_lock[did]:
+                        self.service_data[did]["msg_ts"]["gps_raw"] = now
+                        self.service_data[did]["hdop"] = eph_m
                     with drone.lock:
                         drone.gps_fix_num = fix_num
                         drone.gps_fix = cc.GPS_FIX_TYPES.get(fix_num, f"FIX_{fix_num}")
@@ -940,12 +1040,20 @@ class SharedDroneHub:
 
                 elif mtype == "EXTENDED_SYS_STATE":
                     with self._service_lock[did]:
-                        self.service_data[did]["landed_state"] = int(getattr(msg, "landed_state", 0))
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["landed_state"] = now
+                        sd["landed_state"] = int(getattr(msg, "landed_state", 0))
 
                 elif mtype == "HOME_POSITION":
+                    la, lo = msg.latitude / 1e7, msg.longitude / 1e7
                     with drone.lock:
-                        drone.home_lat = msg.latitude / 1e7
-                        drone.home_lon = msg.longitude / 1e7
+                        drone.home_lat = la
+                        drone.home_lon = lo
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["msg_ts"]["home"] = now
+                        sd["home_lat"] = la
+                        sd["home_lon"] = lo
                     changed = True
 
                 elif mtype == "COMMAND_ACK":
@@ -1024,8 +1132,10 @@ class SharedDroneHub:
                     self._on_drone_pad_wait(did)
 
     def _request_streams(self, conn, did: int, sysid: int, M):
-        for msg_id, hz in ((30, 5), (33, 5), (24, 2), (1, 1), (42, 2), (74, 2), (242, 0.5),
-                           (27, 2), (65, 2), (36, 2), (173, 2), (241, 2), (193, 2), (245, 2)):
+        # Per-drone 57600 HM30 link stream rates: keep position 5 Hz, landed_state 2 Hz,
+        # attitude 3 Hz, vfr_hud 2 Hz, wind/battery_status 0.5 Hz, others 1 Hz.
+        for msg_id, hz in ((30, 3), (33, 5), (24, 1), (1, 1), (42, 1), (74, 2), (242, 0.2),
+                           (65, 1), (36, 1), (241, 1), (193, 1), (245, 2), (147, 0.5), (168, 0.5)):
             try:
                 with self.send_locks[did]:
                     conn.mav.command_long_send(
@@ -1054,7 +1164,10 @@ class SharedDroneHub:
             conn = self.conns.get(did)
             if conn is None:
                 continue
-            for name in logic.PARAM_NAMES:
+            for name in tuple(logic.PARAM_NAMES) + (
+                "FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE",
+                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT",
+            ):
                 self._send_param_read(conn, did, did, name)
 
     # ------------------------------------------------------------------ Stage 3 SERVICE Helpers
@@ -1271,8 +1384,33 @@ class SharedDroneHub:
                 "reboot_needed": sd["reboot_needed"],
                 "conn_epoch": sd["conn_epoch"],
                 "landed_state": sd["landed_state"],
+                "msg_ts": dict(sd["msg_ts"]),
+                "hdop": sd["hdop"],
+                "throttle_pct": sd["throttle_pct"],
+                "yaw_rate_dps": sd["yaw_rate_dps"],
+                "home_lat": sd["home_lat"], "home_lon": sd["home_lon"],
+                "wind_speed_ms": sd["wind_speed_ms"], "wind_dir_deg": sd["wind_dir_deg"],
+                "cell_voltages": list(sd["cell_voltages"]),
+                "mah_used": sd["mah_used"],
+                "min_voltage_v": sd["min_voltage_v"],
+                "baseline_clips": sd["baseline_clips"],
+                "avg_current_a": (
+                    sum(a for t, a in sd["current_window"] if (time.monotonic() - t) <= 6.0) /
+                    max(1, sum(1 for t, _ in sd["current_window"] if (time.monotonic() - t) <= 6.0))
+                ) if sd["current_window"] else None,
+                "avg_motor_spread_us": (
+                    sum(v for t, v in sd["motor_spread_window"] if (time.monotonic() - t) <= 5.0) /
+                    max(1, sum(1 for t, _ in sd["motor_spread_window"] if (time.monotonic() - t) <= 5.0))
+                ) if sd["motor_spread_window"] else None,
+                "imbalance_dur_s": (time.monotonic() - sd["imbalance_since"]) if sd["imbalance_since"] else 0.0,
             }
         return snap
+
+    def run_prearm_checks(self, did: int) -> tuple:
+        """Send MAV_CMD_RUN_PREARM_CHECKS (401) on the single shared connection."""
+        with self._service_lock[did]:
+            self.service_data[did]["prearm_messages"].clear()
+        return self.send_command_long_ack(did, 401, timeout=2.5)
 
     # ------------------------------------------------------------------ Commands
     def send_command_long(self, did: int, cmd_id: int, p1=0, p2=0, p3=0, p4=0,

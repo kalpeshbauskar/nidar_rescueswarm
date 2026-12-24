@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -24,6 +25,8 @@ from PyQt5.QtWidgets import (
 )
 
 import control_centre as cc
+from gcs import flight_logic as fl
+from gcs.live_panel import LiveTelemetryPanel
 
 
 def plan_from_dict(data: dict, drone_id: int) -> cc.SearchPlan:
@@ -210,8 +213,8 @@ class FlyPage(QWidget):
         ll.setSpacing(6)
 
         self.tel_panels = {
-            1: cc.DroneTelemetryPanel(1, "#38bdf8"),
-            2: cc.DroneTelemetryPanel(2, "#34d399"),
+            1: LiveTelemetryPanel(1, "#38bdf8", collapsible=True),
+            2: LiveTelemetryPanel(2, "#34d399", collapsible=True),
         }
         self.video_widgets = {
             1: cc.VideoDisplayWidget(1),
@@ -222,27 +225,29 @@ class FlyPage(QWidget):
             rl = QHBoxLayout(row_w)
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(6)
-            rl.addWidget(self.tel_panels[did], stretch=44)
-            rl.addWidget(self.video_widgets[did], stretch=56)
+            rl.addWidget(self.tel_panels[did], stretch=55)
+            rl.addWidget(self.video_widgets[did], stretch=45)
             ll.addWidget(row_w, stretch=1)
         main_split.addWidget(left_w)
 
-        # Right column: Map + Survivors table + Events log
+        # Right column: Map (largest item) + Tabs (Survivors, Events Log) under it
         right_split = QSplitter(Qt.Vertical)
         self.map_widget = cc.TacticalMapWidget(self.hub.drones, self.plans, self.hub.survivors)
-        self.map_widget.setMinimumHeight(250)
+        self.map_widget.setMinimumHeight(280)
         right_split.addWidget(self.map_widget)
 
-        bottom_tabs = QSplitter(Qt.Horizontal)
+        bottom_tabs = QTabWidget()
+        bottom_tabs.setStyleSheet(
+            "QTabWidget::pane { border: 1px solid #1f2937; background-color: #111827; }"
+            "QTabBar::tab { background-color: #090d16; color: #94a3b8; padding: 4px 12px; font-weight: bold; font-size: 10px; }"
+            "QTabBar::tab:selected { background-color: #1e293b; color: #f8fafc; }"
+        )
 
         surv_box = QFrame()
-        surv_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        surv_box.setStyleSheet("background-color: #111827; border: none;")
         sl = QVBoxLayout(surv_box)
-        sl.setContentsMargins(6, 5, 6, 5)
-        sl.setSpacing(3)
-        sh = QLabel("UNIFIED SURVIVORS")
-        sh.setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 10px; border: none;")
-        sl.addWidget(sh)
+        sl.setContentsMargins(4, 4, 4, 4)
+        sl.setSpacing(2)
         self.surv_table = QTableWidget(0, 5)
         self.surv_table.setHorizontalHeaderLabels(["ID", "DRONE", "STATUS", "LAT, LON", "DUP?"])
         self.surv_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -257,16 +262,13 @@ class FlyPage(QWidget):
             "font-size: 9px; border: 1px solid #0f172a; padding: 2px; }"
         )
         sl.addWidget(self.surv_table)
-        bottom_tabs.addWidget(surv_box)
+        bottom_tabs.addTab(surv_box, "SURVIVORS (0)")
 
         ev_box = QFrame()
-        ev_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        ev_box.setStyleSheet("background-color: #111827; border: none;")
         el = QVBoxLayout(ev_box)
-        el.setContentsMargins(6, 5, 6, 5)
-        el.setSpacing(3)
-        eh = QLabel("EVENTS & LAUNCH LOG")
-        eh.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px; border: none;")
-        el.addWidget(eh)
+        el.setContentsMargins(4, 4, 4, 4)
+        el.setSpacing(2)
         self.events_log = QPlainTextEdit()
         self.events_log.setReadOnly(True)
         self.events_log.setMaximumBlockCount(400)
@@ -275,16 +277,15 @@ class FlyPage(QWidget):
             "font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; }"
         )
         el.addWidget(self.events_log)
-        bottom_tabs.addWidget(ev_box)
-        bottom_tabs.setStretchFactor(0, 52)
-        bottom_tabs.setStretchFactor(1, 48)
+        bottom_tabs.addTab(ev_box, "EVENTS & LAUNCH LOG")
+        self._bottom_tabs = bottom_tabs
         right_split.addWidget(bottom_tabs)
-        right_split.setStretchFactor(0, 58)
-        right_split.setStretchFactor(1, 42)
+        right_split.setStretchFactor(0, 68)
+        right_split.setStretchFactor(1, 32)
 
         main_split.addWidget(right_split)
-        main_split.setStretchFactor(0, 50)
-        main_split.setStretchFactor(1, 50)
+        main_split.setStretchFactor(0, 46)
+        main_split.setStretchFactor(1, 54)
         root.addWidget(main_split, stretch=1)
 
     @staticmethod
@@ -393,14 +394,26 @@ class FlyPage(QWidget):
         self.launch_finished.emit(ok, summary)
 
     def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
-                   first_takeoff_wall):
+                   first_takeoff_wall, failsafe_by_drone: dict = None):
         armed_any = bool(s1.get("armed") or s2.get("armed"))
         self._refresh_start_button(armed_any, self.launcher.running)
 
         d1_k, _ = cc.reconcile_kits(1, s1, surv_rows, kit_events)
         d2_k, _ = cc.reconcile_kits(2, s2, surv_rows, kit_events)
-        self.tel_panels[1].update_from_snapshot(s1, self.plans.get(1), d1_k)
-        self.tel_panels[2].update_from_snapshot(s2, self.plans.get(2), d2_k)
+        cells = fl.load_battery_cells()
+        fs_map = failsafe_by_drone or {}
+        for did_p, kits_p in ((1, d1_k), (2, d2_k)):
+            pl = self.plans.get(did_p)
+            f_poly = getattr(pl, "fence", None) if pl else None
+            self.tel_panels[did_p].update_from_hub(
+                self.hub, did_p,
+                cells=cells.get(did_p, fl.DEFAULT_CELL_COUNT),
+                kits_left=kits_p,
+                fence_poly=f_poly,
+                failsafe_active=fs_map.get(did_p),
+            )
+        if hasattr(self, "_bottom_tabs"):
+            self._bottom_tabs.setTabText(0, f"SURVIVORS ({len(surv_rows)})")
 
         st_word = fleet_status_word(s1, s2)
         st_col = {"READY": "#34d399", "SEARCHING": "#38bdf8", "DELIVERING": "#f59e0b",

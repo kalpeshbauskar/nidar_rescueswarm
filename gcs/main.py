@@ -45,6 +45,7 @@ import control_centre as cc
 from gcs.check_page import CheckPage
 from gcs.connect_page import ConnectPage
 from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
+from gcs import flight_logic as fl
 from gcs.fly_page import FlyPage
 from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
 from gcs import logic
@@ -52,6 +53,7 @@ from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
 from gcs.rtk import RtkBaseManager
 from gcs.service_page import ServicePage
+from gcs import single_flight_logic as sfl
 from gcs.single_flight_page import SingleFlightPage
 
 SETUP_TIMER_S = 5 * 60
@@ -78,8 +80,15 @@ class GcsMainWindow(QMainWindow):
 
         self._event_lock = threading.Lock()
         self._event_queue = []
-        self.first_takeoff_monotonic = None  # kept alias for wall-clock mission start
+        self.first_takeoff_monotonic = None
         self.first_takeoff_wall = None
+        self.mission_started_wall = None
+        self.mission_stopped_wall = None
+        self._mission_sound_13_fired = False
+        self._mission_sound_27_fired = False
+        self._timer_restored = False
+        self._active_failsafe = None
+        self._ack_failsafe_keys = set()
         self.setup_started_monotonic = None
         self._mission_locked = False
         self._needs_kit_reload = False
@@ -128,38 +137,63 @@ class GcsMainWindow(QMainWindow):
             "QFrame#GlobalHeader { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
         )
         hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(12, 6, 12, 6)
-        hl.setSpacing(12)
+        hl.setContentsMargins(8, 5, 8, 5)
+        hl.setSpacing(8)
 
-        title = QLabel("NIDAR RESCUESWARM GCS")
-        title.setStyleSheet("color: #f8fafc; font-weight: bold; font-size: 14px; letter-spacing: 0.5px;")
+        title = QLabel("NIDAR GCS")
+        title.setStyleSheet("color: #f8fafc; font-weight: bold; font-size: 13px; letter-spacing: 0.4px;")
         hl.addWidget(title)
 
         sim_ok = bool(args.simulator) and is_local_127_endpoint(ports[1]) and is_local_127_endpoint(ports[2])
-        mode_txt = "SIMULATOR (127.0.0.1)" if sim_ok else "PILOT LAUNCH ONLY"
+        mode_txt = "SIM (127.0.0.1)" if sim_ok else "PILOT ONLY"
         mode_col = "#f59e0b" if sim_ok else "#94a3b8"
         mode_badge = QLabel(mode_txt)
         mode_badge.setStyleSheet(
             f"background-color: #090d16; color: {mode_col}; border: 1px solid {mode_col}; "
-            "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; "
+            "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
             "font-size: 10px; font-weight: bold;"
         )
         hl.addWidget(mode_badge)
 
-        # 5-minute Setup Timer (starts when area file is loaded)
-        self.lbl_setup_timer = QLabel("SETUP: 05:00  (load area to start)")
+        # 5-minute Setup Timer (hidden after START MISSION)
+        self.lbl_setup_timer = QLabel("SETUP: 05:00")
         self.lbl_setup_timer.setStyleSheet(
             "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 12px; font-weight: bold;"
+            "border-radius: 4px; padding: 3px 8px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 11px; font-weight: bold;"
         )
         hl.addWidget(self.lbl_setup_timer)
+
+        # Large Mission Time (Req E1-E5 & Change 8: Bonus <=15m, Limit only after 15m)
+        self.lbl_mission_timer = QLabel("MISSION: --:--")
+        self.lbl_mission_timer.setStyleSheet(
+            "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 13px; font-weight: bold;"
+        )
+        hl.addWidget(self.lbl_mission_timer)
+
+        self.lbl_mission_sub = QLabel("15m Bonus: 15:00 left")
+        self.lbl_mission_sub.setStyleSheet(
+            "color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
+        )
+        hl.addWidget(self.lbl_mission_sub)
+
+        # Part C: REC indicator (red dot + time + free disk space, visible only while writing)
+        self.lbl_rec_hdr = QLabel("")
+        self.lbl_rec_hdr.setVisible(False)
+        self.lbl_rec_hdr.setStyleSheet(
+            "background-color: #090d16; color: #fca5a5; border: 1px solid #ef4444; "
+            "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 10px; font-weight: bold;"
+        )
+        hl.addWidget(self.lbl_rec_hdr)
 
         self.lbl_rtk_hdr = QLabel("RTK: NO BASE")
         self.lbl_rtk_hdr.setStyleSheet(
             "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 11px; font-weight: bold;"
+            "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 10px; font-weight: bold;"
         )
         hl.addWidget(self.lbl_rtk_hdr)
 
@@ -172,15 +206,37 @@ class GcsMainWindow(QMainWindow):
         hl.addWidget(self.lbl_abort_state)
 
         self.btn_abort = QPushButton("ABORT ALL / RETURN HOME")
-        self.btn_abort.setMinimumHeight(34)
+        self.btn_abort.setMinimumHeight(32)
         self.btn_abort.setStyleSheet(
             "QPushButton { background-color: #b91c1c; color: #ffffff; border: 2px solid #ef4444; "
-            "border-radius: 6px; padding: 5px 16px; font-weight: bold; font-size: 12px; }"
+            "border-radius: 6px; padding: 4px 12px; font-weight: bold; font-size: 11px; }"
             "QPushButton:hover { background-color: #dc2626; }"
         )
         self.btn_abort.clicked.connect(self._on_abort_clicked)
         hl.addWidget(self.btn_abort)
         root.addWidget(hdr)
+
+        # ── Global FAILSAFE BANNER on every page (stays until operator confirms) ──
+        self.failsafe_frame = QFrame()
+        self.failsafe_frame.setVisible(False)
+        self.failsafe_frame.setStyleSheet(
+            "QFrame { background-color: #7f1d1d; border: 2px solid #ef4444; border-radius: 6px; }"
+        )
+        fsl = QHBoxLayout(self.failsafe_frame)
+        fsl.setContentsMargins(10, 5, 10, 5)
+        fsl.setSpacing(10)
+        self.lbl_failsafe_banner = QLabel("")
+        self.lbl_failsafe_banner.setWordWrap(True)
+        self.lbl_failsafe_banner.setStyleSheet("color: #ffffff; font-weight: bold; font-size: 12px; border: none;")
+        self.btn_failsafe_confirm = QPushButton("CONFIRM / CLEAR")
+        self.btn_failsafe_confirm.setStyleSheet(
+            "QPushButton { background-color: #ffffff; color: #7f1d1d; border-radius: 4px; "
+            "padding: 4px 10px; font-weight: bold; font-size: 11px; }"
+        )
+        self.btn_failsafe_confirm.clicked.connect(self._on_confirm_failsafe)
+        fsl.addWidget(self.lbl_failsafe_banner, 1)
+        fsl.addWidget(self.btn_failsafe_confirm)
+        root.addWidget(self.failsafe_frame)
 
         # ── 5 Pages sharing ONE hub (CONNECT first) ──
         self.tabs = QTabWidget()
@@ -253,6 +309,17 @@ class GcsMainWindow(QMainWindow):
         self.hub.reset_for_new_flight()
         self.first_takeoff_wall = None
         self.first_takeoff_monotonic = None
+        self.mission_started_wall = time.time()
+        self.mission_stopped_wall = None
+        self._mission_sound_13_fired = False
+        self._mission_sound_27_fired = False
+        self.lbl_setup_timer.setVisible(False)
+        fl.save_mission_timer_state({
+            "mission_started_wall": self.mission_started_wall,
+            "first_takeoff_wall": None,
+            "mission_stopped_wall": None,
+            "flight_sig": f"f{getattr(self.hub, '_flight_seq', 1)}",
+        })
         self.report_page.reset_for_new_flight()
         self._mission_locked = True
         self._needs_kit_reload = False
@@ -281,6 +348,12 @@ class GcsMainWindow(QMainWindow):
             "Cancel any launch in progress and command connected drones to return now?\n\n"
             + "\n".join(lines)
         )
+
+    def _on_confirm_failsafe(self):
+        if self._active_failsafe is not None:
+            self._ack_failsafe_keys.add(self._active_failsafe["key"])
+            self._active_failsafe = None
+        self.failsafe_frame.setVisible(False)
 
     def _on_abort_clicked(self):
         ans = QMessageBox.critical(
@@ -365,8 +438,112 @@ class GcsMainWindow(QMainWindow):
         else:
             self.lbl_rtk_hdr.setText("RTK: NO BASE")
             self.lbl_rtk_hdr.setStyleSheet("background-color: #090d16; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
-        self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
-        self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
+        # Part B: Global FAILSAFE BANNER check (real mode, stays until confirmed)
+        prox = getattr(self.hub, "proximity_alert", None)
+        fs_by_drone = {}
+        for x, sx in ((1, s1), (2, s2)):
+            ssx = self.hub.service_snapshot(x)
+            ev_fs = fl.classify_failsafe_banner(
+                did=x,
+                real_mode=sx.get("mode") or "--",
+                armed=bool(sx.get("armed")),
+                statustexts_mono=ssx.get("statustexts_mono") or [],
+                proximity_alert=prox,
+            )
+            if ev_fs is not None:
+                fs_by_drone[x] = ev_fs
+                if ev_fs["key"] not in self._ack_failsafe_keys:
+                    if self._active_failsafe is None or self._active_failsafe["key"] != ev_fs["key"]:
+                        self._active_failsafe = ev_fs
+                        sfl.play_alarm_sound_async()
+        if self._active_failsafe is not None:
+            af = self._active_failsafe
+            who = "D1 & D2" if af["drone_id"] == 0 else f"DRONE {af['drone_id']}"
+            self.lbl_failsafe_banner.setText(
+                f"FAILSAFE [{af['time_str']}] — {who}: {af['what']}  |  NOW: {af['doing']}"
+            )
+            self.failsafe_frame.setVisible(True)
+        else:
+            self.failsafe_frame.setVisible(False)
+
+        self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall, failsafe_by_drone=fs_by_drone)
+        self.report_page.refresh_ui(
+            s1, s2, surv_rows, kit_events, self.first_takeoff_wall,
+            mission_started_wall=self.mission_started_wall,
+            mission_stopped_wall=self.mission_stopped_wall,
+        )
+
+        # Req 10: Restore saved mission timer ONLY if a drone is still armed & same flight
+        any_armed = bool(s1.get("armed")) or bool(s2.get("armed"))
+        if (not self._timer_restored) and self.mission_started_wall is None and any_armed:
+            self._timer_restored = True
+            saved = fl.load_mission_timer_state_if_active(any_armed)
+            if saved:
+                self.mission_started_wall = saved.get("mission_started_wall")
+                self.first_takeoff_wall = saved.get("first_takeoff_wall")
+                self.lbl_setup_timer.setVisible(False)
+
+        # Update Header Mission Timer (E1-E5, Change 8)
+        if self.mission_started_wall is not None:
+            end_t = self.mission_stopped_wall if self.mission_stopped_wall is not None else time.time()
+            el = max(0.0, end_t - self.mission_started_wall)
+            mm, ss = divmod(int(el), 60)
+            to_txt = ""
+            if self.first_takeoff_wall is not None:
+                el_to = max(0.0, end_t - self.first_takeoff_wall)
+                tm, ts = divmod(int(el_to), 60)
+                to_txt = f" | T/O {tm:02d}:{ts:02d}"
+            self.lbl_mission_timer.setText(f"MISSION: {mm:02d}:{ss:02d}{to_txt}")
+            if el >= fl.TIMER_RED_S:
+                col, bg, bd = "#fca5a5", "#450a0a", "#ef4444"
+                if not self._mission_sound_27_fired:
+                    self._mission_sound_27_fired = True
+                    sfl.play_alarm_sound_async()
+            elif el >= fl.TIMER_YELLOW_S:
+                col, bg, bd = "#fbbf24", "#451a03", "#f59e0b"
+                if not self._mission_sound_13_fired:
+                    self._mission_sound_13_fired = True
+                    sfl.play_alarm_sound_async()
+            else:
+                col, bg, bd = "#34d399", "#064e3b", "#10b981"
+            self.lbl_mission_timer.setStyleSheet(
+                f"background-color: {bg}; color: {col}; border: 1px solid {bd}; "
+                "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; "
+                "font-size: 13px; font-weight: bold;"
+            )
+            if el < fl.BONUS_LIMIT_S:
+                rem_b = max(0, int(fl.BONUS_LIMIT_S - el))
+                bm, bs = divmod(rem_b, 60)
+                sub = f"15m Bonus: {bm:02d}:{bs:02d} left"
+            else:
+                rem_l = max(0, int(fl.MISSION_LIMIT_S - el))
+                lm, ls = divmod(rem_l, 60)
+                sub = f"30m Limit: {lm:02d}:{ls:02d} left"
+            # Expected finish estimate from max planned remaining search %
+            pct_max = max(float(s1.get("search_pct") or 0), float(s2.get("search_pct") or 0))
+            if self.mission_stopped_wall is None and 5.0 < pct_max < 99.0 and el > 5.0:
+                est_rem_s = el * (100.0 - pct_max) / pct_max
+                em, es = divmod(int(est_rem_s), 60)
+                sub += f" | Est +{em:02d}:{es:02d}"
+            self.lbl_mission_sub.setText(sub)
+
+        # Part C: Update REC indicator (visible only while writing, red warning on write failure)
+        rec = self.logger.recording_status() if hasattr(self.logger, "recording_status") else {}
+        if rec.get("write_error"):
+            self.lbl_rec_hdr.setVisible(True)
+            self.lbl_rec_hdr.setText(f"REC WRITE FAILED: {rec['write_error']}")
+            self.lbl_rec_hdr.setStyleSheet(
+                "background-color: #7f1d1d; color: #ffffff; border: 2px solid #ef4444; "
+                "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
+                "font-size: 10px; font-weight: bold;"
+            )
+        elif rec.get("active"):
+            rm, rs_s = divmod(int(rec.get("elapsed_s") or 0), 60)
+            _, free_txt = fl.free_disk_space_text(rec.get("dir") or ".")
+            self.lbl_rec_hdr.setVisible(True)
+            self.lbl_rec_hdr.setText(f"● REC {rm:02d}:{rs_s:02d} ({free_txt})")
+        else:
+            self.lbl_rec_hdr.setVisible(False)
 
         # Unlock PLAN once all flown drones have landed; G1 keeps START locked until kits reloaded
         if self._mission_locked and (not self.launcher.running):
@@ -378,6 +555,13 @@ class GcsMainWindow(QMainWindow):
             )
             any_flew = s1["had_flight"] or s2["had_flight"]
             if any_flew and d1_done and d2_done:
+                if self.mission_stopped_wall is None:
+                    self.mission_stopped_wall = time.time()
+                    fl.save_mission_timer_state({
+                        "mission_started_wall": self.mission_started_wall,
+                        "first_takeoff_wall": self.first_takeoff_wall,
+                        "mission_stopped_wall": self.mission_stopped_wall,
+                    })
                 self._mission_locked = False
                 self._needs_kit_reload = True
                 self.plan_page.set_locked(False)

@@ -80,6 +80,8 @@ class Round2Drone:
             "RTL_LOIT_TIME": float(loit_ms),
             "RALLY_INCL_HOME": 0.0 if sysid == 2 else 1.0,
             "RALLY_LIMIT_KM": 0.3,
+            "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0, "FS_GCS_ENABLE": 1.0,
+            "GPS_HDOP_GOOD": 140.0, "FS_EKF_THRESH": 0.8, "BATT_LOW_VOLT": 21.0,
         }
         self._conn = self._comp = None
 
@@ -132,7 +134,12 @@ class Round2Drone:
                 conn.mav.home_position_send(int(self.home_lat * 1e7), int(self.home_lon * 1e7), 584000,
                                             0, 0, 0, [1, 0, 0, 0], 0, 0, 0)
                 conn.mav.gps_raw_int_send(0, 6, int(self.lat * 1e7), int(self.lon * 1e7), 584000, 70, 90, 0, 0, 18)
-                conn.mav.sys_status_send(0, 0, 0, 500, 24800, 1200, self.batt, 0, 0, 0, 0, 0, 0)
+                s_bits = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 23) | (1 << 28)
+                conn.mav.sys_status_send(s_bits, s_bits, s_bits, 500, 24800, 1200, self.batt, 0, 0, 0, 0, 0, 0)
+                conn.mav.ekf_status_report_send(31, 0.05, 0.05, 0.05, 0.05, 0.05)
+                conn.mav.vibration_send(0, 4.0, 4.0, 5.0, 0, 0, 0)
+                conn.mav.rc_channels_send(0, 8, 1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500,
+                                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200)
                 conn.mav.mission_current_send(self.seq)
             if self.link_up and (now - last_st >= 0.5):
                 last_st = now

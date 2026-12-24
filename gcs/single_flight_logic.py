@@ -146,6 +146,8 @@ def evaluate_single_flight_lock(
     backup_params: dict,
     other_link_ok: bool,
     other_armed: bool,
+    battery_v: float = None,
+    battery_cells: int = 6,
     today_str: str = None,
     now_mono: float = None,
 ) -> tuple:
@@ -201,6 +203,10 @@ def evaluate_single_flight_lock(
     if battery_pct is None or float(battery_pct) <= MIN_BATTERY_PCT:
         pct_s = f"{battery_pct:.0f}%" if battery_pct is not None else "--"
         missing.append(f"Battery {pct_s} (must be > {MIN_BATTERY_PCT:.0f}%)")
+    if battery_v is not None and battery_cells and float(battery_v) / max(1, int(battery_cells)) < 4.0:
+        missing.append(
+            f"BATTERY NOT FULL ({float(battery_v):.2f}V = {float(battery_v)/max(1, int(battery_cells)):.2f}V/cell < 4.0V/cell)"
+        )
 
     if not params or params.get("FENCE_ENABLE") != 1.0:
         missing.append("Fence is not enabled (FENCE_ENABLE != 1)")

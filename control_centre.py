@@ -392,6 +392,10 @@ class SessionLogger:
         self._f_msg = open(self.dir / "messages.jsonl", "a", encoding="utf-8")
         self._f_cmd = open(self.dir / "commands.jsonl", "a", encoding="utf-8")
         self._tel_count = 0
+        self.started_mono = time.monotonic()
+        self.bytes_written = 0
+        self.last_write_mono = None
+        self.write_error = None
 
     def _rotate_if_needed(self, attr_name: str, fname: str):
         fh = getattr(self, attr_name)
@@ -412,22 +416,49 @@ class SessionLogger:
                 src.replace(dst)
         setattr(self, attr_name, open(base, "a", encoding="utf-8"))
 
+    def _write_line(self, attr_name: str, fname: str, rec: dict, flush_now: bool = True):
+        try:
+            self._rotate_if_needed(attr_name, fname)
+            line = json.dumps(rec) + "\n"
+            fh = getattr(self, attr_name)
+            fh.write(line)
+            if flush_now:
+                fh.flush()
+            self.bytes_written += len(line)
+            self.last_write_mono = time.monotonic()
+            self.write_error = None
+        except Exception as e:
+            self.write_error = str(e)
+
+    def recording_status(self) -> dict:
+        with self.lock:
+            now = time.monotonic()
+            active = (
+                self.write_error is None
+                and self.bytes_written > 0
+                and self.last_write_mono is not None
+                and (now - self.last_write_mono) <= 10.0
+            )
+            return {
+                "active": active,
+                "elapsed_s": max(0.0, now - self.started_mono),
+                "bytes_written": self.bytes_written,
+                "write_error": self.write_error,
+                "dir": str(self.dir),
+            }
+
     def log_telemetry(self, drone_id: int, snapshot: dict, force: bool = False):
         now = time.monotonic()
         with self.lock:
             if not force and (now - self._last_tel_write.get(drone_id, 0.0)) < 0.2:
                 return
             self._last_tel_write[drone_id] = now
-            self._rotate_if_needed("_f_tel", "telemetry.jsonl")
             rec = {"ts_utc": utc_iso(), "drone_id": drone_id, **snapshot}
-            self._f_tel.write(json.dumps(rec) + "\n")
             self._tel_count += 1
-            if self._tel_count % 10 == 0:
-                self._f_tel.flush()
+            self._write_line("_f_tel", "telemetry.jsonl", rec, flush_now=(self._tel_count % 10 == 0))
 
     def log_message(self, source: str, text: str, drone_id=None, severity=None, raw_type=None):
         with self.lock:
-            self._rotate_if_needed("_f_msg", "messages.jsonl")
             rec = {
                 "ts_utc": utc_iso(),
                 "source": source,
@@ -436,12 +467,10 @@ class SessionLogger:
                 "raw_type": raw_type,
                 "text": text,
             }
-            self._f_msg.write(json.dumps(rec) + "\n")
-            self._f_msg.flush()
+            self._write_line("_f_msg", "messages.jsonl", rec, flush_now=True)
 
     def log_command(self, action: str, drone_id: int, status: str, detail: str = ""):
         with self.lock:
-            self._rotate_if_needed("_f_cmd", "commands.jsonl")
             rec = {
                 "ts_utc": utc_iso(),
                 "action": action,
@@ -449,8 +478,7 @@ class SessionLogger:
                 "status": status,
                 "detail": detail,
             }
-            self._f_cmd.write(json.dumps(rec) + "\n")
-            self._f_cmd.flush()
+            self._write_line("_f_cmd", "commands.jsonl", rec, flush_now=True)
 
     def save_survivors(self, rows: list):
         with self.lock:
