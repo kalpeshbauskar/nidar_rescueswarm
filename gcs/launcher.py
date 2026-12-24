@@ -22,18 +22,29 @@ MODE_GUIDED = 4
 TAKEOFF_ALT_M = 10.0
 TAKEOFF_CONFIRM_ALT_M = 8.5
 LAUNCH_DELAY_D2_S = 30.0
+D2_LAUNCH_MAX_WAIT_S = 90.0
+D1_MIN_DIST_FOR_D2_M = 60.0
+D1_ALT_TOL_M = 2.0
 
 
 class MissionLauncher:
     """Runs the staggered dual-drone simulator launch sequence over SharedDroneHub."""
 
     def __init__(self, hub: SharedDroneHub, simulator_flag: bool,
-                 status_cb=None, finished_cb=None, d2_delay_s: float = LAUNCH_DELAY_D2_S):
+                 status_cb=None, finished_cb=None,
+                 d2_delay_s: float = LAUNCH_DELAY_D2_S,
+                 d2_max_wait_s: float = D2_LAUNCH_MAX_WAIT_S,
+                 d1_search_alt_m: float = 25.0,
+                 d1_min_dist_m: float = D1_MIN_DIST_FOR_D2_M):
         self.hub = hub
         self.simulator_flag = simulator_flag
         self.status_cb = status_cb
         self.finished_cb = finished_cb
         self.d2_delay_s = float(d2_delay_s)
+        self.d2_max_wait_s = float(d2_max_wait_s)
+        self.d1_search_alt_m = float(d1_search_alt_m)
+        self.d1_min_dist_m = float(d1_min_dist_m)
+        self.pads = {1: None, 2: None}
 
         self.cancel_event = threading.Event()
         self.running = False
@@ -169,6 +180,35 @@ class MissionLauncher:
         self._emit(f"D{did}: SEARCH STARTED OK")
         return True, "OK"
 
+    def _d2_launch_gate(self, d1_start: float):
+        """Round 3 Item 2: Returns (ready: bool, reason: str)."""
+        elapsed = time.monotonic() - d1_start
+        d1 = self.hub.drones[1]
+        d2 = self.hub.drones[2]
+        if not d2.is_link_ok():
+            return False, "D2 link lost"
+        if not d1.is_link_ok():
+            return False, "D1 link lost"
+        if elapsed < self.d2_delay_s:
+            return False, f"waiting {max(0, int(round(self.d2_delay_s - elapsed)))} s minimum gap"
+        if d1.mode != "AUTO":
+            return False, f"D1 mode is {d1.mode} (need AUTO)"
+        alt1 = d1.rel_alt_m
+        if alt1 is None or abs(alt1 - self.d1_search_alt_m) > D1_ALT_TOL_M:
+            return False, f"D1 alt {alt1 if alt1 is not None else '--'} m (need {self.d1_search_alt_m:.0f}±{D1_ALT_TOL_M:.0f} m)"
+        if d1.lat is None or d1.lon is None:
+            return False, "D1 position unknown"
+        p1 = self.pads.get(1) or ((d1.home_lat, d1.home_lon) if d1.home_lat is not None else None)
+        p2 = self.pads.get(2) or ((d2.home_lat, d2.home_lon) if d2.home_lat is not None else p1)
+        if p1 is None or p2 is None:
+            return False, "pad coordinates unknown"
+        d_p1 = cc.geo_dist_m((d1.lat, d1.lon), p1)
+        d_p2 = cc.geo_dist_m((d1.lat, d1.lon), p2)
+        d_min = min(d_p1, d_p2)
+        if d_min < self.d1_min_dist_m:
+            return False, f"D1 only {d_min:.0f} m from pads (need >= {self.d1_min_dist_m:.0f} m)"
+        return True, f"OK (D1 {d_min:.0f} m from pads, alt {alt1:.1f} m, AUTO, {elapsed:.0f} s)"
+
     def _run(self):
         ok_all = False
         summary = ""
@@ -180,9 +220,10 @@ class MissionLauncher:
                 self._emit(summary, "ERR")
                 return
 
-            # Wait until 30 s after Drone 1 launch start (checking cancel & link every 0.1 s)
-            target_d2 = d1_start + self.d2_delay_s
-            while time.monotonic() < target_d2:
+            # Wait for ALL D2 launch gate conditions (max 90 s from D1 launch start)
+            deadline = d1_start + self.d2_max_wait_s
+            last_reason = ""
+            while True:
                 if self.cancel_event.is_set():
                     summary = "Launch cancelled by ABORT before Drone 2."
                     self._emit(summary, "ERR")
@@ -191,9 +232,17 @@ class MissionLauncher:
                     summary = "D2 link lost during countdown — Drone 2 NOT launched."
                     self._emit(summary, "ERR")
                     return
-                rem = max(0, int(round(target_d2 - time.monotonic())))
+                ready, reason = self._d2_launch_gate(d1_start)
+                if ready:
+                    self._emit(f"D2 launch gate {reason}")
+                    break
+                last_reason = reason
+                if time.monotonic() >= deadline:
+                    summary = f"D2 NOT launched after {self.d2_max_wait_s:.0f} s: {last_reason}."
+                    self._emit(summary, "ERR")
+                    return
                 if self.status_cb:
-                    self.status_cb(f"D1 searching. Launching D2 in {rem} s...", "INFO")
+                    self.status_cb(f"D1 searching. Holding D2 ({last_reason})...", "INFO")
                 time.sleep(0.1)
 
             ok2, msg2 = self._launch_one(2)

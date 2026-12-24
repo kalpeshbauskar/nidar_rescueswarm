@@ -35,6 +35,7 @@ class DroneCheckCard(QFrame):
         ("rtl_loit", "RTL_LOIT_TIME"),
         ("plan_ok", "Plan OK"),
         ("rally_pt", "ABORT Rally"),
+        ("pad_wait", "Pad Wait Pt"),
         ("bays", "Bays Closed"),
         ("camera", "Camera"),
     )
@@ -106,7 +107,7 @@ class CheckPage(QWidget):
             1: logic.DroneCheckState(1, 1),
             2: logic.DroneCheckState(2, 2),
         }
-        self.expected_alt = {1: 25.0, 2: 30.0}
+        self.expected_alt = {1: 25.0, 2: 32.0}
         self.expected_speed = 5.0
         self.monitor = None
         self.last_ready = False
@@ -175,12 +176,12 @@ class CheckPage(QWidget):
         root.addWidget(bar)
 
         # Planned reference note
-        self.lbl_plan_ref = QLabel("Planned reference: D1 25 m (RTL 15 m) | D2 30 m (RTL 20 m) | Speed 5.0 m/s  (grey = no data)")
+        self.lbl_plan_ref = QLabel("Planned reference: D1 25 m (RTL 15 m) | D2 32 m (RTL 20 m) | Speed 5.0 m/s  (grey = no data)")
         self.lbl_plan_ref.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
         root.addWidget(self.lbl_plan_ref)
 
         # Big READY / NOT READY banner
-        self.lbl_ready = QLabel("NOT READY  —  0 / 26 checks green")
+        self.lbl_ready = QLabel("NOT READY  —  0 / 28 checks green")
         self.lbl_ready.setAlignment(Qt.AlignCenter)
         self.lbl_ready.setStyleSheet(
             "background-color: #1e293b; color: #94a3b8; border: 2px solid #475569; "

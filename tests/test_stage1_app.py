@@ -61,6 +61,8 @@ class Round2Drone:
         self.link_up = True
         self.refuse_land = False
         self.pad_clear_rx = []
+        self.pad_wait_rx = []
+        self.disarm_rx = 0
         self.land_rx = 0
         self.rtl_rx = 0
         self.rally = []
@@ -184,8 +186,14 @@ class Round2Drone:
                 self.pad_clear_rx.append(time.time())
                 self.hold_deadline = None; self.state_word = "LANDING"; self.land_outcome = "PAD"
                 comp.mav.command_ack_send(31012, 0, 0, 0, 254, 190)
+            elif mt == "COMMAND_INT" and msg.command == 31013 and self.link_up:
+                self.pad_wait_rx.append((msg.x / 1e7, msg.y / 1e7))
+                comp.mav.command_ack_send(31013, 0, 0, 0, 254, 190)
             elif mt == "COMMAND_LONG" and self.link_up:
-                if msg.command == 21:  # NAV_LAND
+                if msg.command == 400 and msg.param1 == 0:
+                    self.disarm_rx += 1; self.armed = False
+                    conn.mav.command_ack_send(400, 0)
+                elif msg.command == 21:  # NAV_LAND
                     self.land_rx += 1
                     if self.refuse_land:
                         conn.mav.command_ack_send(21, M.MAV_RESULT_TEMPORARILY_REJECTED)
@@ -225,8 +233,8 @@ def test_round2_app(app):
     tmp = tempfile.mkdtemp(prefix="nidar_r2_")
     fp = os.path.join(tmp, "field.txt")
     make_rect_field(fp)
-    d1 = Round2Drone(1, 14860, batt=75, loit_ms=5000, rtl_alt_cm=1500)
-    d2 = Round2Drone(2, 14861, batt=62, loit_ms=60000, rtl_alt_cm=2000)
+    d1 = Round2Drone(1, 14860, batt=75, loit_ms=35000, rtl_alt_cm=1500)
+    d2 = Round2Drone(2, 14861, batt=62, loit_ms=5000, rtl_alt_cm=2000)
     d1.start(); d2.start()
 
     args = gcs_main.parse_args(["--simulator", "--drone1", "udpin:127.0.0.1:14860",
@@ -239,11 +247,15 @@ def test_round2_app(app):
     assert win.plan_page.make_routes(save_files=True)
     # Decision 4: rally alt must be 20 m and valid against D1's way home
     assert win.plan_page.d2_rally is not None and win.plan_page.d2_rally[2] == 20.0 and win.plan_page.rally_ok
+    assert win.plan_page.wait_ok and 1 in win.plan_page.wait_points and 2 in win.plan_page.wait_points
     win.plan_page.chk_rally_clear.setChecked(True)
-    ok1, _ = win.hub.upload_plan(1, win.plan_page.plans[1], rally_point=None)
-    ok2, _ = win.hub.upload_plan(2, win.plan_page.plans[2], rally_point=win.plan_page.d2_rally)
+    ok1, _ = win.hub.upload_plan(1, win.plan_page.plans[1], rally_point=None,
+                                 wait_point=win.plan_page.wait_points[1])
+    ok2, _ = win.hub.upload_plan(2, win.plan_page.plans[2], rally_point=win.plan_page.d2_rally,
+                                 wait_point=win.plan_page.wait_points[2])
     assert ok1 and ok2 and len(d1.rally) == 0 and len(d2.rally) == 1 and abs(d2.rally[0].z - 20.0) < 0.1
-    print(f"PASS Decision 3/4 D2 rally uploaded at {d2.rally[0].z:.0f} m (matches RTL_ALT=2000)")
+    assert len(d1.pad_wait_rx) == 1 and len(d2.pad_wait_rx) == 1
+    print(f"PASS Decision 3/4/5 D2 rally=20m & W1/W2 sent/ACKed via CMD_SET_PAD_WAIT")
 
     # Decision 3: CHECK MUST be RED when Highest obstacle is blank OR > 10 m!
     pump(app, 1.5)
@@ -289,6 +301,29 @@ def test_round2_app(app):
     pump(app, 2.2)
     assert d2.land_rx == 1 and d2.rtl_rx >= 1, (d2.land_rx, d2.rtl_rx)
     print("PASS Decision 2b D2 refused LAND -> fell back immediately to RTL(20)")
+
+    # Round 3 Item 1: ABORT while D2 is ARMED ON THE GROUND -> DISARM(400, p1=0), NOT RTL!
+    reset_pair(win, d1, d2, app, 5)
+    d2.disarm_rx = 0; d2.rtl_rx = 0; d2.rel_alt = 0.0; d2.armed = True
+    pump(app, 0.4)
+    win.hub.trigger_abort_rtl()
+    pump(app, 0.8)
+    assert d2.disarm_rx >= 1 and d2.rtl_rx == 0 and d2.land_rx == 0, (d2.disarm_rx, d2.rtl_rx, d2.land_rx)
+    print("PASS Round3 Item1 ABORT while D2 armed on ground -> DISARM sent (NO RTL)")
+
+    # Round 3 Item 2: Launcher gate requires D1 AUTO, alt 25+-2 m, >=60 m from pads
+    win.launcher.pads = {1: win.plan_page.home1, 2: win.plan_page.home2}
+    win.launcher.d1_search_alt_m = 25.0
+    win.launcher.d2_delay_s = 0.0
+    d1.mode = 3; d1.rel_alt = 25.0; d1.lat = d1.home_lat; d1.lon = d1.home_lon
+    pump(app, 0.4)
+    ok_g, rsn_g = win.launcher._d2_launch_gate(time.monotonic() - 35.0)
+    assert not ok_g and "60 m" in rsn_g, (ok_g, rsn_g)
+    d1.lat = d1.home_lat + 70.0 / 111320.0
+    pump(app, 0.4)
+    ok_g2, rsn_g2 = win.launcher._d2_launch_gate(time.monotonic() - 35.0)
+    assert ok_g2, rsn_g2
+    print(f"PASS Round3 Item2 D2 launch gate blocked <60m ({rsn_g}) & allowed >=60m ({rsn_g2})")
 
     # Link lost BEFORE PAD_CLEAR -> D2 hits rally RTL
     reset_pair(win, d1, d2, app, 4)

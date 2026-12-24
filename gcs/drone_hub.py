@@ -24,7 +24,9 @@ from gcs import logic
 CMD_SHARED_ASSIGN = 31010   # MAV_CMD_USER_1 (Stage 2)
 CMD_RELEASE_SURV = 31011    # MAV_CMD_USER_2 (Stage 2)
 CMD_PAD_CLEAR = 31012       # MAV_CMD_USER_3 (normal landing clearance)
+CMD_SET_PAD_WAIT = 31013    # MAV_CMD_USER_4 (pre-planned pad wait point)
 MAV_CMD_NAV_LAND = 21       # Decision 2: ABORT when D2 <= 15 m & <= 10 m from pad
+MAV_CMD_ARM_DISARM = 400    # Round 3 Item 1: disarm if armed on ground at ABORT
 ABORT_D2_LOW_ALT_M = 15.0
 ABORT_D2_NEAR_PAD_M = 10.0
 GCS_SYSID = 254
@@ -689,7 +691,7 @@ class SharedDroneHub:
                 self._mission_cond[did].wait(timeout=min(0.1, rem))
 
     def upload_plan(self, did: int, plan: dict, progress_cb=None, timeout: float = 15.0,
-                    rally_point=None):
+                    rally_point=None, wait_point=None):
         """Uploads fence + mission (+ optional rally list type 2) over the EXISTING shared connection."""
         from pymavlink import mavutil
         import upload_plan as up
@@ -737,6 +739,23 @@ class SharedDroneHub:
                 cst.rally_info = f"OK ({rally_point[2]:.0f} m rally read back)"
             else:
                 cst.rally_info = "None (D1 uses pad)"
+        # Round 3 Item 5: Send pre-planned pad wait point to onboard computer (comp 191)
+        if wait_point is not None:
+            wlat, wlon = wait_point
+            ok_w = False
+            for _ in range(3):
+                self.clear_acks(did, CMD_SET_PAD_WAIT)
+                self.send_command_int(
+                    did, CMD_SET_PAD_WAIT, x=round(wlat * 1e7), y=round(wlon * 1e7),
+                    target_comp=cc.MAV_COMP_ONBOARD_COMPUTER,
+                )
+                if self.wait_ack(did, CMD_SET_PAD_WAIT, 1.5) == 0:
+                    ok_w = True
+                    break
+            with cst.lock:
+                cst.pad_wait_point = wait_point
+                cst.pad_wait_sent_ok = ok_w
+                cst.pad_wait_info = "OK (ACK from onboard)" if ok_w else "wait pt NOT ACKed (will retry)"
         if progress_cb:
             progress_cb(100, "OK")
         self.logger.log_command("UPLOAD_PLAN", did, "OK",
@@ -840,10 +859,37 @@ class SharedDroneHub:
                 return False
             return cc.geo_dist_m((d2.lat, d2.lon), (d2.home_lat, d2.home_lon)) <= ABORT_D2_NEAR_PAD_M
 
+    def _armed_on_ground(self, did: int) -> bool:
+        """Round 3 Item 1: True if drone is armed on the ground (< 1.0 m alt) -> DISARM, not RTL."""
+        d = self.drones[did]
+        with d.lock:
+            return bool(d.armed is True and (d.rel_alt_m is None or d.rel_alt_m < 1.0))
+
     def _abort_drone_worker(self, did: int):
         drone = self.drones[did]
         accepted = False
         try:
+            # Round 3 Item 1: If armed on the ground (< 1 m), DISARM — never send RTL!
+            if self._armed_on_ground(did):
+                for attempt in range(1, cc.ABORT_MAX_RETRIES + 1):
+                    self.clear_acks(did, MAV_CMD_ARM_DISARM)
+                    with drone.lock:
+                        drone.abort_status = "DISARMING"
+                        drone.abort_detail = f"armed on ground ({attempt}/{cc.ABORT_MAX_RETRIES})"
+                    self.send_command_long(did, MAV_CMD_ARM_DISARM, p1=0, confirmation=attempt - 1)
+                    self.logger.log_command("ABORT_DISARM", did, "SENT", f"attempt {attempt}")
+                    res = self.wait_ack(did, MAV_CMD_ARM_DISARM, cc.ABORT_RETRY_INTERVAL_S)
+                    with drone.lock:
+                        is_disarmed = (drone.armed is False)
+                    if res == 0 or is_disarmed:
+                        with drone.lock:
+                            drone.abort_status = "ACCEPTED"
+                            drone.abort_detail = "DISARMED ON GROUND"
+                        self.event_cb(f"D{did} ABORT", "DISARMED on ground (no RTL sent)")
+                        self.logger.log_command("ABORT_DISARM", did, "ACCEPTED", "disarmed on ground")
+                        return
+                return
+
             # Decision 2: When D2 is <= 15 m and <= 10 m from its pad, send LAND FIRST!
             # If LAND is not accepted, immediately fall back to RTL with retries.
             if did == 2 and self._d2_low_near_pad():

@@ -40,13 +40,15 @@ PARAM_NAMES = (
     "RALLY_INCL_HOME",
     "RALLY_LIMIT_KM",
 )
-EXPECTED_RTL_LOIT_MS = {1: 5000.0, 2: 60000.0}
+EXPECTED_RTL_LOIT_MS = {1: 35000.0, 2: 5000.0}
 EXPECTED_RTL_ALT_CM = {1: 1500.0, 2: 2000.0}
 D2_RALLY_ALT_M = 20.0             # matches D2 RTL_ALT=2000 (proven in SITL: 30m rally pulls low D2 to 30m!)
 MIN_OBSTACLE_CLEAR_M = 5.0
 MIN_RALLY_PAD_DIST_M = 20.0
 MIN_RALLY_D1_PATH_DIST_M = 20.0   # Decision 4: >= 20 m sideways from D1's straight lines home
 MIN_RALLY_FENCE_DIST_M = 5.0
+MIN_PAD_WAIT_PAD_DIST_M = 25.0    # Round 3 Item 5: >= 25 m from BOTH pads
+MIN_PAD_WAIT_SEP_M = 25.0         # Round 3 Item 5: >= 25 m from EACH OTHER
 PAD_WAIT_DEFAULT_S = {1: 120, 2: 120}
 PROX_HORIZ_M = 15.0
 PROX_VERT_M = 4.0
@@ -93,7 +95,7 @@ LIMITS = {
 @dataclass
 class PlanSettings:
     alt1: float = 25.0
-    alt2: float = 30.0
+    alt2: float = 32.0
     speed: float = 5.0
     overlap: float = 20.0
     hfov: float = 53.0
@@ -1359,6 +1361,9 @@ class DroneCheckState:
             self.rally_point = None
             self.rally_path_dist_m = None
             self.highest_obstacle_m = None   # Decision 3: must be filled in on PLAN page
+            self.pad_wait_point = None       # Round 3 Item 5: pre-planned (lat, lon)
+            self.pad_wait_sent_ok = None     # None/True/False
+            self.pad_wait_info = None
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1388,6 +1393,9 @@ class DroneCheckState:
                 "rally_point": self.rally_point,
                 "rally_path_dist_m": self.rally_path_dist_m,
                 "highest_obstacle_m": self.highest_obstacle_m,
+                "pad_wait_point": self.pad_wait_point,
+                "pad_wait_sent_ok": self.pad_wait_sent_ok,
+                "pad_wait_info": self.pad_wait_info,
             }
 
 
@@ -1547,6 +1555,15 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
                 out.append(("rally_pt", "D2 Rally", "GREEN",
                             snap.get("rally_info") or f"OK ({rdist or 0:.0f} m from pad)"))
 
+    # Round 3 Item 5: Pre-planned pad wait point
+    pw_ok = snap.get("pad_wait_sent_ok")
+    if pw_ok is None:
+        out.append(("pad_wait", "Pad Wait Pt", "RED", snap.get("pad_wait_info") or "not planned / sent"))
+    elif pw_ok:
+        out.append(("pad_wait", "Pad Wait Pt", "GREEN", snap.get("pad_wait_info") or "OK"))
+    else:
+        out.append(("pad_wait", "Pad Wait Pt", "RED", snap.get("pad_wait_info") or "invalid / not ACKed"))
+
     return out
 
 
@@ -1665,8 +1682,84 @@ def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float =
     return best
 
 
+def suggest_pad_wait_points(boundary, home1, home2, nfz_list=None,
+                            d1_waypoints=None, d2_waypoints=None, margin_m: float = 5.0):
+    """Round 3 Item 5: Pick (w1, w2) pad wait points BEFORE take-off:
+      - both inside fence by >= margin_m & outside NFZs
+      - each >= 25 m from BOTH pads
+      - >= 25 m from EACH OTHER
+      - D2's wait point >= 20 m sideways from every D1 straight line home
+    Returns (dict {1: (lat, lon), 2: (lat, lon)} or None, ok: bool, msg: str).
+    """
+    if not boundary or not home1 or not home2:
+        return None, False, "Missing boundary or pad coordinates"
+    fr = nc.LocalFrame(*home1)
+    h1 = fr.ne(*home1)
+    h2 = fr.ne(*home2)
+    b_ne = [fr.ne(*p) for p in boundary]
+    nfzs_ne = [[fr.ne(*p) for p in nf] for nf in (nfz_list or []) if len(nf) >= 3]
+    d1_pts = []
+    if d1_waypoints:
+        wps_ne = [fr.ne(*p) for p in d1_waypoints]
+        d1_pts.extend(wps_ne)
+        for a, b in zip(wps_ne, wps_ne[1:]):
+            L = math.dist(a, b)
+            steps = max(1, int(L // 15.0))
+            for k in range(1, steps):
+                u = k / steps
+                d1_pts.append((a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])))
+
+    min_n, max_n = min(p[0] for p in b_ne), max(p[0] for p in b_ne)
+    min_e, max_e = min(p[1] for p in b_ne), max(p[1] for p in b_ne)
+    cands = []
+    step = 10.0
+    n = min_n + margin_m
+    while n <= max_n - margin_m:
+        e = min_e + margin_m
+        while e <= max_e - margin_m:
+            p = (n, e)
+            if (nc.inside(p, b_ne) and nc.edge_dist(p, b_ne) >= margin_m
+                    and min(math.dist(p, h1), math.dist(p, h2)) >= MIN_PAD_WAIT_PAD_DIST_M):
+                if all((not nc.inside(p, nf)) and nc.edge_dist(p, nf) >= NFZ_MARGIN_M for nf in nfzs_ne):
+                    cands.append(p)
+            e += step
+        n += step
+    if not cands:
+        return None, False, "NO VALID PAD WAIT POINTS: field too small for >= 25 m from pads"
+
+    d1_ref = fr.ne(*d1_waypoints[-1]) if d1_waypoints else h1
+    d2_ref = fr.ne(*d2_waypoints[-1]) if d2_waypoints else h2
+    w1_cands = sorted(cands, key=lambda p: math.dist(p, h1) + 0.3 * math.dist(p, d1_ref))[:20]
+    w2_valid = [
+        p for p in cands
+        if (not d1_pts or _min_dist_to_d1_corridor(p, h1, d1_pts) >= MIN_RALLY_D1_PATH_DIST_M)
+    ]
+    if not w2_valid:
+        return None, False, "NO VALID D2 PAD WAIT: none is >= 20 m from D1's way home"
+    w2_cands = sorted(w2_valid, key=lambda p: math.dist(p, h2) + 0.3 * math.dist(p, d2_ref))[:20]
+
+    best_pair = None
+    best_score = float("inf")
+    for w1 in w1_cands:
+        for w2 in w2_cands:
+            if math.dist(w1, w2) < MIN_PAD_WAIT_SEP_M:
+                continue
+            sc = math.dist(w1, h1) + math.dist(w2, h2) + 0.25 * (math.dist(w1, d1_ref) + math.dist(w2, d2_ref))
+            if sc < best_score:
+                best_score = sc
+                best_pair = (w1, w2)
+    if best_pair is None:
+        return None, False, "NO VALID PAD WAIT PAIR: cannot separate W1 and W2 by >= 25 m"
+    w1_ll, w2_ll = fr.ll(*best_pair[0]), fr.ll(*best_pair[1])
+    return (
+        {1: w1_ll, 2: w2_ll},
+        True,
+        f"OK (W1-W2={math.dist(*best_pair):.0f} m, pads>={min(math.dist(best_pair[0], h1), math.dist(best_pair[1], h2)):.0f} m)",
+    )
+
+
 def simulate_abort_separation(start1_ll_alt, start2_ll_alt, home1_ll, d2_rally_ll,
-                              alt1: float = 25.0, alt2: float = 30.0,
+                              alt1: float = 25.0, alt2: float = 32.0,
                               speed_mps: float = 5.0, climb_mps: float = 2.5,
                               descend_mps: float = 0.7, loit1_s: float = 5.0,
                               loit2_s: float = 60.0, dt: float = 0.25):

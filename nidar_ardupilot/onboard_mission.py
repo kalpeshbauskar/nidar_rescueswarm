@@ -32,6 +32,7 @@ AUTO = 3                                  # ArduCopter flight mode numbers
 CMD_SHARED_ASSIGN = M.MAV_CMD_USER_1      # 31010: reserved for Stage 2
 CMD_RELEASE_SURV = M.MAV_CMD_USER_2       # 31011: reserved for Stage 2
 CMD_PAD_CLEAR = M.MAV_CMD_USER_3          # 31012: grant normal-mission pad landing
+CMD_SET_PAD_WAIT = M.MAV_CMD_USER_4       # 31013: pre-planned pad wait point (Round 3)
 DEFAULT_GCS_SYSID = 254
 PAD_WAIT_DIST_M = 28.0                    # >= 25 m from pads while waiting to land
 # Both drones hold 120 s (> D2's ~58 s full landing time from wait point incl. wind margin)
@@ -87,6 +88,7 @@ class Onboard:
         self.pad_land_seq = None
         self.pad_cleared = False
         self.wait_started_at = None
+        self.assigned_wait_ll = None              # Round 3: pre-planned wait point from GCS
 
     # ---------------------------------------------------------- messages
     def say(self, text, sev=M.MAV_SEVERITY_INFO):
@@ -140,6 +142,14 @@ class Onboard:
                 self._reply_gcs_ack(cmd, M.MAV_RESULT_ACCEPTED, src_sys, src_comp)
             else:
                 self._reply_gcs_ack(cmd, M.MAV_RESULT_TEMPORARILY_REJECTED, src_sys, src_comp)
+        elif cmd == CMD_SET_PAD_WAIT:
+            lat, lon = msg.x / 1e7, msg.y / 1e7
+            if abs(lat) > 0.001 or abs(lon) > 0.001:
+                self.assigned_wait_ll = (lat, lon)
+                self._reply_gcs_ack(cmd, M.MAV_RESULT_ACCEPTED, src_sys, src_comp)
+                self.say(f'pad wait pt set')
+            else:
+                self._reply_gcs_ack(cmd, M.MAV_RESULT_DENIED, src_sys, src_comp)
         elif cmd in (CMD_SHARED_ASSIGN, CMD_RELEASE_SURV):
             # Stage 1: protocol proven; full sharing logic enabled in Stage 2
             self._reply_gcs_ack(cmd, M.MAV_RESULT_UNSUPPORTED, src_sys, src_comp)
@@ -151,7 +161,7 @@ class Onboard:
         # Accept ONLY specific GCS commands from configured GCS sysid
         if src_comp != 1:
             if k == 'COMMAND_INT' and src_sys == self.gcs_sysid and msg.command in (
-                    CMD_SHARED_ASSIGN, CMD_RELEASE_SURV, CMD_PAD_CLEAR):
+                    CMD_SHARED_ASSIGN, CMD_RELEASE_SURV, CMD_PAD_CLEAR, CMD_SET_PAD_WAIT):
                 self._handle_gcs_command(msg)
             return
         if k == 'HEARTBEAT':
@@ -494,7 +504,7 @@ class Onboard:
         self.targets = self.choose()
         last_ne = ((self.targets[-1]['n'], self.targets[-1]['e'])
                    if self.targets else self.plan['frame'].ne(*self.gps[-1][1:3]))
-        wait_ll = self._compute_pad_wait_point(last_ne)
+        wait_ll = self.assigned_wait_ll or self._compute_pad_wait_point(last_ne)
         is_d2 = (self.m.target_system == 2)
         hold_s = PAD_WAIT_DEFAULT_S.get(self.m.target_system, 120)
         land_tail = pad_landing_items(self.plan['frame'], wait_ll, self.home,

@@ -39,6 +39,7 @@ class PlanMapWidget(QWidget):
         self.home_ok = False
         self.d2_rally = None
         self.rally_ok = False
+        self.wait_points = {}
         self.infos = {}
         self.div_lines = []
         self.nfz_list = []
@@ -202,6 +203,18 @@ class PlanMapWidget(QWidget):
             p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
             p.drawText(int(rp.x() + 9), int(rp.y() + 4), "R2")
 
+        # 6c. Pre-planned pad wait points (W1 cyan, W2 emerald)
+        for did, wll in (self.wait_points or {}).items():
+            if not wll:
+                continue
+            wp_px = to_px(wll[0], wll[1])
+            wc = QColor("#38bdf8") if did == 1 else QColor("#34d399")
+            p.setBrush(QBrush(QColor(wc.red(), wc.green(), wc.blue(), 60)))
+            p.setPen(QPen(wc, 1.8))
+            p.drawRect(int(wp_px.x() - 5), int(wp_px.y() - 5), 10, 10)
+            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.drawText(int(wp_px.x() + 8), int(wp_px.y() + 4), f"W{did}")
+
         # 7. Scale bar, North arrow, Legend
         raw_m = 90.0 / max(scale, 1e-6)
         nice_m = next((c for c in (10, 20, 25, 50, 100, 200, 500, 1000) if c >= raw_m * 0.6), 1000)
@@ -256,6 +269,8 @@ class PlanPage(QWidget):
         self.home_ok = False
         self.d2_rally = None
         self.rally_ok = False
+        self.wait_points = {}
+        self.wait_ok = False
         self.pick_rally_mode = False
         self.nfz_list = []
         self.nfz_draft = []
@@ -399,7 +414,7 @@ class PlanPage(QWidget):
         g3 = QGridLayout()
         g3.setVerticalSpacing(3)
         self.spin_alt1 = self._make_spin(*logic.LIMITS["alt1"], 25.0, " m", 1.0)
-        self.spin_alt2 = self._make_spin(*logic.LIMITS["alt2"], 30.0, " m", 1.0)
+        self.spin_alt2 = self._make_spin(*logic.LIMITS["alt2"], 32.0, " m", 1.0)
         self.spin_speed = self._make_spin(*logic.LIMITS["speed"], 5.0, " m/s", 0.5)
         self.spin_overlap = self._make_spin(*logic.LIMITS["overlap"], 20.0, " %", 5.0)
         self.spin_hfov = self._make_spin(*logic.LIMITS["hfov"], 53.0, " deg", 1.0)
@@ -794,6 +809,26 @@ class PlanPage(QWidget):
         else:
             self.set_d2_rally_point(self.d2_rally[0], self.d2_rally[1], logic.D2_RALLY_ALT_M)
 
+        # Round 3 Item 5: Pre-planned pad wait points W1, W2
+        wps_pair, w_ok, w_msg = logic.suggest_pad_wait_points(
+            self.area["boundary"], self.home1, self.home2,
+            self.nfz_list, d1_waypoints=d1_wps, d2_waypoints=d2_wps,
+            margin_m=max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
+        )
+        self.wait_points = wps_pair or {}
+        self.wait_ok = w_ok
+        self.map_widget.wait_points = dict(self.wait_points)
+        if self.hub is not None:
+            for did in (1, 2):
+                with self.hub.check_states[did].lock:
+                    self.hub.check_states[did].pad_wait_point = self.wait_points.get(did)
+                    if not w_ok:
+                        self.hub.check_states[did].pad_wait_sent_ok = False
+                        self.hub.check_states[did].pad_wait_info = w_msg
+                    else:
+                        self.hub.check_states[did].pad_wait_sent_ok = None
+                        self.hub.check_states[did].pad_wait_info = "planned (upload to send)"
+
         self.map_widget.infos = self.infos
         self.map_widget.div_lines = res["div_lines_ll"]
         self.map_widget.gap_pts = res["grid"]["gap_pts_ll"]
@@ -875,7 +910,10 @@ class PlanPage(QWidget):
         def worker():
             cb = lambda pct, txt: self.upload_progress.emit(did, pct, txt)
             if self.hub is not None:
-                ok, msg = self.hub.upload_plan(did, plan, progress_cb=cb, rally_point=rally_pt)
+                ok, msg = self.hub.upload_plan(
+                    did, plan, progress_cb=cb,
+                    rally_point=rally_pt, wait_point=self.wait_points.get(did),
+                )
             else:
                 ok, msg = logic.upload_plan_to_drone(
                     plan, port, expected_sysid=did, progress_cb=cb
