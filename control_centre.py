@@ -149,6 +149,8 @@ STATE_LABELS = {
     "READY": "READY",
     "SEARCH": "SEARCHING",
     "DELIVER": "DELIVERING",
+    "PAD_WAIT": "PAD WAIT",
+    "LANDING": "LANDING",
     "RETURNING": "RETURNING",
     "SEARCH DONE (NO DELIV)": "RETURNING",
     "LANDED": "LANDED",
@@ -349,18 +351,22 @@ class SearchPlan:
             upper.append(p)
         return lower[:-1] + upper[:-1]
 
-    def progress_pct(self, current_seq, mission_status=None):
-        if not self.wp_seqs or current_seq is None:
+    def progress_pct(self, current_seq, mission_status=None, max_seq=None):
+        """G5: Always reflect the real furthest search waypoint flown (never jump to 100% on abort)."""
+        if not self.wp_seqs:
             return None
-        if mission_status in ("DELIVERING", "RETURNING", "LANDED"):
+        seq = max_seq if max_seq is not None else current_seq
+        if seq is None:
+            return None
+        if mission_status == "DELIVERING":
             return 100.0
         first_seq = self.wp_seqs[0]
         last_seq = self.wp_seqs[-1]
-        if current_seq < first_seq:
+        if seq < first_seq:
             return 0.0
-        if current_seq >= last_seq:
+        if seq >= last_seq:
             return 100.0
-        return max(0.0, min(100.0, (current_seq - first_seq) * 100.0 / max(1, last_seq - first_seq)))
+        return max(0.0, min(100.0, (seq - first_seq) * 100.0 / max(1, last_seq - first_seq)))
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +461,21 @@ class SurvivorRegistry:
         self.lock = threading.Lock()
         self.items = []
         self.kit_events = []
+        self.active_flight = {1: 0, 2: 0}
+
+    def clear(self, min_flights: dict = None):
+        """G6: Clear all survivor and kit records cleanly at START of a new flight.
+        If min_flights is given ({1: f1, 2: f2}), messages from older flights are rejected."""
+        with self.lock:
+            self.items.clear()
+            self.kit_events.clear()
+            if min_flights:
+                self.active_flight = {
+                    1: max(self.active_flight.get(1, 0), int(min_flights.get(1, 0))),
+                    2: max(self.active_flight.get(2, 0), int(min_flights.get(2, 0))),
+                }
+            else:
+                self.active_flight = {1: 0, 2: 0}
 
     def _recompute_dups(self):
         for r in self.items:
@@ -467,11 +488,21 @@ class SurvivorRegistry:
                     b["dup_with"].append(a["label"])
 
     def upsert(self, drone_id: int, lat: float, lon: float, status: str = "FOUND",
-               remote_id=None, source_msg: str = ""):
+               remote_id=None, source_msg: str = "", flight_num=None):
         status = status.upper()
         if status not in SURV_RANK:
             status = "FOUND"
         with self.lock:
+            # G6: Ignore survivor messages from an earlier flight number
+            if flight_num is not None:
+                cur_f = self.active_flight.get(drone_id, 0)
+                if flight_num < cur_f:
+                    return None, [dict(x) for x in self.items], False
+                if flight_num > cur_f:
+                    self.active_flight[drone_id] = flight_num
+                    self.items = [it for it in self.items if it["drone_id"] != drone_id]
+                    self.kit_events = [ke for ke in self.kit_events if ke["drone_id"] != drone_id]
+
             target = None
             if remote_id is not None:
                 for it in self.items:
@@ -479,17 +510,17 @@ class SurvivorRegistry:
                         target = it
                         break
                 if target is None:
-                    # Promote an earlier legacy 'SURVIVOR lat lon' (no remote_id) on same drone
+                    # G7: Merge within 3 m from the SAME drone (legacy or drifted ID)
                     for it in self.items:
-                        if (it["drone_id"] == drone_id and it["remote_id"] is None
-                                and geo_dist_m((it["lat"], it["lon"]), (lat, lon)) <= PROMOTE_RADIUS_M):
+                        if (it["drone_id"] == drone_id
+                                and geo_dist_m((it["lat"], it["lon"]), (lat, lon)) <= self.dup_radius_m):
                             target = it
                             break
             else:
-                # Legacy 'SURVIVOR lat lon' without ID: avoid duplicating already known SR row on same drone
+                # G7: Merge any report within 3 m on the SAME drone (one row, one kit)
                 for it in self.items:
                     if (it["drone_id"] == drone_id
-                            and geo_dist_m((it["lat"], it["lon"]), (lat, lon)) <= PROMOTE_RADIUS_M):
+                            and geo_dist_m((it["lat"], it["lon"]), (lat, lon)) <= self.dup_radius_m):
                         return dict(it), [dict(x) for x in self.items], False
 
             created = False
@@ -506,6 +537,8 @@ class SurvivorRegistry:
                     "lon": lon,
                     "status": status,
                     "kit_num": None,
+                    "flight_num": flight_num,
+                    "shared_from": None,
                     "dup_with": [],
                     "ts_utc": utc_iso(),
                     "updated_utc": utc_iso(),
@@ -521,6 +554,8 @@ class SurvivorRegistry:
                 target["lon"] = lon
                 if SURV_RANK[status] >= SURV_RANK.get(target["status"], 0):
                     target["status"] = status
+                if flight_num is not None:
+                    target["flight_num"] = flight_num
                 target["updated_utc"] = utc_iso()
                 if source_msg:
                     target["source_msg"] = source_msg
@@ -601,10 +636,14 @@ class DroneTelemetry:
         self.home_lat = None
         self.home_lon = None
 
-        # Flight timing
+        # Flight timing (wall clock for mission timer/reports; monotonic for timeouts)
         self.had_flight = False
-        self.took_off_at = None        # monotonic epoch anchored from takeoff or ST t=<sec>
-        self.finished_at = None        # monotonic epoch when LANDED or ABORTED after flight
+        self.took_off_at = None        # wall-clock epoch (time.time()) for mission timer/reports
+        self.finished_at = None        # wall-clock epoch when ACTUALLY landed/disarmed
+        self.max_wp_seq = None         # G5: furthest mission waypoint actually reached
+        self.flight_num = 0            # G6: current onboard flight counter
+        self.rally_verified = None     # Stage 1: D2 rally readback verified
+        self.rally_point = None        # Stage 1: (lat, lon, alt)
 
         # NIDAR onboard mission messages & health
         self.plan_ok = None
@@ -664,7 +703,7 @@ class DroneTelemetry:
     def compute_mission_status_locked(self):
         if self.abort_triggered and (self.abort_status == "ACCEPTED" or self.mode == "RTL"):
             if self.raw_state == "LANDED" or (self.had_flight and self.armed is False):
-                return "LANDED"
+                return "ABORTED, LANDED"
             return "ABORTED"
         if self.raw_state in STATE_LABELS:
             mapped = STATE_LABELS[self.raw_state]
@@ -706,11 +745,13 @@ class DroneTelemetry:
                 "gps_fix": self.gps_fix,
                 "satellites": self.satellites,
                 "current_wp": self.current_wp,
+                "max_wp_seq": self.max_wp_seq,
                 "home_lat": self.home_lat,
                 "home_lon": self.home_lon,
                 "had_flight": self.had_flight,
                 "took_off_at": self.took_off_at,
                 "finished_at": self.finished_at,
+                "flight_num": self.flight_num,
                 "plan_ok": self.plan_ok,
                 "plan_info": self.plan_info,
                 "bays_closed": self.bays_closed,
@@ -733,17 +774,34 @@ class DroneTelemetry:
 # ---------------------------------------------------------------------------
 # NIDAR STATUSTEXT Parser (existing + new Rule 8.14 short messages)
 # ---------------------------------------------------------------------------
+# Support both legacy (no flight number) and new f<N> ST/SR formats (<= 50 chars)
 _RE_STATUS = re.compile(
-    r"^ST\s+(\S+)\s+t=(\d+)\s+s=(\d+)\s+k=(\d+)\s+fps=(\d+(?:\.\d+)?)$"
+    r"^ST\s+(\S+)(?:\s+f=?(\d+))?\s+t=(\d+)\s+s=(\d+)\s+k=(\d+)\s+fps=(\d+(?:\.\d+)?)$"
 )
 _RE_SR = re.compile(
-    r"^SR\s+(\d+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(FOUND|ASSIGNED|DELIVERED)$"
+    r"^SR\s+(\d+)(?:\s+f=?(\d+))?\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(FOUND|ASSIGNED|DELIVERED)$"
 )
+_RE_SEARCH_STARTED = re.compile(r"^search started(?:\s+f=?(\d+))?$")
 _RE_SURVIVOR = re.compile(r"^SURVIVOR\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$")
 _RE_KIT_DROP = re.compile(r"^KIT\s+(\d+)\s+of\s+(\d+)\s+dropped$")
 _RE_KIT_SID = re.compile(r"^KIT\s+(\d+)\s+S(\d+)$")
 _RE_DELIVERING = re.compile(r"^delivering\s+(\d+)\s+kits$")
 _RE_PLAN_OK = re.compile(r"^plan ok:\s*(.+)$")
+
+
+def parse_nidar_status_body(body: str):
+    """Public helper returning dict(state, flight_num, elapsed_s, found, kits, fps) or None."""
+    m = _RE_STATUS.match(body)
+    if not m:
+        return None
+    return {
+        "state": m.group(1),
+        "flight_num": int(m.group(2)) if m.group(2) is not None else None,
+        "elapsed_s": int(m.group(3)),
+        "found": int(m.group(4)),
+        "kits": int(m.group(5)),
+        "fps": float(m.group(6)),
+    }
 
 
 def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
@@ -760,49 +818,69 @@ def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
         return
 
     body = text[6:].strip()
-    now = time.monotonic()
+    now_mono = time.monotonic()
+    now_wall = time.time()
 
-    # 1. Repeated 5 s status message: ST <state> t=<sec> s=<found> k=<kits> fps=<fps>
-    m_st = _RE_STATUS.match(body)
-    if m_st:
-        st_name = m_st.group(1)
-        elapsed_s = int(m_st.group(2))
-        found_cnt = int(m_st.group(3))
-        kits_cnt = int(m_st.group(4))
-        fps = float(m_st.group(5))
+    # 1. Repeated 5 s status message: ST <state> [f<N>] t=<sec> s=<found> k=<kits> fps=<fps>
+    st_info = parse_nidar_status_body(body)
+    if st_info is not None:
+        st_name = st_info["state"]
+        fnum = st_info["flight_num"]
+        elapsed_s = st_info["elapsed_s"]
+        found_cnt = st_info["found"]
+        kits_cnt = st_info["kits"]
+        fps = st_info["fps"]
         logger.log_message(f"D{drone.drone_id}_ST", body, drone_id=drone.drone_id,
                            severity=severity, raw_type="NIDAR_ST")
         sync_takeoff = False
+        takeoff_wall = None
         with drone.lock:
-            drone.raw_state = st_name
+            # G6: Ignore ST from an older flight
+            if fnum is not None and fnum < drone.flight_num:
+                return
+            if fnum is not None and fnum > drone.flight_num:
+                drone.flight_num = fnum
+            # G3: Repeated ST READY must NEVER overwrite LANDED
+            if not (st_name == "READY" and drone.raw_state == "LANDED" and not drone.armed and drone.had_flight):
+                drone.raw_state = st_name
             drone.reported_surv_count = found_cnt
             drone.kits_dropped = kits_cnt
             drone.cam_fps = fps
             drone.camera_alert = (fps <= 0.0 and st_name == "SEARCH")
-            drone.last_status_time = now
+            drone.last_status_time = now_mono
             drone.last_nidar_msg = body
-            if st_name in ("SEARCH", "DELIVER", "RETURNING", "LANDED", "STOPPED") and elapsed_s > 0:
+            if st_name in ("SEARCH", "DELIVER", "PAD_WAIT", "LANDING", "RETURNING", "LANDED", "STOPPED") and elapsed_s > 0:
                 drone.had_flight = True
-                t0 = now - elapsed_s
-                if drone.took_off_at is None or t0 < drone.took_off_at - 1.5:
-                    drone.took_off_at = t0
+                t0_wall = now_wall - elapsed_s
+                if drone.took_off_at is None or t0_wall < drone.took_off_at - 1.5:
+                    drone.took_off_at = t0_wall
+                takeoff_wall = drone.took_off_at
                 sync_takeoff = True
-                if st_name == "LANDED" and drone.finished_at is None:
-                    drone.finished_at = now
-        if sync_takeoff:
-            on_first_takeoff(now - elapsed_s, drone.drone_id)
+                if st_name == "LANDED" and drone.armed is False and drone.finished_at is None:
+                    drone.finished_at = now_wall
+        if sync_takeoff and takeoff_wall is not None:
+            on_first_takeoff(takeoff_wall, drone.drone_id)
         return
 
-    # 2. Repeated 1 s survivor entry: SR <id> <lat> <lon> <FOUND|ASSIGNED|DELIVERED>
+    # 2. Repeated 1 s survivor entry: SR <id> [f<N>] <lat> <lon> <FOUND|ASSIGNED|DELIVERED>
     m_sr = _RE_SR.match(body)
     if m_sr:
         sid = int(m_sr.group(1))
-        lat = float(m_sr.group(2))
-        lon = float(m_sr.group(3))
-        st = m_sr.group(4)
+        fnum = int(m_sr.group(2)) if m_sr.group(2) is not None else None
+        lat = float(m_sr.group(3))
+        lon = float(m_sr.group(4))
+        st = m_sr.group(5)
+        with drone.lock:
+            if fnum is not None and fnum < drone.flight_num:
+                return
+            if fnum is not None and fnum > drone.flight_num:
+                drone.flight_num = fnum
         rec, all_rows, created = survivors.upsert(
-            drone.drone_id, lat, lon, status=st, remote_id=sid, source_msg=body
+            drone.drone_id, lat, lon, status=st, remote_id=sid,
+            source_msg=body, flight_num=fnum,
         )
+        if rec is None:
+            return
         logger.save_survivors(all_rows)
         if created:
             logger.log_message(f"D{drone.drone_id}_SR", body, drone_id=drone.drone_id,
@@ -832,6 +910,7 @@ def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
     with drone.lock:
         drone.last_nidar_msg = body
         m_plan = _RE_PLAN_OK.match(body)
+        m_ss = _RE_SEARCH_STARTED.match(body)
         if m_plan:
             drone.plan_ok = True
             drone.plan_info = m_plan.group(1)
@@ -852,17 +931,23 @@ def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
             "servo outputs not ready, no delivery",
         ):
             drone.bays_closed = False
-        elif body == "search started":
+        elif m_ss:
+            if m_ss.group(1) is not None:
+                drone.flight_num = max(drone.flight_num, int(m_ss.group(1)))
             drone.raw_state = "SEARCH"
             drone.had_flight = True
         elif body == "search done, delivery is switched off":
             drone.raw_state = "RETURNING"
         elif body == "all kits dropped, returning home":
             drone.raw_state = "RETURNING"
+        elif body.startswith("pad wait") or body == "all kits dropped, waiting for pad":
+            drone.raw_state = "PAD_WAIT"
+        elif body in ("pad cleared, landing", "pad wait ended, landing"):
+            drone.raw_state = "LANDING"
         elif body == "landed":
             drone.raw_state = "LANDED"
             if drone.had_flight and drone.finished_at is None:
-                drone.finished_at = now
+                drone.finished_at = now_wall
         elif body in ("mode changed, standing down", "flight mode changed, standing down"):
             drone.raw_state = "STOPPED"
         elif body == "NO CAMERA PICTURES":
@@ -884,6 +969,8 @@ def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
         rec, all_rows, created = survivors.upsert(
             drone.drone_id, lat, lon, status="FOUND", remote_id=None, source_msg=body
         )
+        if rec is None:
+            return
         logger.save_survivors(all_rows)
         if created and rec["dup_with"]:
             event_cb(f"D{drone.drone_id} DUP?", f"{rec['label']} near {', '.join(rec['dup_with'])}")
@@ -984,6 +1071,10 @@ class UdpVideoReader:
                 self.pipeline.set_state(Gst.State.NULL)
             except Exception:
                 pass
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.8)
+        self._thread = None
 
 
 # ---------------------------------------------------------------------------
@@ -2515,7 +2606,8 @@ class ControlCentreWindow(QMainWindow):
         for did, snap in ((1, s1), (2, s2)):
             plan = self.plans[did]
             if plan and plan.wp_seqs:
-                pct = plan.progress_pct(snap["current_wp"], snap["mission_status"])
+                pct = plan.progress_pct(snap["current_wp"], snap["mission_status"],
+                                        max_seq=snap.get("max_wp_seq"))
                 if pct is not None:
                     num_w += pct * len(plan.wp_seqs)
                     den_w += len(plan.wp_seqs)

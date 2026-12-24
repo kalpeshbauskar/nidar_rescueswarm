@@ -1,5 +1,5 @@
 """CHECK page for NIDAR GCS: strictly read-only pre-flight checks for both drones."""
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -32,7 +32,9 @@ class DroneCheckCard(QFrame):
         ("fence_alt", "FENCE_ALT_MAX"),
         ("wpnav_speed", "WPNAV_SPEED"),
         ("rtl_alt", "RTL_ALT"),
+        ("rtl_loit", "RTL_LOIT_TIME"),
         ("plan_ok", "Plan OK"),
+        ("rally_pt", "ABORT Rally"),
         ("bays", "Bays Closed"),
         ("camera", "Camera"),
     )
@@ -93,10 +95,13 @@ class DroneCheckCard(QFrame):
 class CheckPage(QWidget):
     """Read-only pre-flight Check page showing READY only when ALL items are green."""
 
+    kits_reloaded_confirmed = pyqtSignal()
+
     def __init__(self, port1="udpin:127.0.0.1:14600", port2="udpin:127.0.0.1:14610",
                  hub=None, parent=None):
         super().__init__(parent)
         self.hub = hub
+        self._needs_kit_reload = False
         self.states = hub.check_states if hub is not None else {
             1: logic.DroneCheckState(1, 1),
             2: logic.DroneCheckState(2, 2),
@@ -175,13 +180,32 @@ class CheckPage(QWidget):
         root.addWidget(self.lbl_plan_ref)
 
         # Big READY / NOT READY banner
-        self.lbl_ready = QLabel("NOT READY  —  0 / 22 checks green")
+        self.lbl_ready = QLabel("NOT READY  —  0 / 26 checks green")
         self.lbl_ready.setAlignment(Qt.AlignCenter)
         self.lbl_ready.setStyleSheet(
             "background-color: #1e293b; color: #94a3b8; border: 2px solid #475569; "
             "border-radius: 8px; padding: 12px; font-size: 20px; font-weight: bold;"
         )
         root.addWidget(self.lbl_ready)
+
+        # G1: Post-flight "Kits reloaded" confirmation bar (enabled only when both disarmed)
+        reload_bar = QFrame()
+        reload_bar.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        rl = QHBoxLayout(reload_bar)
+        rl.setContentsMargins(10, 6, 10, 6)
+        self.lbl_reload = QLabel("Post-flight kit reload: not required yet.")
+        self.lbl_reload.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        rl.addWidget(self.lbl_reload, stretch=1)
+        self.btn_kits_reloaded = QPushButton("KITS RELOADED")
+        self.btn_kits_reloaded.setEnabled(False)
+        self.btn_kits_reloaded.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #64748b; border: 1px solid #334155; "
+            "border-radius: 5px; padding: 5px 14px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:enabled { background-color: #059669; color: #ffffff; border: 1px solid #34d399; }"
+        )
+        self.btn_kits_reloaded.clicked.connect(self._on_kits_reloaded)
+        rl.addWidget(self.btn_kits_reloaded)
+        root.addWidget(reload_bar)
 
         # Side-by-side Drone 1 & Drone 2 cards
         cards_row = QHBoxLayout()
@@ -204,6 +228,37 @@ class CheckPage(QWidget):
 
     def is_ready(self) -> bool:
         return bool(self.last_ready)
+
+    def set_needs_kit_reload(self, needed: bool):
+        self._needs_kit_reload = bool(needed)
+        self._refresh_reload_button()
+
+    def _both_disarmed(self) -> bool:
+        if self.hub is None:
+            return True
+        return (self.hub.drones[1].armed is False) and (self.hub.drones[2].armed is False)
+
+    def _refresh_reload_button(self):
+        if self._needs_kit_reload:
+            can = self._both_disarmed()
+            self.btn_kits_reloaded.setEnabled(can)
+            if can:
+                self.lbl_reload.setText("MISSION DONE — confirm physical kits are reloaded to unlock next START.")
+                self.lbl_reload.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+            else:
+                self.lbl_reload.setText("MISSION DONE — wait until BOTH drones are disarmed before confirming reload.")
+                self.lbl_reload.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+        else:
+            self.btn_kits_reloaded.setEnabled(False)
+            self.lbl_reload.setText("Kits reloaded: confirmed / ready.")
+            self.lbl_reload.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+
+    def _on_kits_reloaded(self):
+        if not self._needs_kit_reload or not self._both_disarmed():
+            return
+        self._needs_kit_reload = False
+        self._refresh_reload_button()
+        self.kits_reloaded_confirmed.emit()
 
     def _toggle_connect(self):
         if self.hub is not None:
@@ -254,6 +309,7 @@ class CheckPage(QWidget):
 
         ready, green_cnt, total_cnt = logic.is_fleet_ready(e1, e2)
         self.last_ready = ready
+        self._refresh_reload_button()
         if ready:
             self.lbl_ready.setText(f"READY  —  {green_cnt} / {total_cnt} checks green")
             self.lbl_ready.setStyleSheet(

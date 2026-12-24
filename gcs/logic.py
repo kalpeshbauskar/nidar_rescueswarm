@@ -36,7 +36,16 @@ PARAM_NAMES = (
     "FENCE_ALT_MAX",
     "WPNAV_SPEED",
     "RTL_ALT",
+    "RTL_LOIT_TIME",
+    "RALLY_INCL_HOME",
+    "RALLY_LIMIT_KM",
 )
+EXPECTED_RTL_LOIT_MS = {1: 5000.0, 2: 60000.0}
+MIN_RALLY_PAD_DIST_M = 20.0
+MIN_RALLY_FENCE_DIST_M = 5.0
+PAD_WAIT_DEFAULT_S = {1: 30, 2: 120}
+PROX_HORIZ_M = 15.0
+PROX_VERT_M = 4.0
 GPS_FIX_TYPES = {
     0: "NO GPS",
     1: "NO FIX",
@@ -1339,6 +1348,11 @@ class DroneCheckState:
             self.cam_fps = None
             self.camera_alert = False
             self.last_st_time = None
+            self.rally_uploaded = None
+            self.rally_info = None
+            self.rally_dist_m = None
+            self.rally_clear_confirmed = False
+            self.rally_point = None
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1361,6 +1375,11 @@ class DroneCheckState:
                 "cam_fps": self.cam_fps,
                 "camera_alert": self.camera_alert,
                 "last_st_time": self.last_st_time,
+                "rally_uploaded": self.rally_uploaded,
+                "rally_info": self.rally_info,
+                "rally_dist_m": self.rally_dist_m,
+                "rally_clear_confirmed": self.rally_clear_confirmed,
+                "rally_point": self.rally_point,
             }
 
 
@@ -1470,7 +1489,174 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
         out.append(("camera", "Camera", "GREEN" if fps > 0.0 else "RED",
                     f"OK ({fps:.1f} fps)" if fps > 0.0 else "0.0 fps (no pictures)"))
 
+    # Stage 1 ABORT separation checks: RTL_LOIT_TIME + D2 Rally Point
+    did = snap["drone_id"]
+    want_loit = EXPECTED_RTL_LOIT_MS.get(did)
+    loit = params.get("RTL_LOIT_TIME")
+    if loit is None:
+        out.append(("rtl_loit", "RTL_LOIT_TIME", "GREY", "no data"))
+    elif want_loit is not None and abs(loit - want_loit) <= 100.0:
+        out.append(("rtl_loit", "RTL_LOIT_TIME", "GREEN", f"{loit / 1000.0:.0f} s"))
+    else:
+        out.append(("rtl_loit", "RTL_LOIT_TIME", "RED",
+                    f"{loit / 1000.0:.0f} s (need {want_loit / 1000.0:.0f} s)"))
+
+    if did == 1:
+        if snap.get("rally_uploaded") is False:
+            out.append(("rally_pt", "ABORT Rally", "RED", snap.get("rally_info") or "D1 must have NO rally"))
+        else:
+            out.append(("rally_pt", "ABORT Rally", "GREEN", "None (D1 uses pad)"))
+    else:
+        rih = params.get("RALLY_INCL_HOME")
+        rlk = params.get("RALLY_LIMIT_KM")
+        rdist = snap.get("rally_dist_m")
+        problems = []
+        if rih is None or rlk is None:
+            miss = [n for n in ("RALLY_INCL_HOME", "RALLY_LIMIT_KM") if n not in params]
+            out.append(("rally_pt", "D2 Rally", "GREY", f"waiting ({', '.join(miss)})"))
+        else:
+            if int(round(rih)) != 0:
+                problems.append(f"RALLY_INCL_HOME={int(rih)} (need 0)")
+            if rdist is not None and rlk * 1000.0 < rdist + 20.0:
+                problems.append(f"LIMIT {rlk * 1000:.0f}m < {rdist + 20:.0f}m")
+            if snap.get("rally_uploaded") is not True:
+                problems.append(snap.get("rally_info") or "not uploaded")
+            if not snap.get("rally_clear_confirmed"):
+                problems.append("ground not confirmed clear")
+            if problems:
+                out.append(("rally_pt", "D2 Rally", "RED", "; ".join(problems)))
+            else:
+                out.append(("rally_pt", "D2 Rally", "GREEN",
+                            snap.get("rally_info") or f"OK ({rdist or 0:.0f} m from pad)"))
+
     return out
+
+
+# ---------------------------------------------------------------------------
+# D2 ABORT Rally Point Helpers (Stage 1)
+# ---------------------------------------------------------------------------
+def validate_d2_rally_point(rally_ll, boundary, home1, home2, nfz_list=None,
+                            margin_m: float = MIN_RALLY_FENCE_DIST_M,
+                            rally_limit_km=None):
+    """Validate D2's ABORT rally point: >=20 m from both pads, >=5 m inside fence, outside NFZs."""
+    if not rally_ll or not boundary or not home1 or not home2:
+        return False, "Missing rally point, boundary, or pad coordinates", None, None
+    fr = nc.LocalFrame(*home1)
+    rp = fr.ne(*rally_ll)
+    h1 = fr.ne(*home1)
+    h2 = fr.ne(*home2)
+    b_ne = [fr.ne(*p) for p in boundary]
+    d1 = math.dist(rp, h1)
+    d2 = math.dist(rp, h2)
+    d_pad = min(d1, d2)
+    d_fence = nc.edge_dist(rp, b_ne)
+    if not nc.inside(rp, b_ne):
+        return False, "Rally point is OUTSIDE the boundary", d_pad, 0.0
+    if d_pad < MIN_RALLY_PAD_DIST_M:
+        return False, f"Rally point too close to pads ({d_pad:.1f} m < {MIN_RALLY_PAD_DIST_M:.0f} m)", d_pad, d_fence
+    need_fence = max(MIN_RALLY_FENCE_DIST_M, margin_m)
+    if d_fence < need_fence:
+        return False, f"Rally point too close to fence ({d_fence:.1f} m < {need_fence:.0f} m)", d_pad, d_fence
+    for idx, nf in enumerate(nfz_list or []):
+        nf_ne = [fr.ne(*p) for p in nf]
+        if len(nf_ne) >= 3 and (nc.inside(rp, nf_ne) or nc.edge_dist(rp, nf_ne) < NFZ_MARGIN_M):
+            return False, f"Rally point inside/too close to no-fly zone #{idx + 1}", d_pad, d_fence
+    if rally_limit_km is not None and d2 > rally_limit_km * 1000.0 - 5.0:
+        return False, f"Rally point exceeds RALLY_LIMIT_KM ({d2:.0f} m vs {rally_limit_km * 1000:.0f} m)", d_pad, d_fence
+    return True, f"OK ({d_pad:.1f} m from pads, {d_fence:.1f} m from fence)", d_pad, d_fence
+
+
+def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float = 30.0,
+                           margin_m: float = MIN_RALLY_FENCE_DIST_M):
+    """Suggest a valid clear rally point for D2 near the pads (>= 20 m away, >= 5 m inside fence)."""
+    if not boundary or not home1 or not home2:
+        return None
+    fr = nc.LocalFrame(*home1)
+    h2 = fr.ne(*home2)
+    # Try rings from 26 m to 60 m east/south/north/west first
+    for radius in (26.0, 32.0, 40.0, 50.0, 65.0, 80.0):
+        for deg in (90, 0, 180, 270, 45, 135, 225, 315, 30, 60, 120, 150, 210, 240, 300, 330):
+            ang = math.radians(deg)
+            cand_ll = fr.ll(h2[0] + math.cos(ang) * radius, h2[1] + math.sin(ang) * radius)
+            ok, _, _, _ = validate_d2_rally_point(cand_ll, boundary, home1, home2, nfz_list, margin_m)
+            if ok:
+                return (cand_ll[0], cand_ll[1], float(alt_m))
+    return None
+
+
+def simulate_abort_separation(start1_ll_alt, start2_ll_alt, home1_ll, d2_rally_ll,
+                              alt1: float = 25.0, alt2: float = 30.0,
+                              speed_mps: float = 5.0, climb_mps: float = 2.5,
+                              descend_mps: float = 0.7, loit1_s: float = 5.0,
+                              loit2_s: float = 60.0, dt: float = 0.25):
+    """Kinematic ABORT RTL path simulator checking E4d pass mark:
+    D1 flies at alt1 to home1, loiters loit1_s, lands.
+    D2 flies at alt2 to d2_rally, loiters loit2_s, lands.
+    Returns dict(min_3d, min_horiz_low, violated, min_rec).
+    """
+    fr = nc.LocalFrame(*home1_ll)
+    h1 = fr.ne(*home1_ll)
+    r2 = fr.ne(*d2_rally_ll)
+
+    def make_sim(start_lla, dest_ne, cruise_alt, loit_s):
+        p = fr.ne(start_lla[0], start_lla[1])
+        z = float(start_lla[2])
+        return {"n": p[0], "e": p[1], "z": z, "dest": dest_ne,
+                "cruise": cruise_alt, "phase": "climb" if z < cruise_alt - 0.3 else "cruise",
+                "loit": loit_s, "done": False}
+
+    def step(s):
+        if s["done"]:
+            return
+        if s["phase"] == "climb":
+            s["z"] = min(s["cruise"], s["z"] + climb_mps * dt)
+            if s["z"] >= s["cruise"] - 0.05:
+                s["phase"] = "cruise"
+        elif s["phase"] == "cruise":
+            dn, de = s["dest"][0] - s["n"], s["dest"][1] - s["e"]
+            d = math.hypot(dn, de)
+            if d <= speed_mps * dt:
+                s["n"], s["e"] = s["dest"]
+                s["phase"] = "loiter"
+            else:
+                s["n"] += dn / d * speed_mps * dt
+                s["e"] += de / d * speed_mps * dt
+            # Smoothly adjust to cruise alt if above/below
+            if s["z"] < s["cruise"]:
+                s["z"] = min(s["cruise"], s["z"] + climb_mps * dt)
+        elif s["phase"] == "loiter":
+            s["loit"] -= dt
+            if s["loit"] <= 0:
+                s["phase"] = "land"
+        elif s["phase"] == "land":
+            s["z"] = max(0.0, s["z"] - descend_mps * dt)
+            if s["z"] <= 0.0:
+                s["done"] = True
+
+    s1 = make_sim(start1_ll_alt, h1, alt1, loit1_s)
+    s2 = make_sim(start2_ll_alt, r2, alt2, loit2_s)
+    min_3d = float("inf")
+    min_horiz_low = float("inf")
+    violated = False
+    for _ in range(int(600 / dt)):
+        step(s1)
+        step(s2)
+        dh = math.hypot(s1["n"] - s2["n"], s1["e"] - s2["e"])
+        dv = abs(s1["z"] - s2["z"])
+        d3 = math.hypot(dh, dv)
+        if not (s1["done"] and s2["done"]):
+            min_3d = min(min_3d, d3)
+        if (not s1["done"]) and (not s2["done"]) and s1["z"] < 20.0 and s2["z"] < 20.0:
+            min_horiz_low = min(min_horiz_low, dh)
+            if dh < 20.0:
+                violated = True
+        if s1["done"] and s2["done"]:
+            break
+    return {
+        "min_3d_m": min_3d,
+        "min_horiz_both_below_20m": None if min_horiz_low == float("inf") else min_horiz_low,
+        "violated": violated,
+    }
 
 
 def is_fleet_ready(eval1: list, eval2: list):

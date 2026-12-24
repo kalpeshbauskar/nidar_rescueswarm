@@ -21,8 +21,9 @@ from PyQt5.QtWidgets import (
 import control_centre as cc
 
 
-def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, first_takeoff_mono):
-    now = time.monotonic()
+def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, first_takeoff_wall):
+    # G2: Wall clock ONLY for mission timer and reports (matches ts_utc / onboard time.time())
+    now = time.time()
     d1_kits, d1_entries = cc.reconcile_kits(1, s1, surv_rows, kit_events)
     d2_kits, d2_entries = cc.reconcile_kits(2, s2, surv_rows, kit_events)
     kits_by_drone = {1: d1_kits or 0, 2: d2_kits or 0}
@@ -30,7 +31,7 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
 
     end_candidates = [s["finished_at"] for s in (s1, s2) if s["finished_at"] is not None]
     end_t = max(end_candidates) if end_candidates else now
-    total_s = max(0.0, end_t - first_takeoff_mono) if first_takeoff_mono else 0.0
+    total_s = max(0.0, end_t - first_takeoff_wall) if first_takeoff_wall else 0.0
 
     def drone_summary(did: int, snap: dict):
         ft = (snap["finished_at"] or now) - snap["took_off_at"] if snap["took_off_at"] else None
@@ -179,12 +180,19 @@ class ReportPage(QWidget):
         )
         return tbl
 
-    def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
-                   first_takeoff_mono):
-        self._last_snapshot = (s1, s2, surv_rows, kit_events, first_takeoff_mono)
-        report, _text = build_report_data(s1, s2, surv_rows, kit_events, first_takeoff_mono)
+    def reset_for_new_flight(self):
+        """G6: Reset report auto-save state when a new flight starts."""
+        self.saved_path = None
+        self._auto_saved = False
+        self.lbl_saved.setText("Not saved yet")
+        self.lbl_saved.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
 
-        if first_takeoff_mono is not None:
+    def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
+                   first_takeoff_wall):
+        self._last_snapshot = (s1, s2, surv_rows, kit_events, first_takeoff_wall)
+        report, _text = build_report_data(s1, s2, surv_rows, kit_events, first_takeoff_wall)
+
+        if first_takeoff_wall is not None:
             bonus = "YES" if report["within_15m_bonus"] else "NO"
             lim = "OK" if report["within_30m_limit"] else "EXCEEDED"
             self.lbl_summary.setText(
@@ -248,12 +256,12 @@ class ReportPage(QWidget):
                     it.setForeground(QColor("#fbbf24"))
                 self.kit_table.setItem(row, c, it)
 
-        # Auto-save once both drones finish after flying
-        d1_fin = s1.get("mission_status") in ("LANDED", "ABORTED") or (
-            s1.get("had_flight") and not s1.get("armed") and s1.get("finished_at") is not None
+        # Auto-save once both drones finish (actually landed/disarmed) after flying
+        d1_fin = s1.get("mission_status") in ("LANDED", "ABORTED, LANDED") or (
+            s1.get("had_flight") and s1.get("armed") is False and s1.get("finished_at") is not None
         )
-        d2_fin = s2.get("mission_status") in ("LANDED", "ABORTED") or (
-            s2.get("had_flight") and not s2.get("armed") and s2.get("finished_at") is not None
+        d2_fin = s2.get("mission_status") in ("LANDED", "ABORTED, LANDED") or (
+            s2.get("had_flight") and s2.get("armed") is False and s2.get("finished_at") is not None
         )
         if (
             not self._auto_saved

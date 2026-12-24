@@ -6,10 +6,13 @@
 Reuses control_centre.py for FLY and REPORT without editing control_centre.py or nidar_ardupilot/.
 """
 import argparse
+import fcntl
 import os
 import sys
 import threading
 import time
+
+DEFAULT_LOCK_PATH = "/tmp/nidar_gcs.lock"
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -69,9 +72,11 @@ class GcsMainWindow(QMainWindow):
 
         self._event_lock = threading.Lock()
         self._event_queue = []
-        self.first_takeoff_monotonic = None
+        self.first_takeoff_monotonic = None  # kept alias for wall-clock mission start
+        self.first_takeoff_wall = None
         self.setup_started_monotonic = None
         self._mission_locked = False
+        self._needs_kit_reload = False
 
         ports = {1: args.drone1, 2: args.drone2}
         self.logger = cc.SessionLogger(
@@ -180,9 +185,10 @@ class GcsMainWindow(QMainWindow):
         self.plan_page.area_loaded.connect(self._on_area_loaded)
         self.plan_page.plans_updated.connect(self._on_plans_updated)
 
-        # Wire START -> Lock PLAN & uploads until both drones land
+        # Wire START -> Lock PLAN & uploads until both drones land; G1 reload confirm
         self.fly_page.mission_started.connect(self._on_mission_started)
         self.fly_page.launch_finished.connect(self._on_launch_finished)
+        self.check_page.kits_reloaded_confirmed.connect(self._on_kits_reloaded)
 
         self.tabs.addTab(self.plan_page, "PLAN")
         self.tabs.addTab(self.check_page, "CHECK")
@@ -197,10 +203,14 @@ class GcsMainWindow(QMainWindow):
         with self._event_lock:
             self._event_queue.append((ts, source, message))
 
-    def _on_first_takeoff(self, mono_t: float, drone_id: int):
-        if self.first_takeoff_monotonic is None:
-            self.first_takeoff_monotonic = mono_t
-            self._post_event("TIMER", f"Mission timer started on D{drone_id} take-off")
+    def _on_first_takeoff(self, wall_t: float, drone_id: int):
+        # G2: Keep earliest wall-clock takeoff timestamp across both drones
+        if self.first_takeoff_wall is None or wall_t < self.first_takeoff_wall:
+            was_none = self.first_takeoff_wall is None
+            self.first_takeoff_wall = wall_t
+            self.first_takeoff_monotonic = wall_t
+            if was_none:
+                self._post_event("TIMER", f"Mission timer started on D{drone_id} take-off")
 
     def _on_area_loaded(self, path: str):
         self.setup_started_monotonic = time.monotonic()
@@ -211,9 +221,22 @@ class GcsMainWindow(QMainWindow):
         self.fly_page.set_plans(plans)
 
     def _on_mission_started(self):
+        # G6: Clear all lists/timers/report state from any previous flight
+        self.hub.reset_for_new_flight()
+        self.first_takeoff_wall = None
+        self.first_takeoff_monotonic = None
+        self.report_page.reset_for_new_flight()
         self._mission_locked = True
+        self._needs_kit_reload = False
+        self.check_page.set_needs_kit_reload(False)
+        self.fly_page.set_needs_kit_reload(False)
         self.plan_page.set_locked(True)
-        self._post_event("LOCK", "PLAN and uploads LOCKED until both drones land")
+        self._post_event("LOCK", "PLAN and uploads LOCKED until both drones land (lists cleared)")
+
+    def _on_kits_reloaded(self):
+        self._needs_kit_reload = False
+        self.fly_page.set_needs_kit_reload(False)
+        self._post_event("CHECK", "Kits reloaded confirmed — START MISSION unlocked")
 
     def _on_launch_finished(self, ok: bool, summary: str):
         # If launch failed/aborted BEFORE either drone ever took off, unlock so operator can retry
@@ -286,22 +309,26 @@ class GcsMainWindow(QMainWindow):
             )
 
         self.fly_page.set_check_ready(self.check_page.is_ready())
-        self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_monotonic)
-        self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_monotonic)
+        self.fly_page.set_needs_kit_reload(self._needs_kit_reload)
+        self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
+        self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
 
-        # Unlock PLAN once all flown drones have landed (and launcher is not running)
+        # Unlock PLAN once all flown drones have landed; G1 keeps START locked until kits reloaded
         if self._mission_locked and (not self.launcher.running):
             d1_done = (not s1["armed"]) and (
-                (not s1["had_flight"]) or s1["mission_status"] == "LANDED" or s1["finished_at"] is not None
+                (not s1["had_flight"]) or s1["mission_status"] in ("LANDED", "ABORTED, LANDED") or s1["finished_at"] is not None
             )
             d2_done = (not s2["armed"]) and (
-                (not s2["had_flight"]) or s2["mission_status"] == "LANDED" or s2["finished_at"] is not None
+                (not s2["had_flight"]) or s2["mission_status"] in ("LANDED", "ABORTED, LANDED") or s2["finished_at"] is not None
             )
             any_flew = s1["had_flight"] or s2["had_flight"]
             if any_flew and d1_done and d2_done:
                 self._mission_locked = False
+                self._needs_kit_reload = True
                 self.plan_page.set_locked(False)
-                self._post_event("LOCK", "Both drones landed — PLAN and uploads UNLOCKED")
+                self.check_page.set_needs_kit_reload(True)
+                self.fly_page.set_needs_kit_reload(True)
+                self._post_event("LOCK", "Both drones landed — PLAN unlocked; START locked until KITS RELOADED")
 
     def closeEvent(self, event):
         self.ui_timer.stop()
@@ -327,15 +354,44 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+def acquire_single_instance_lock(lock_path: str = DEFAULT_LOCK_PATH):
+    """G9: Prevent running two copies of the GCS at once."""
+    fh = open(lock_path, "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    return fh
+
+
 def main():
     args = parse_args()
+    lock_fh = acquire_single_instance_lock()
+    if lock_fh is None:
+        print("ERROR: NIDAR GCS is already running (close the existing window first).",
+              file=sys.stderr, flush=True)
+        sys.exit(2)
     app = QApplication(sys.argv)
     win = GcsMainWindow(args)
     if args.fullscreen:
         win.showFullScreen()
     else:
         win.show()
-    sys.exit(app.exec_())
+    rc = 0
+    try:
+        rc = app.exec_()
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+        except Exception:
+            pass
+    os._exit(rc)
 
 
 if __name__ == "__main__":

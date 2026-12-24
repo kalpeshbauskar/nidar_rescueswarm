@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Run ALL Stage 1 tests with one command: python3 tests/run_all.py"""
+import os
+import subprocess
+import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SUITES = [
+    ("nidar_ardupilot/test_core.py", [sys.executable, os.path.join(REPO_ROOT, "nidar_ardupilot/test_core.py")]),
+    ("tests/test_stage1_unit.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_stage1_unit.py")]),
+    ("tests/test_stage1_app.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_stage1_app.py")]),
+]
+
+
+def main():
+    ok = True
+    for name, cmd in SUITES:
+        print(f"\n==================== {name} ====================", flush=True)
+        res = subprocess.run(cmd, cwd=REPO_ROOT)
+        if res.returncode != 0:
+            print(f"FAIL: {name} (exit {res.returncode})", flush=True)
+            ok = False
+        else:
+            print(f"PASS: {name}", flush=True)
+    print("\n============================================================")
+    print("OVERALL:", "ALL SUITES PASSED" if ok else "SOME TESTS FAILED")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -63,8 +63,13 @@ def load_reported_survivors(path):
     return resolved, rows
 
 
-def read_drone_log(path, first_servo, open_pwm, closed_pwm, airborne_alt, sysid=None):
-    """Reads flights, full position timeline, and kit drops from one mav.tlog."""
+def read_drone_log(path, first_servo, open_pwm, closed_pwm, airborne_alt,
+                   sysid=None, flight_num=None):
+    """Reads flights, full position timeline, and kit drops from one mav.tlog.
+
+    G10: Always selects the LATEST airborne flight by default (or --flight N),
+    and slices samples strictly to that flight window so flights never mix.
+    """
     expanded = os.path.expanduser(path)
     if not os.path.isfile(expanded):
         raise SystemExit(f'Log file not found: {expanded}')
@@ -117,10 +122,18 @@ def read_drone_log(path, first_servo, open_pwm, closed_pwm, airborne_alt, sysid=
     airborne_flights = [f for f in flights if f['up'] is not None]
     if not airborne_flights:
         raise SystemExit(f'No airborne flight found in {expanded}')
-    flight = next((f for f in reversed(airborne_flights) if f['drops']), airborne_flights[-1])
+    if flight_num is not None:
+        if flight_num < 1 or flight_num > len(airborne_flights):
+            raise SystemExit(f'{expanded}: --flight {flight_num} out of range (1..{len(airborne_flights)})')
+        flight = airborne_flights[flight_num - 1]
+    else:
+        flight = airborne_flights[-1]
+    win_start = flight['start'] - 5.0
+    win_end = (flight['end'] + 5.0) if flight['end'] is not None else float('inf')
+    flight_samples = [s for s in samples if win_start <= s[0] <= win_end]
     return dict(flight=flight, flight_count=len(airborne_flights),
                 flight_index=airborne_flights.index(flight) + 1,
-                samples=samples, path=expanded)
+                samples=flight_samples, path=expanded)
 
 
 def interp_sample(samples, times, t):
@@ -265,11 +278,13 @@ def main():
     ap.add_argument('--closed', type=int, default=1000)
     ap.add_argument('--match-radius', type=float, default=6.0)
     ap.add_argument('--airborne-alt', type=float, default=1.0)
+    ap.add_argument('--flight', type=int, default=None,
+                    help='airborne flight number (1..N) to report; defaults to the latest flight')
     a = ap.parse_args()
 
     people = read_survivors(a.survivors)
-    d1 = read_drone_log(a.log1, a.first_servo, a.open, a.closed, a.airborne_alt)
-    d2 = read_drone_log(a.log2, a.first_servo, a.open, a.closed, a.airborne_alt)
+    d1 = read_drone_log(a.log1, a.first_servo, a.open, a.closed, a.airborne_alt, flight_num=a.flight)
+    d2 = read_drone_log(a.log2, a.first_servo, a.open, a.closed, a.airborne_alt, flight_num=a.flight)
     f1, f2 = d1['flight'], d2['flight']
 
     first_up = min(f1['up'], f2['up'])
@@ -315,10 +330,13 @@ def main():
             print(f'Smallest distance (at least one airborne): '
                   f'{r["d3"]:.2f} m 3D  ({r["dh"]:.2f} m horiz, {r["dv"]:.2f} m vert) '
                   f'at +{clock(r["t"] - first_up)}  [D1={r["alt1"]:.1f} m, D2={r["alt2"]:.1f} m]')
-        r = sep['min_overall']
-        print(f'Smallest overall distance (incl. ground):  '
-              f'{r["d3"]:.2f} m 3D  ({r["dh"]:.2f} m horiz, {r["dv"]:.2f} m vert) '
-              f'[D1={r["alt1"]:.1f} m, D2={r["alt2"]:.1f} m]')
+        if sep['min_overall']:
+            r = sep['min_overall']
+            print(f'Smallest overall distance (incl. ground):  '
+                  f'{r["d3"]:.2f} m 3D  ({r["dh"]:.2f} m horiz, {r["dv"]:.2f} m vert) '
+                  f'[D1={r["alt1"]:.1f} m, D2={r["alt2"]:.1f} m]')
+        else:
+            print('Smallest overall distance (incl. ground):  N/A (sparse timestamps)')
         print(f'Both on pad BEFORE first take-off:  '
               f'{"YES" if sep["pre_pad_s"] > 0 else "NO"} ({clock(sep["pre_pad_s"])})')
         print(f'Both on pad DURING mission window:  '

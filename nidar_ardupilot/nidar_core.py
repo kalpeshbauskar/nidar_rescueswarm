@@ -162,14 +162,18 @@ class SurvivorTracker:
     def __init__(self, radius=3.0, min_hits=5):
         self.radius, self.min_hits = radius, min_hits
         self.tracks = []
+        self._next_id = 1
 
     def add(self, n, e, score, off_centre, t):
         best = min(self.tracks, default=None,
                    key=lambda k: math.dist(self.pos(k), (n, e)))
         if best is None or math.dist(self.pos(best), (n, e)) > self.radius:
-            best = dict(hits=[])
+            best = dict(hits=[], id=None)
             self.tracks.append(best)
         best['hits'].append((off_centre, n, e, score, t))
+        if best['id'] is None and len({x[4] for x in best['hits']}) >= self.min_hits:
+            best['id'] = self._next_id
+            self._next_id += 1
         return best
 
     @staticmethod
@@ -179,11 +183,15 @@ class SurvivorTracker:
         return statistics.median(x[1] for x in h), statistics.median(x[2] for x in h)
 
     def confirmed(self):
-        """Seen in enough different pictures, best first."""
+        """Seen in enough different pictures, ordered by permanent confirmation ID."""
         good = [k for k in self.tracks
                 if len({x[4] for x in k['hits']}) >= self.min_hits]
-        good.sort(key=lambda k: -len(k['hits']))
-        return [dict(n=self.pos(k)[0], e=self.pos(k)[1], hits=len(k['hits']),
+        for k in good:
+            if k.get('id') is None:
+                k['id'] = self._next_id
+                self._next_id += 1
+        good.sort(key=lambda k: k['id'])
+        return [dict(id=k['id'], n=self.pos(k)[0], e=self.pos(k)[1], hits=len(k['hits']),
                      score=max(x[3] for x in k['hits'])) for k in good]
 
 
@@ -199,18 +207,37 @@ def order_targets(start, targets):
     return out
 
 
-def delivery_items(frame, targets, fly_alt, drop_alt, speed, first_servo, open_pwm):
+def pad_landing_items(frame, wait_pt_ll, pad_ll, fly_alt, hold_s):
+    """Safe one-at-a-time normal landing: hold at wait_pt (>=25 m from pads) at
+    travel height for hold_s seconds, then fly over own pad and LAND.
+    If PAD_CLEAR arrives early, jump to the over-pad waypoint."""
+    wlat, wlon = wait_pt_ll
+    plat, plon = pad_ll
+    return [
+        item(WAYPOINT, wlat, wlon, fly_alt, p1=hold_s),
+        item(WAYPOINT, plat, plon, fly_alt, p1=1),
+        item(LAND, plat, plon, 0),
+    ]
+
+
+def delivery_items(frame, targets, fly_alt, drop_alt, speed, first_servo, open_pwm,
+                   start_bay=0, include_rtl=True, landing_tail=None):
     """Bay 1 is on output first_servo, bay 2 on the next one, and so on.
     ArduPilot runs a servo command as soon as the stop before it is finished."""
     items = [item(SPEED, p1=1, p2=speed)]
     for k, t in enumerate(targets):
+        bay_idx = start_bay + k
+        if bay_idx >= len(DROP_ORDER):
+            break
         lat, lon = frame.ll(t['n'], t['e'])
         items += [item(WAYPOINT, lat, lon, fly_alt, p1=1),
                   item(WAYPOINT, lat, lon, drop_alt, p1=3),
-                  item(SERVO, p1=first_servo + DROP_ORDER[k], p2=open_pwm),
+                  item(SERVO, p1=first_servo + DROP_ORDER[bay_idx], p2=open_pwm),
                   item(DELAY, p1=2, p2=-1, p3=-1, p4=-1),
                   item(WAYPOINT, lat, lon, fly_alt)]
-    return items + [item(RTL)]
+    if landing_tail is not None:
+        return items + list(landing_tail)
+    return items + ([item(RTL)] if include_rtl else [])
 
 
 def delivery_seconds(start, home, targets, fly_alt, drop_alt, speed):

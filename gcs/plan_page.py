@@ -37,6 +37,8 @@ class PlanMapWidget(QWidget):
         self.home1 = None
         self.home2 = None
         self.home_ok = False
+        self.d2_rally = None
+        self.rally_ok = False
         self.infos = {}
         self.div_lines = []
         self.nfz_list = []
@@ -83,6 +85,8 @@ class PlanMapWidget(QWidget):
             pts.append(self.home1)
         if self.home2:
             pts.append(self.home2)
+        if self.d2_rally:
+            pts.append((self.d2_rally[0], self.d2_rally[1]))
         for info in self.infos.values():
             pts.extend(info.get("waypoints", []))
         for nf in self.nfz_list:
@@ -183,6 +187,21 @@ class PlanMapWidget(QWidget):
             p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
             p.drawText(int(hp.x() + (-20 if did == 1 else 7)), int(hp.y() + 4), f"H{did}")
 
+        # 6b. D2 ABORT rally point (R2)
+        if self.d2_rally:
+            rp = to_px(self.d2_rally[0], self.d2_rally[1])
+            rcol = QColor("#e879f9") if self.rally_ok else QColor("#ef4444")
+            p.setBrush(QBrush(QColor(232, 121, 249, 60) if self.rally_ok else QColor(239, 68, 68, 60)))
+            p.setPen(QPen(rcol, 2))
+            d = 7.0
+            p.drawPolygon(QPolygonF([
+                QPointF(rp.x(), rp.y() - d), QPointF(rp.x() + d, rp.y()),
+                QPointF(rp.x(), rp.y() + d), QPointF(rp.x() - d, rp.y()),
+            ]))
+            p.setPen(rcol)
+            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.drawText(int(rp.x() + 9), int(rp.y() + 4), "R2")
+
         # 7. Scale bar, North arrow, Legend
         raw_m = 90.0 / max(scale, 1e-6)
         nice_m = next((c for c in (10, 20, 25, 50, 100, 200, 500, 1000) if c >= raw_m * 0.6), 1000)
@@ -235,6 +254,9 @@ class PlanPage(QWidget):
         self.home1 = None
         self.home2 = None
         self.home_ok = False
+        self.d2_rally = None
+        self.rally_ok = False
+        self.pick_rally_mode = False
         self.nfz_list = []
         self.nfz_draft = []
         self.draw_nfz_mode = False
@@ -350,6 +372,26 @@ class PlanPage(QWidget):
         self.lbl_nfz = QLabel("No-fly zones: 0")
         self.lbl_nfz.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
         l2.addWidget(self.lbl_nfz)
+
+        # D2 ABORT Rally Point (Item 1)
+        r_row = QHBoxLayout()
+        self.btn_pick_rally = QPushButton("PICK D2 RALLY")
+        self.btn_pick_rally.setCheckable(True)
+        self.btn_pick_rally.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #e879f9; border: 1px solid #a21caf; border-radius: 4px; padding: 4px 8px; font-weight: bold; font-size: 10px; }"
+            "QPushButton:checked { background-color: #86198f; color: #ffffff; }"
+        )
+        self.btn_pick_rally.toggled.connect(self._on_toggle_pick_rally)
+        self.lbl_rally = QLabel("D2 ABORT rally: auto-suggested on Make Routes")
+        self.lbl_rally.setWordWrap(True)
+        self.lbl_rally.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        r_row.addWidget(self.btn_pick_rally)
+        r_row.addWidget(self.lbl_rally, stretch=1)
+        l2.addLayout(r_row)
+        self.chk_rally_clear = QCheckBox("D2 ABORT spot ground confirmed clear")
+        self.chk_rally_clear.setStyleSheet("color: #94a3b8; font-size: 9px;")
+        self.chk_rally_clear.toggled.connect(self._on_rally_clear_toggled)
+        l2.addWidget(self.chk_rally_clear)
         r_lay.addWidget(c2)
 
         # 3. Settings
@@ -470,10 +512,55 @@ class PlanPage(QWidget):
 
     def _on_toggle_nfz(self, checked: bool):
         self.draw_nfz_mode = checked
+        if checked and self.pick_rally_mode:
+            self.btn_pick_rally.setChecked(False)
         if not checked and len(self.nfz_draft) < 3:
             self.nfz_draft = []
             self.map_widget.nfz_draft = []
             self.map_widget.update()
+
+    def _on_toggle_pick_rally(self, checked: bool):
+        self.pick_rally_mode = checked
+        if checked and self.draw_nfz_mode:
+            self.btn_draw_nfz.setChecked(False)
+
+    def _on_rally_clear_toggled(self, checked: bool):
+        if checked:
+            self.chk_rally_clear.setStyleSheet("color: #34d399; font-size: 9px; font-weight: bold;")
+        else:
+            self.chk_rally_clear.setStyleSheet("color: #94a3b8; font-size: 9px;")
+        if self.hub is not None:
+            with self.hub.check_states[2].lock:
+                self.hub.check_states[2].rally_clear_confirmed = bool(checked)
+        self._update_upload_buttons()
+
+    def set_d2_rally_point(self, lat: float, lon: float, alt_m: float = None) -> bool:
+        alt = float(alt_m if alt_m is not None else self.spin_alt2.value())
+        self.d2_rally = (lat, lon, alt)
+        if not self.area or not self.home1 or not self.home2:
+            self.rally_ok = False
+            self.lbl_rally.setText(f"R2: {lat:.6f}, {lon:.6f} (load area + launch first)")
+            self.map_widget.d2_rally = self.d2_rally
+            self.map_widget.rally_ok = False
+            self.map_widget.update()
+            return False
+        ok, msg, d_pad, _ = logic.validate_d2_rally_point(
+            (lat, lon), self.area["boundary"], self.home1, self.home2,
+            self.nfz_list, max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
+        )
+        self.rally_ok = ok
+        self.map_widget.d2_rally = self.d2_rally
+        self.map_widget.rally_ok = ok
+        self.map_widget.update()
+        self.lbl_rally.setText(f"R2 ({lat:.5f}, {lon:.5f}): {msg}")
+        self.lbl_rally.setStyleSheet(
+            f"color: {'#e879f9' if ok else '#f87171'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
+        )
+        if self.hub is not None:
+            with self.hub.check_states[2].lock:
+                self.hub.check_states[2].rally_dist_m = d_pad
+        self._update_upload_buttons()
+        return ok
 
     def _on_finish_nfz(self):
         if len(self.nfz_draft) >= 3:
@@ -494,7 +581,11 @@ class PlanPage(QWidget):
     def _on_map_click(self, lat: float, lon: float):
         if self._locked:
             return
-        if self.draw_nfz_mode:
+        if self.pick_rally_mode:
+            self.set_d2_rally_point(lat, lon)
+            self.chk_rally_clear.setChecked(False)
+            self.btn_pick_rally.setChecked(False)
+        elif self.draw_nfz_mode:
             self.nfz_draft.append((lat, lon))
             self.map_widget.nfz_draft = list(self.nfz_draft)
             self.lbl_nfz.setText(f"No-fly zones: {len(self.nfz_list)} (drawing {len(self.nfz_draft)} corners)")
@@ -633,6 +724,19 @@ class PlanPage(QWidget):
         self.infos = res["infos"]
         self.any_bad = res["blocked"]
 
+        # Suggest a valid D2 ABORT rally point if none picked or current is invalid
+        if self.d2_rally is None or not self.rally_ok:
+            sug = logic.suggest_d2_rally_point(
+                self.area["boundary"], self.home1, self.home2,
+                self.nfz_list, alt_m=self.spin_alt2.value(),
+                margin_m=max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
+            )
+            if sug is not None:
+                self.set_d2_rally_point(*sug)
+                self.chk_rally_clear.setChecked(False)
+        else:
+            self.set_d2_rally_point(self.d2_rally[0], self.d2_rally[1], self.spin_alt2.value())
+
         self.map_widget.infos = self.infos
         self.map_widget.div_lines = res["div_lines_ll"]
         self.map_widget.gap_pts = res["grid"]["gap_pts_ll"]
@@ -675,6 +779,7 @@ class PlanPage(QWidget):
         for w in (
             self.btn_load, self.ed_lat, self.ed_lon, self.btn_set_home,
             self.btn_draw_nfz, self.btn_finish_nfz, self.btn_clear_nfz,
+            self.btn_pick_rally, self.chk_rally_clear,
             self.spin_alt1, self.spin_alt2, self.spin_speed,
             self.spin_overlap, self.spin_hfov, self.spin_margin, self.chk_rtk,
             self.btn_make,
@@ -687,8 +792,9 @@ class PlanPage(QWidget):
 
     def _update_upload_buttons(self):
         can = bool(self.plans) and (not self.any_bad) and (not self._locked)
-        for did in (1, 2):
-            self.btn_upload[did].setEnabled(can and not self._uploading[did])
+        self.btn_upload[1].setEnabled(can and not self._uploading[1])
+        d2_rally_ok = bool(self.d2_rally) and self.rally_ok and self.chk_rally_clear.isChecked()
+        self.btn_upload[2].setEnabled(can and d2_rally_ok and not self._uploading[2])
 
     def _on_upload_clicked(self, did: int):
         self.start_upload(did, self.ed_port[did].text().strip())
@@ -696,6 +802,13 @@ class PlanPage(QWidget):
     def start_upload(self, did: int, port: str = None):
         if self._locked or not self.plans.get(did) or self.any_bad or self._uploading[did]:
             return
+        rally_pt = None
+        if did == 2:
+            if not (self.d2_rally and self.rally_ok and self.chk_rally_clear.isChecked()):
+                self.lbl_upload[2].setText("BLOCKED: Pick valid D2 rally point & confirm ground clear.")
+                self.lbl_upload[2].setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+                return
+            rally_pt = self.d2_rally
         self._uploading[did] = True
         self._update_upload_buttons()
         self.prog_upload[did].setValue(0)
@@ -705,7 +818,7 @@ class PlanPage(QWidget):
         def worker():
             cb = lambda pct, txt: self.upload_progress.emit(did, pct, txt)
             if self.hub is not None:
-                ok, msg = self.hub.upload_plan(did, plan, progress_cb=cb)
+                ok, msg = self.hub.upload_plan(did, plan, progress_cb=cb, rally_point=rally_pt)
             else:
                 ok, msg = logic.upload_plan_to_drone(
                     plan, port, expected_sysid=did, progress_cb=cb

@@ -73,10 +73,16 @@ def fleet_status_word(s1: dict, s2: dict) -> str:
     statuses = [s["mission_status"] for s in (s1, s2) if s["mission_status"]]
     if not statuses:
         return "--"
+    if "ABORTED, LANDED" in statuses and all(x in ("ABORTED, LANDED", "LANDED") for x in statuses):
+        return "ABORTED, LANDED"
     if "ABORTED" in statuses:
         return "ABORTED"
     if "DELIVERING" in statuses:
         return "DELIVERING"
+    if "PAD WAIT" in statuses:
+        return "PAD WAIT"
+    if "LANDING" in statuses:
+        return "LANDING"
     if "SEARCHING" in statuses:
         return "SEARCHING"
     if "RETURNING" in statuses:
@@ -101,6 +107,7 @@ class FlyPage(QWidget):
         self.plans = {}
         self.video_readers = {}
         self._check_ready = False
+        self._needs_kit_reload = False
         self._last_surv_sig = None
 
         for did in (1, 2):
@@ -144,10 +151,12 @@ class FlyPage(QWidget):
         self.kpi_search = self._pill("SEARCH: --", "#38bdf8")
         self.kpi_surv = self._pill("SURVIVORS: 0", "#f59e0b")
         self.kpi_kits = self._pill("KITS: --", "#a78bfa")
+        self.kpi_pad = self._pill("PAD: FREE", "#34d399")
         tl.addWidget(self.kpi_status)
         tl.addWidget(self.kpi_search)
         tl.addWidget(self.kpi_surv)
         tl.addWidget(self.kpi_kits)
+        tl.addWidget(self.kpi_pad)
 
         timer_col = QVBoxLayout()
         timer_col.setSpacing(2)
@@ -179,6 +188,17 @@ class FlyPage(QWidget):
             "border-radius: 5px; padding: 5px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
         )
         root.addWidget(self.lbl_launch_step)
+
+        # D4: Red proximity warning banner (shown only when < 15 m horiz AND < 4 m vert)
+        self.lbl_proximity = QLabel("")
+        self.lbl_proximity.setVisible(False)
+        self.lbl_proximity.setAlignment(Qt.AlignCenter)
+        self.lbl_proximity.setStyleSheet(
+            "background-color: #7f1d1d; color: #ffffff; border: 2px solid #ef4444; "
+            "border-radius: 5px; padding: 6px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 12px; font-weight: bold;"
+        )
+        root.addWidget(self.lbl_proximity)
 
         # ── Main split: Left (Telemetry + Video), Right (Map + Survivors/Events) ──
         main_split = QSplitter(Qt.Horizontal)
@@ -291,6 +311,9 @@ class FlyPage(QWidget):
     def set_check_ready(self, ready: bool):
         self._check_ready = bool(ready)
 
+    def set_needs_kit_reload(self, needed: bool):
+        self._needs_kit_reload = bool(needed)
+
     def append_event(self, src: str, msg: str, ts: str = None):
         ts = ts or time.strftime("%H:%M:%S")
         self.events_log.appendPlainText(f"[{ts}] [{src}] {msg}")
@@ -302,6 +325,14 @@ class FlyPage(QWidget):
             self.btn_start.setStyleSheet(
                 "QPushButton { background-color: #1e293b; color: #64748b; border: 1px solid #334155; "
                 "border-radius: 6px; font-weight: bold; font-size: 12px; padding: 6px 14px; }"
+            )
+            return
+        if self._needs_kit_reload:
+            self.btn_start.setEnabled(False)
+            self.btn_start.setText("MISSION DONE - RELOAD KITS")
+            self.btn_start.setStyleSheet(
+                "QPushButton { background-color: #451a03; color: #fbbf24; border: 2px solid #f59e0b; "
+                "border-radius: 6px; font-weight: bold; font-size: 10px; padding: 6px 10px; }"
             )
             return
         can = self._check_ready and (not armed_any) and (not running)
@@ -362,7 +393,7 @@ class FlyPage(QWidget):
         self.launch_finished.emit(ok, summary)
 
     def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
-                   first_takeoff_mono):
+                   first_takeoff_wall):
         armed_any = bool(s1.get("armed") or s2.get("armed"))
         self._refresh_start_button(armed_any, self.launcher.running)
 
@@ -373,7 +404,9 @@ class FlyPage(QWidget):
 
         st_word = fleet_status_word(s1, s2)
         st_col = {"READY": "#34d399", "SEARCHING": "#38bdf8", "DELIVERING": "#f59e0b",
-                  "RETURNING": "#fbbf24", "LANDED": "#94a3b8", "ABORTED": "#ef4444"}.get(st_word, "#94a3b8")
+                  "PAD WAIT": "#fbbf24", "LANDING": "#38bdf8",
+                  "RETURNING": "#fbbf24", "LANDED": "#94a3b8",
+                  "ABORTED": "#ef4444", "ABORTED, LANDED": "#f87171"}.get(st_word, "#94a3b8")
         self.kpi_status.setText(f"STATUS: {st_word}")
         self.kpi_status.setStyleSheet(
             f"background-color: #090d16; color: {st_col}; border: 1px solid {st_col}; "
@@ -381,11 +414,32 @@ class FlyPage(QWidget):
             "font-size: 11px; font-weight: bold;"
         )
 
+        # G11: Who has the pad?
+        po = getattr(self.hub, "pad_owner", None)
+        self.kpi_pad.setText(f"PAD: D{po}" if po else "PAD: FREE")
+        pcol = "#f59e0b" if po else "#34d399"
+        self.kpi_pad.setStyleSheet(
+            f"background-color: #090d16; color: {pcol}; border: 1px solid {pcol}; "
+            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 11px; font-weight: bold;"
+        )
+
+        # D4: Proximity warning banner
+        prox = getattr(self.hub, "proximity_alert", None)
+        if prox is not None:
+            dh, dv = prox
+            self.lbl_proximity.setText(f"PROXIMITY WARNING: {dh:.1f} m sideways, {dv:.1f} m height!")
+            self.lbl_proximity.setVisible(True)
+        else:
+            self.lbl_proximity.setVisible(False)
+
+        # G5: Real flown search percentage (uses max_wp_seq, never jumps to 100% on ABORT)
         progs = []
         for did, snap in ((1, s1), (2, s2)):
             pl = self.plans.get(did)
             if pl:
-                pr = pl.progress_pct(snap["current_wp"], snap["mission_status"])
+                pr = pl.progress_pct(snap["current_wp"], snap["mission_status"],
+                                     max_seq=snap.get("max_wp_seq"))
                 if pr is not None:
                     progs.append(pr)
         self.kpi_search.setText(f"SEARCH: {sum(progs)/len(progs):.0f}%" if progs else "SEARCH: --")
@@ -395,11 +449,16 @@ class FlyPage(QWidget):
         else:
             self.kpi_kits.setText(f"KITS: {(d1_k or 0) + (d2_k or 0)}")
 
-        if first_takeoff_mono is not None:
+        # G2: Wall clock ONLY for mission timer (matches ts_utc / onboard time.time())
+        if first_takeoff_wall is not None:
             end_c = [s["finished_at"] for s in (s1, s2) if s["finished_at"] is not None]
-            ref = max(end_c) if (len(end_c) == 2 and s1["mission_status"] in ("LANDED", "ABORTED")
-                                 and s2["mission_status"] in ("LANDED", "ABORTED")) else time.monotonic()
-            elapsed = max(0.0, ref - first_takeoff_mono)
+            done_both = (
+                len(end_c) == 2
+                and s1["mission_status"] in ("LANDED", "ABORTED, LANDED")
+                and s2["mission_status"] in ("LANDED", "ABORTED, LANDED")
+            )
+            ref = max(end_c) if done_both else time.time()
+            elapsed = max(0.0, ref - first_takeoff_wall)
             col = "#10b981" if elapsed <= 900 else ("#f59e0b" if elapsed <= 1800 else "#ef4444")
             self.lbl_timer.setText(f"MISSION: {cc.fmt_hms(elapsed)}  (15m bonus | 30m limit)")
             self.timer_bar.set_progress(elapsed, col)

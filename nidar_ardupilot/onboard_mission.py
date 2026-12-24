@@ -22,12 +22,18 @@ import time
 
 os.environ.setdefault('MAVLINK20', '1')
 from pymavlink import mavutil
-from nidar_core import (LAND, item, LocalFrame, RTL, SERVO, WAYPOINT, SurvivorTracker, delivery_items,
-                        delivery_seconds, inside, edge_dist, order_targets,
-                        path_inside, pixel_to_ground, seg_dist)
+from nidar_core import (LAND, item, LocalFrame, RTL, SERVO, WAYPOINT, SurvivorTracker,
+                        delivery_items, delivery_seconds, inside, edge_dist, order_targets,
+                        pad_landing_items, path_inside, pixel_to_ground, seg_dist)
 
 M = mavutil.mavlink
 AUTO = 3                                  # ArduCopter flight mode numbers
+CMD_SHARED_ASSIGN = M.MAV_CMD_USER_1      # 31010: reserved for Stage 2
+CMD_RELEASE_SURV = M.MAV_CMD_USER_2       # 31011: reserved for Stage 2
+CMD_PAD_CLEAR = M.MAV_CMD_USER_3          # 31012: grant normal-mission pad landing
+DEFAULT_GCS_SYSID = 254
+PAD_WAIT_DIST_M = 28.0                    # >= 25 m from pads while waiting to land
+PAD_WAIT_DEFAULT_S = {1: 30, 2: 120}      # failsafe hold if no PAD_CLEAR arrives
 
 
 class Onboard:
@@ -61,12 +67,23 @@ class Onboard:
         self.last_surv_snapshot = []
         self.ever_landed = False
         self.last_elapsed = 0
+        # G8: never send anything until autopilot HEARTBEAT reveals our real sysid
+        self.sysid_known = False
+        self.flight_num = 0
+        self.gcs_sysid = getattr(a, 'gcs_sysid', DEFAULT_GCS_SYSID)
+        # Pad wait / normal-mission LAND sequence tracking (Item 2)
+        self.pad_wait_seq = None
+        self.pad_land_seq = None
+        self.pad_cleared = False
+        self.wait_started_at = None
 
     # ---------------------------------------------------------- messages
     def say(self, text, sev=M.MAV_SEVERITY_INFO):
         print(time.strftime('%H:%M:%S'), text, flush=True)
         with open(os.path.join(self.log_dir, 'events.txt'), 'a') as f:
             f.write(f'{time.time():.2f} {text}\n')
+        if not self.sysid_known:
+            return
         with self.lock:
             self.m.mav.statustext_send(sev, ('NIDAR ' + text)[:50].encode())
 
@@ -74,7 +91,7 @@ class Onboard:
         """Reads everything the Pixhawk sent. The only place that receives."""
         end = time.time() + seconds
         while True:
-            if time.time() - self.last_hb > 1:
+            if self.sysid_known and time.time() - self.last_hb > 1:
                 self.last_hb = time.time()
                 with self.lock:
                     self.m.mav.heartbeat_send(M.MAV_TYPE_ONBOARD_CONTROLLER,
@@ -86,9 +103,45 @@ class Onboard:
             if time.time() >= end:
                 return
 
+    def _reply_gcs_ack(self, cmd, result, target_sys, target_comp):
+        if not self.sysid_known:
+            return
+        with self.lock:
+            self.m.mav.command_ack_send(cmd, result, 0, 0, target_sys, target_comp)
+
+    def _handle_gcs_command(self, msg):
+        """Accept ONLY the new NIDAR user commands from the ground station sysid."""
+        cmd = int(msg.command)
+        src_sys = msg.get_srcSystem()
+        src_comp = msg.get_srcComponent()
+        if cmd == CMD_PAD_CLEAR:
+            if self.pad_land_seq is not None and self.state == 'PAD_WAIT' and self.mode == AUTO:
+                self.pad_cleared = True
+                ok = self.jump(self.pad_land_seq)
+                self._reply_gcs_ack(cmd, M.MAV_RESULT_ACCEPTED if ok else M.MAV_RESULT_TEMPORARILY_REJECTED,
+                                    src_sys, src_comp)
+                if ok:
+                    self.state = 'LANDING'
+                    self.say('pad cleared, landing')
+            elif self.pad_land_seq is not None and self.state in ('DELIVER', 'RETURNING'):
+                # Remember clearance so drone lands immediately after finishing drops
+                self.pad_cleared = True
+                self._reply_gcs_ack(cmd, M.MAV_RESULT_ACCEPTED, src_sys, src_comp)
+            else:
+                self._reply_gcs_ack(cmd, M.MAV_RESULT_TEMPORARILY_REJECTED, src_sys, src_comp)
+        elif cmd in (CMD_SHARED_ASSIGN, CMD_RELEASE_SURV):
+            # Stage 1: protocol proven; full sharing logic enabled in Stage 2
+            self._reply_gcs_ack(cmd, M.MAV_RESULT_UNSUPPORTED, src_sys, src_comp)
+
     def handle(self, msg):
         k, now = msg.get_type(), time.time()
-        if msg.get_srcComponent() != 1:
+        src_sys = msg.get_srcSystem()
+        src_comp = msg.get_srcComponent()
+        # Accept ONLY specific GCS commands from configured GCS sysid
+        if src_comp != 1:
+            if k == 'COMMAND_INT' and src_sys == self.gcs_sysid and msg.command in (
+                    CMD_SHARED_ASSIGN, CMD_RELEASE_SURV, CMD_PAD_CLEAR):
+                self._handle_gcs_command(msg)
             return
         if k == 'HEARTBEAT':
             if msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
@@ -96,8 +149,9 @@ class Onboard:
                     self.told_wrong = True
                     print('STOP: this Pixhawk does not run ArduPilot', flush=True)
                 return
-            self.m.target_system, self.m.target_component = msg.get_srcSystem(), 1
-            self.m.mav.srcSystem = msg.get_srcSystem()     # same drone, other part
+            self.m.target_system, self.m.target_component = src_sys, 1
+            self.m.mav.srcSystem = src_sys                # same drone, other part
+            self.sysid_known = True
             self.mode = msg.custom_mode
             self.armed = bool(msg.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
         elif k == 'ATTITUDE':
@@ -353,8 +407,8 @@ class Onboard:
     def save(self):
         with self.lock:
             rows = self.tracker.confirmed()
-        for i, r in enumerate(rows):
-            r['id'] = i + 1
+        for r in rows:
+            # Keep permanent confirmation ID from SurvivorTracker (never re-number by hits)
             r['lat'], r['lon'] = self.plan['frame'].ll(r['n'], r['e'])
             r['mine'] = self.mine((r['n'], r['e']))
         with open(os.path.join(self.log_dir, 'survivors.json'), 'w') as f:
@@ -365,6 +419,26 @@ class Onboard:
             c.writerows([[r['id'], f"{r['lat']:.7f}", f"{r['lon']:.7f}", r['hits'],
                           f"{r['score']:.2f}", r['mine']] for r in rows])
         return rows
+
+    def _compute_pad_wait_point(self, from_ne):
+        """Pick a wait point at least PAD_WAIT_DIST_M (28 m) from home, inside fence."""
+        home_ne = self.plan['frame'].ne(*self.home)
+        fence = self.plan['fence']
+        dx, dy = from_ne[0] - home_ne[0], from_ne[1] - home_ne[1]
+        d = math.hypot(dx, dy)
+        if d > 1.0:
+            ux, uy = dx / d, dy / d
+            cand = (home_ne[0] + ux * PAD_WAIT_DIST_M, home_ne[1] + uy * PAD_WAIT_DIST_M)
+            if inside(cand, fence) and edge_dist(cand, fence) >= self.a.fence_gap:
+                return self.plan['frame'].ll(*cand)
+        # Fallback: sample angles around home
+        for deg in range(0, 360, 15):
+            ang = math.radians(deg)
+            cand = (home_ne[0] + math.cos(ang) * PAD_WAIT_DIST_M,
+                    home_ne[1] + math.sin(ang) * PAD_WAIT_DIST_M)
+            if inside(cand, fence) and edge_dist(cand, fence) >= self.a.fence_gap:
+                return self.plan['frame'].ll(*cand)
+        return self.home
 
     # ---------------------------------------------------------- the handover
     def choose(self):
@@ -407,16 +481,27 @@ class Onboard:
         if self.home is None:
             return self.say('home unknown, no delivery')
         self.targets = self.choose()
-        if not self.targets:
-            return self.say('nothing to deliver')
-        self.items = delivery_items(self.plan['frame'], self.targets, self.plan['alt'],
-                                    self.a.drop_alt, self.a.speed, self.a.first_servo,
-                                    self.a.open)
+        last_ne = ((self.targets[-1]['n'], self.targets[-1]['e'])
+                   if self.targets else self.plan['frame'].ne(*self.gps[-1][1:3]))
+        wait_ll = self._compute_pad_wait_point(last_ne)
+        hold_s = PAD_WAIT_DEFAULT_S.get(self.m.target_system, 120)
+        land_tail = pad_landing_items(self.plan['frame'], wait_ll, self.home,
+                                      self.plan['alt'], hold_s)
+        if self.targets:
+            self.items = delivery_items(self.plan['frame'], self.targets, self.plan['alt'],
+                                        self.a.drop_alt, self.a.speed, self.a.first_servo,
+                                        self.a.open, landing_tail=land_tail)
+        else:
+            # No own survivors: still use safe pad wait -> LAND (never RTL onto peer's pad)
+            self.items = list(land_tail)
         # LAND stands between "return home" and the deliveries. Without it, a drone
         # that never got the jump would land and stay armed, because ArduCopter
         # goes on to the next item. LAND makes it stop the motors.
         whole = self.search_items() + [item(LAND)]
         self.first, self.used = len(whole), 0
+        self.pad_wait_seq = self.first + len(self.items) - 3
+        self.pad_land_seq = self.first + len(self.items) - 2
+        self.pad_cleared = False
         whole += self.items
         self.dirty = True
         good = self.upload(whole) and self.stored(whole)
@@ -424,13 +509,20 @@ class Onboard:
             self.state = 'STOPPED'
             return self.say('mode changed, standing down')
         if good and self.seq == self.plan['handover'] and self.jump(self.first):
-            self.state = 'DELIVER'
-            return self.say(f'delivering {len(self.targets)} kits')
+            if self.targets:
+                self.state = 'DELIVER'
+                return self.say(f'delivering {len(self.targets)} kits')
+            self.state = 'PAD_WAIT'
+            self.wait_started_at = time.time()
+            return self.say(f'pad wait {hold_s}s')
         self.say('delivery plan not used, returning', M.MAV_SEVERITY_ERROR)
+        self.pad_wait_seq = self.pad_land_seq = None
         self.dirty = not self.upload(self.search_items())
 
     # ---------------------------------------------------------- repeated status
     def _send_nidar_raw(self, text):
+        if not self.sysid_known:
+            return
         with self.lock:
             self.m.mav.statustext_send(M.MAV_SEVERITY_INFO, ('NIDAR ' + text)[:50].encode())
 
@@ -449,8 +541,8 @@ class Onboard:
             assigned = {t.get('id') for t in self.targets}
             delivered = {t.get('id') for t in self.targets[:self.used]}
             snap = []
-            for i, r in enumerate(rows):
-                sid = i + 1
+            for r in rows:
+                sid = r['id']
                 if not self.mine((r['n'], r['e'])):
                     continue
                 lat, lon = self.plan['frame'].ll(r['n'], r['e'])
@@ -460,7 +552,7 @@ class Onboard:
         return self.last_surv_snapshot
 
     def _repeat_messages(self):
-        if self.mode is None:
+        if not self.sysid_known or self.mode is None:
             return
         now = time.time()
         snap = self._survivor_snapshot()
@@ -469,13 +561,15 @@ class Onboard:
             st = 'LANDED' if (not self.armed and self.ever_landed) else self.state
             sec = int(now - self.took_off_at) if self.took_off_at else self.last_elapsed
             fps = self._cam_fps()
-            self._send_nidar_raw(f'ST {st} t={sec} s={len(snap)} k={self.used} fps={fps:.1f}')
-        if snap and now - self.last_surv_tx >= 1.0:
+            # Keep <= 50 chars including 'NIDAR ' prefix
+            self._send_nidar_raw(f'ST {st} f{self.flight_num} t={sec} s={len(snap)} k={self.used} fps={fps:.1f}')
+        if snap and self.flight_num > 0 and now - self.last_surv_tx >= 1.0:
             self.last_surv_tx = now
             idx = self.surv_tx_idx % len(snap)
             self.surv_tx_idx = idx + 1
             sid, lat, lon, st = snap[idx]
-            self._send_nidar_raw(f'SR {sid} {lat:.6f} {lon:.6f} {st}')
+            # Keep <= 50 chars including 'NIDAR ' prefix
+            self._send_nidar_raw(f'SR {sid} f{self.flight_num} {lat:.6f} {lon:.6f} {st}')
 
     def step(self):
         self.pump(0.05)
@@ -514,9 +608,17 @@ class Onboard:
         if self.state == 'READY' and self.mode == AUTO:
             self.ever_landed = False
             self.last_elapsed = 0
+            self.flight_num += 1
             self.last_surv_snapshot = []
+            self.targets = []
+            self.used = 0
+            self.pad_wait_seq = self.pad_land_seq = None
+            self.pad_cleared = False
+            self.wait_started_at = None
+            if self.plan is not None:
+                self.tracker = SurvivorTracker(self.a.merge, self.a.min_hits)
             self.state = 'SEARCH'
-            self.say('search started')
+            self.say(f'search started f{self.flight_num}')
         if self.state == 'DELIVER':
             done = sum(1 for i in self.items[:max(0, self.seq - self.first)] if i['cmd'] == SERVO)
             if done > self.used:
@@ -525,10 +627,20 @@ class Onboard:
                 sid = self.targets[done - 1].get('id', done) if done - 1 < len(self.targets) else done
                 self.say(f'KIT {done} S{sid}')
         if self.state == 'DELIVER' and self.mode == AUTO and self.used >= len(self.targets) \
-                and self.seq == self.first + len(self.items) - 1:
-            self.state = 'RETURNING'
-            self.say('all kits dropped, returning home')
-        if self.state in ('SEARCH', 'DELIVER') and self.mode != AUTO:
+                and self.pad_wait_seq is not None and self.seq >= self.pad_wait_seq:
+            if self.pad_cleared and self.pad_land_seq is not None:
+                self.jump(self.pad_land_seq)
+                self.state = 'LANDING'
+                self.say('pad cleared, landing')
+            else:
+                self.state = 'PAD_WAIT'
+                self.wait_started_at = time.time()
+                self.say('all kits dropped, waiting for pad')
+        if self.state == 'PAD_WAIT' and self.mode == AUTO and self.pad_land_seq is not None:
+            if self.seq >= self.pad_land_seq:
+                self.state = 'LANDING'
+                self.say('pad wait ended, landing')
+        if self.state in ('SEARCH', 'DELIVER', 'PAD_WAIT', 'LANDING') and self.mode != AUTO:
             self.state = 'STOPPED'
             self.say('flight mode changed, standing down')
         if self.state == 'SEARCH':
@@ -578,6 +690,8 @@ def options():
     ap.add_argument('--fence-gap', type=float, default=3)
     ap.add_argument('--min-battery', type=int, default=45, help='percent')
     ap.add_argument('--max-minutes', type=float, default=28)
+    ap.add_argument('--gcs-sysid', type=int, default=DEFAULT_GCS_SYSID,
+                    help='ground station MAVLink system ID allowed to send USER commands')
     ap.add_argument('--log', default=os.path.expanduser('~/nidar_logs'))
     return ap
 
