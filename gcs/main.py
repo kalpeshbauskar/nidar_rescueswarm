@@ -52,6 +52,7 @@ from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
 from gcs.rtk import RtkBaseManager
 from gcs.service_page import ServicePage
+from gcs.single_flight_page import SingleFlightPage
 
 SETUP_TIMER_S = 5 * 60
 
@@ -196,6 +197,7 @@ class GcsMainWindow(QMainWindow):
         )
         self.report_page = ReportPage(self.logger, event_cb=self._post_event)
         self.service_page = ServicePage(self.hub, video_readers=self.fly_page.video_readers)
+        self.single_flight_page = SingleFlightPage(self.hub)
 
         # Wire PLAN -> Setup Timer + CHECK + FLY (zero file paths to type!)
         self.plan_page.area_loaded.connect(self._on_area_loaded)
@@ -212,6 +214,7 @@ class GcsMainWindow(QMainWindow):
         self.tabs.addTab(self.fly_page, "FLY")
         self.tabs.addTab(self.report_page, "REPORT")
         self.tabs.addTab(self.service_page, "SERVICE")
+        self.tabs.addTab(self.single_flight_page, "SINGLE FLIGHT")
         root.addWidget(self.tabs, stretch=1)
 
         self.setCentralWidget(central)
@@ -387,6 +390,7 @@ class GcsMainWindow(QMainWindow):
         self.connect_page.timer.stop()
         self.plan_page.live_timer.stop()
         self.service_page.timer.stop()
+        self.single_flight_page.timer.stop()
         self.rtk_manager.disconnect()
         self.launcher.cancel()
         self.check_page.shutdown()

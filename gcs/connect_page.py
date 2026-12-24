@@ -4,6 +4,7 @@ import threading
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -39,6 +40,7 @@ class DroneConnectCard(QFrame):
 
     connect_requested = pyqtSignal(int, str, int)
     disconnect_requested = pyqtSignal(int)
+    hm30_toggled = pyqtSignal(int, bool)
 
     def __init__(self, did: int, accent_hex: str, initial_port: str,
                  initial_baud: int = logic.DEFAULT_BAUD, parent=None):
@@ -124,6 +126,14 @@ class DroneConnectCard(QFrame):
         btns.addWidget(self.btn_conn)
         btns.addWidget(self.btn_disc)
         cfg.addLayout(btns, 1, 2)
+        self.chk_hm30 = QCheckBox("Confirm HM30 / Radio link (not flight controller USB)")
+        self.chk_hm30.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.chk_hm30.toggled.connect(self._on_hm30_toggled)
+        cfg.addWidget(self.chk_hm30, 2, 0, 1, 3)
+        self.lbl_usb_info = QLabel("")
+        self.lbl_usb_info.setWordWrap(True)
+        self.lbl_usb_info.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        cfg.addWidget(self.lbl_usb_info, 3, 0, 1, 3)
         cfg.setColumnStretch(1, 1)
         lay.addLayout(cfg)
 
@@ -186,6 +196,9 @@ class DroneConnectCard(QFrame):
         port = self.cmb_port.currentText().strip()
         baud = int(self.cmb_baud.currentData() or logic.DEFAULT_BAUD)
         self.connect_requested.emit(self.did, port, baud)
+
+    def _on_hm30_toggled(self, checked: bool):
+        self.hm30_toggled.emit(self.did, bool(checked))
 
     def update_status(self, snap: dict):
         # Reflect auto-swapped port cleanly if user isn't mid-edit
@@ -266,6 +279,33 @@ class DroneConnectCard(QFrame):
         bps = snap.get("rtcm_bps", 0.0)
         self.vals["rtcm"].setText(f"FIXED {fix_s:.0f} s | {bps:.0f} B/s" if req else "--")
 
+        looks_fc = bool(snap.get("usb_looks_like_fc"))
+        det_reason = snap.get("usb_detect_reason") or ""
+        hm30_ok = bool(snap.get("hm30_confirmed"))
+        if looks_fc:
+            if self.chk_hm30.isChecked():
+                self.chk_hm30.blockSignals(True)
+                self.chk_hm30.setChecked(False)
+                self.chk_hm30.blockSignals(False)
+            self.chk_hm30.setEnabled(False)
+            self.lbl_usb_info.setText(f"REFUSED HM30 CONFIRM: {det_reason} (flight controller USB)")
+            self.lbl_usb_info.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+        else:
+            self.chk_hm30.setEnabled(True)
+            if self.chk_hm30.isChecked() != hm30_ok:
+                self.chk_hm30.blockSignals(True)
+                self.chk_hm30.setChecked(hm30_ok)
+                self.chk_hm30.blockSignals(False)
+            if det_reason:
+                self.lbl_usb_info.setText(f"USB check: {det_reason}")
+                self.lbl_usb_info.setStyleSheet(
+                    "color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
+                    if hm30_ok else
+                    "color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
+                )
+            else:
+                self.lbl_usb_info.setText("")
+
 
 class ConnectPage(QWidget):
     """First tab: connect one or two drones via USB/radio/UDP/TCP, FIND DRONES, sysid routing."""
@@ -280,6 +320,7 @@ class ConnectPage(QWidget):
         self._probe_fn = probe_fn or logic.probe_serial_ports
         self._probing = False
         self._last_found = []
+        self._port_meta = {}
 
         self.probe_finished.connect(self._on_probe_finished)
         self._build_ui()
@@ -354,6 +395,7 @@ class ConnectPage(QWidget):
         for did in (1, 2):
             self.cards[did].connect_requested.connect(self._on_connect_slot)
             self.cards[did].disconnect_requested.connect(self._on_disconnect_slot)
+            self.cards[did].hm30_toggled.connect(self._on_hm30_toggled)
             row.addWidget(self.cards[did])
         root.addLayout(row)
 
@@ -426,7 +468,9 @@ class ConnectPage(QWidget):
         root.addWidget(rtk_box)
 
     def refresh_serial_ports(self):
-        devs = [p["device"] for p in logic.list_available_serial_ports()]
+        ports = logic.list_available_serial_ports()
+        self._port_meta = {p["device"]: p for p in ports}
+        devs = [p["device"] for p in ports]
         for did in (1, 2):
             self.cards[did].set_port_options(devs)
         self.lbl_scan.setText(f"Found {len(devs)} serial port(s): {', '.join(devs) if devs else 'none'}")
@@ -483,7 +527,24 @@ class ConnectPage(QWidget):
 
     def _on_connect_slot(self, did: int, port: str, baud: int):
         self._save_current_ports()
+        meta = self._port_meta.get(port, {})
+        self.hub.set_port_usb_meta(
+            did,
+            description=meta.get("description", ""),
+            hwid=meta.get("hwid", ""),
+            hm30_confirmed=self.cards[did].chk_hm30.isChecked(),
+        )
         self.hub.connect_drone(did, port, baud)
+
+    def _on_hm30_toggled(self, did: int, checked: bool):
+        port = self.cards[did].cmb_port.currentText().strip()
+        meta = self._port_meta.get(port, {})
+        self.hub.set_port_usb_meta(
+            did,
+            description=meta.get("description", ""),
+            hwid=meta.get("hwid", ""),
+            hm30_confirmed=bool(checked),
+        )
 
     def _on_disconnect_slot(self, did: int):
         self.hub.disconnect_drone(did)

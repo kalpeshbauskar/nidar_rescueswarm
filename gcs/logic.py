@@ -2475,27 +2475,74 @@ def is_local_sim_port(port: str) -> bool:
     )
 
 
-def classify_connection(port: str, description: str = "") -> str:
-    """Classify connection medium as 'simulator', 'USB', 'radio', or 'network'."""
+FC_USB_VIDS = {0x2DAE, 0x1209, 0x0483, 0x26AC, 0x3162}
+FC_KEYWORDS = ("pixhawk", "cube", "fmu", "ardupilot", "chibios", "px4", "holybro")
+RADIO_KEYWORDS = ("hm30", "siyi", "sik", "rfd", "radio", "telemetry", "cp210", "ftdi", "ch340", "pl2303", "silicon labs")
+
+
+def detect_usb_device_kind(port: str, description: str = "", hwid: str = "",
+                           vid: int = None, pid: int = None) -> dict:
+    """Item 1: Distinguish flight-controller USB from HM30/radio USB-UART by VID:PID & description.
+    Never decides 'bench USB' purely from /dev/ttyUSB* or /dev/ttyACM*.
+    """
     if not port:
-        return "disconnected"
+        return {"kind": "disconnected", "looks_like_fc": False, "reason": "disconnected"}
     p = port.strip()
-    pl = p.lower()
-    dl = (description or "").lower()
     if is_local_sim_port(p):
-        return "simulator"
+        return {"kind": "simulator", "looks_like_fc": False, "reason": "simulator (127.0.0.1)"}
+    pl = p.lower()
     if pl.startswith(("udp", "tcp")):
-        return "network"
-    if "hm30" in dl or "sik" in dl or "rfd" in dl or "radio" in dl or "telemetry" in dl:
-        return "radio"
-    if pl.startswith("/dev/ttyacm") or pl.startswith("/dev/ttyusb") or pl.startswith("/dev/serial") or pl.startswith("com"):
+        return {"kind": "network", "looks_like_fc": False, "reason": "network UDP/TCP"}
+
+    # Parse VID:PID from hwid if vid not supplied (e.g. 'USB VID:PID=2DAE:1016 ...')
+    if vid is None and hwid:
+        m = re.search(r"VID:PID=([0-9a-fA-F]{4}):([0-9a-fA-F]{4})", hwid)
+        if m:
+            vid = int(m.group(1), 16)
+            pid = int(m.group(2), 16)
+
+    dl = f"{description or ''} {hwid or ''}".lower()
+    if (vid in FC_USB_VIDS) or any(k in dl for k in FC_KEYWORDS):
+        vid_s = f"{vid:04X}:{pid:04X}" if (vid is not None and pid is not None) else "FC USB"
+        return {
+            "kind": "flight_controller_usb",
+            "looks_like_fc": True,
+            "reason": f"Flight controller USB detected ({vid_s} {description or ''})".strip(),
+        }
+    if any(k in dl for k in RADIO_KEYWORDS):
+        vid_s = f"{vid:04X}:{pid:04X}" if (vid is not None and pid is not None) else "UART"
+        return {
+            "kind": "radio_serial",
+            "looks_like_fc": False,
+            "reason": f"Radio / USB-UART adapter ({vid_s} {description or ''})".strip(),
+        }
+    return {
+        "kind": "unknown_serial",
+        "looks_like_fc": False,
+        "reason": f"Serial port ({description or port}) — confirm HM30 radio if using HM30",
+    }
+
+
+def classify_connection(port: str, description: str = "", hwid: str = "",
+                        vid: int = None, pid: int = None,
+                        hm30_confirmed: bool = False) -> str:
+    """Classify connection medium as 'simulator', 'radio', 'USB', 'network', or 'disconnected'."""
+    info = detect_usb_device_kind(port, description, hwid, vid, pid)
+    k = info["kind"]
+    if k in ("disconnected", "simulator", "network"):
+        return k
+    if info["looks_like_fc"]:
         return "USB"
-    return "serial"
+    if hm30_confirmed or any(w in (description or "").lower() for w in ("siyi", "hm30", "sik", "rfd", "telemetry", "radio")):
+        return "radio"
+    return "USB"
 
 
-def is_usb_connection(port: str, description: str = "") -> bool:
-    """True if connected via USB serial (bench only; START disabled)."""
-    return classify_connection(port, description) == "USB"
+def is_usb_connection(port: str, description: str = "", hwid: str = "",
+                      vid: int = None, pid: int = None,
+                      hm30_confirmed: bool = False) -> bool:
+    """True if bench USB (FC USB or unconfirmed serial port); False when confirmed HM30 radio."""
+    return classify_connection(port, description, hwid, vid, pid, hm30_confirmed) == "USB"
 
 
 def load_saved_ports(path: str = None) -> dict:
@@ -2539,7 +2586,7 @@ def save_ports(ports_cfg: dict, path: str = None) -> bool:
 
 
 def list_available_serial_ports() -> list:
-    """Return list of dicts {device, description, hwid} using pyserial if installed."""
+    """Return list of dicts {device, description, hwid, vid, pid} using pyserial if installed."""
     try:
         from serial.tools import list_ports
         return [
@@ -2547,6 +2594,8 @@ def list_available_serial_ports() -> list:
                 "device": p.device,
                 "description": p.description or "",
                 "hwid": p.hwid or "",
+                "vid": getattr(p, "vid", None),
+                "pid": getattr(p, "pid", None),
             }
             for p in sorted(list_ports.comports(), key=lambda x: x.device)
         ]

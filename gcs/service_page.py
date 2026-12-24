@@ -193,7 +193,7 @@ class ServicePage(QWidget):
             self.btn_sel[did].setStyleSheet(
                 f"QPushButton {{ background-color: {col if sel else '#1e293b'}; color: #ffffff; "
                 f"border: 1px solid {col if sel else '#334155'}; border-radius: 5px; "
-                "padding: 5px 14px; font-weight: bold; font-size: 12px; }}"
+                "padding: 5px 14px; font-weight: bold; font-size: 12px; }"
             )
         txt_col = "#38bdf8" if self.selected_did == 1 else "#34d399"
         self.lbl_selected.setText(f"SELECTED: DRONE {self.selected_did}")
@@ -912,6 +912,7 @@ class ServicePage(QWidget):
         if not ok2:
             QMessageBox.warning(self, f"ARM Refused — {self._drone_name(did)}", msg2)
             return
+        self.hub.arm_origin[did] = "service"
         self._arm_deadline[did] = time.monotonic() + sl.AUTO_DISARM_TIMEOUT_S
 
         def worker():
@@ -1169,15 +1170,20 @@ class ServicePage(QWidget):
                     self._rc_cal_minmax = {}
                     self._rc_cal_trims = {}
 
-        # Auto-disarm after 30 s bench arm (Item 6: NEVER above 0.5 m or in flight!)
+        # Auto-disarm after 30 s bench arm (Item 6: NEVER above 0.5 m or in flight, NEVER on Single Flight/Pilot!)
         for d_chk in (1, 2):
+            tel_chk = (s1 if d_chk == 1 else s2)["telemetry"]
+            origin_chk = getattr(self.hub, "arm_origin", {}).get(d_chk) or "service"
+            if not tel_chk.get("armed") or origin_chk in ("single_flight", "fly", "pilot"):
+                self._arm_deadline[d_chk] = None
+                continue
             dl = self._arm_deadline.get(d_chk)
             if dl is not None and time.monotonic() >= dl:
                 self._arm_deadline[d_chk] = None
-                tel_chk = (s1 if d_chk == 1 else s2)["telemetry"]
                 if sl.should_auto_disarm(
                     bool(tel_chk.get("armed")), tel_chk.get("rel_alt_m"),
                     tel_chk.get("mode"), bool(tel_chk.get("had_flight")),
+                    arm_origin=origin_chk,
                 ):
                     self._run_bg(f"autodis{d_chk}", lambda x=d_chk: self._do_cmd(x, "Auto-Disarm 30s", sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=0))
 

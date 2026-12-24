@@ -94,6 +94,17 @@ class SharedDroneHub:
                 "rtk_fixed_since": None,
                 "rtcm_byte_window": collections.deque(),
                 "rtcm_dropped_budget": 0,
+                "hm30_confirmed": False,
+                "usb_desc": "",
+                "usb_hwid": "",
+                "usb_looks_like_fc": False,
+                "usb_detect_reason": "",
+                "msg_lost_count": 0,
+                "last_seq_by_src": {},
+                "rx_byte_window": collections.deque(),
+                "hb_intervals": collections.deque(maxlen=20),
+                "last_hb_rx_mono": None,
+                "last_rx_mono": None,
             }
             for did in (1, 2)
         }
@@ -131,6 +142,7 @@ class SharedDroneHub:
                 "last_cal_text": None,
                 "reboot_needed": False,
                 "conn_epoch": 0,
+                "landed_state": None,
             }
             for did in (1, 2)
         }
@@ -138,10 +150,12 @@ class SharedDroneHub:
         # Track whether 'NIDAR search started' arrived for each drone
         self.search_started = {1: threading.Event(), 2: threading.Event()}
 
-        # Change 3: Clock drift monitor (wall vs monotonic)
+        # Change 3: Clock drift monitor (wall vs monotonic) — rate-limited once/min after first
         self._t0_wall = time.time()
         self._t0_mono = time.monotonic()
-        self._last_drift_warn = 0.0
+        self._last_drift_tick = self._t0_mono
+        self._warn_lock = threading.Lock()
+        self._warn_state = {}   # key -> {"last": float, "repeats": int}
 
         # One-at-a-time normal-mission pad coordinator (Item 2 + Round 4 Item 1/2)
         self._pad_lock = threading.Lock()
@@ -151,6 +165,7 @@ class SharedDroneHub:
         self._d2_hold_started = None
         self._d2_last_extend = 0.0
         self.pad_wait_points = {1: None, 2: None}
+        self.arm_origin = {1: None, 2: None}   # None, 'service', 'single_flight', 'fly', 'pilot'
         self.pads = {1: None, 2: None}
         self.expected_plan_spec = {1: None, 2: None}
 
@@ -305,11 +320,35 @@ class SharedDroneHub:
             ]
         return (bool(errs), "; ".join(errs))
 
+    def set_port_usb_meta(self, did: int, description: str = "", hwid: str = "",
+                          hm30_confirmed: bool = None):
+        with self._conn_lock:
+            ci = self.conn_info[did]
+            if description:
+                ci["usb_desc"] = description
+            if hwid:
+                ci["usb_hwid"] = hwid
+            det = logic.detect_usb_device_kind(self.ports.get(did, ""), ci["usb_desc"], ci["usb_hwid"])
+            ci["usb_looks_like_fc"] = det["looks_like_fc"]
+            ci["usb_detect_reason"] = det["reason"]
+            if hm30_confirmed is not None:
+                ci["hm30_confirmed"] = bool(hm30_confirmed) and (not det["looks_like_fc"])
+            if ci["connected_requested"]:
+                ci["medium"] = logic.classify_connection(
+                    self.ports.get(did, ""), ci["usb_desc"], ci["usb_hwid"],
+                    hm30_confirmed=ci["hm30_confirmed"],
+                )
+
     def has_usb_connection(self) -> bool:
         with self._conn_lock:
             return any(
                 self.conn_info[did].get("connected_requested")
-                and logic.is_usb_connection(self.ports.get(did, ""))
+                and logic.is_usb_connection(
+                    self.ports.get(did, ""),
+                    self.conn_info[did].get("usb_desc", ""),
+                    self.conn_info[did].get("usb_hwid", ""),
+                    hm30_confirmed=self.conn_info[did].get("hm30_confirmed", False),
+                )
                 for did in (1, 2)
             )
 
@@ -364,6 +403,17 @@ class SharedDroneHub:
             info["rtcm_bps"] = sum(sz for _, sz in bw) / 2.0
         else:
             info["rtcm_bps"] = 0.0
+        rbw = info.get("rx_byte_window")
+        if rbw is not None:
+            while rbw and (now - rbw[0][0]) > 2.0:
+                rbw.popleft()
+            info["rx_bps"] = sum(sz for _, sz in rbw) / 2.0
+        else:
+            info["rx_bps"] = 0.0
+        ivs = list(info.get("hb_intervals") or ())
+        info["hb_delay_ms"] = (max(ivs) * 1000.0) if ivs else None
+        lrx = info.get("last_rx_mono")
+        info["last_rx_age_s"] = (now - lrx) if lrx is not None else None
         return info
 
     def stop(self):
@@ -412,8 +462,11 @@ class SharedDroneHub:
             except Exception as e:
                 with self._conn_lock:
                     self.conn_info[did]["last_open_error"] = str(e)
-                self.event_cb(f"D{did}_ERR", f"Cannot open {port}: {e} (retrying...)")
-                self.logger.log_message(f"D{did}_ERR", f"Cannot open {port}: {e}", drone_id=did)
+                ok_w, rep = self._rate_limit_warn(f"open_err:{did}", 60.0)
+                if ok_w:
+                    rep_txt = f" (repeats: {rep})" if rep else ""
+                    self.event_cb(f"D{did}_ERR", f"Cannot open {port}: {e} (retrying...){rep_txt}")
+                    self.logger.log_message(f"D{did}_ERR", f"Cannot open {port}: {e}{rep_txt}", drone_id=did)
                 time.sleep(1.5)
                 continue
 
@@ -438,12 +491,17 @@ class SharedDroneHub:
                 now = time.monotonic()
                 now_wall = time.time()
                 # Change 3: Log warning if wall clock and monotonic clock drift > 1.0 s
-                drift = abs((now_wall - self._t0_wall) - (now - self._t0_mono))
-                if did == 1 and drift > 1.0 and (now - self._last_drift_warn) >= 30.0:
-                    self._last_drift_warn = now
-                    msg = f"CLOCK DRIFT: wall vs monotonic diverged by {drift:.1f} s"
-                    self.event_cb("CLOCK_WARN", msg)
-                    self.logger.log_message("CLOCK_WARN", msg)
+                # Checked at most 1 Hz (never tight loop); logged once first, then <= once/min with repeats.
+                if did == 1 and (now - self._last_drift_tick) >= 1.0:
+                    self._last_drift_tick = now
+                    drift = abs((now_wall - self._t0_wall) - (now - self._t0_mono))
+                    if drift > 1.0:
+                        ok_w, rep = self._rate_limit_warn("CLOCK_WARN", 60.0, now_mono=now)
+                        if ok_w:
+                            rep_txt = f" (repeats: {rep})" if rep else ""
+                            msg = f"CLOCK DRIFT: wall vs monotonic diverged by {drift:.1f} s{rep_txt}"
+                            self.event_cb("CLOCK_WARN", msg)
+                            self.logger.log_message("CLOCK_WARN", msg)
 
                 if now - last_hb_out >= 1.0:
                     last_hb_out = now
@@ -475,8 +533,12 @@ class SharedDroneHub:
                     msg = conn.recv_match(blocking=True, timeout=0.05)
                 except Exception as e:
                     if self.running and self._slot_generation.get(did) == gen:
-                        self.event_cb(f"D{did}_ERR", f"Link error ({e}) — reconnecting...")
+                        ok_w, rep = self._rate_limit_warn(f"link_err:{did}", 60.0)
+                        if ok_w:
+                            rep_txt = f" (repeats: {rep})" if rep else ""
+                            self.event_cb(f"D{did}_ERR", f"Link error ({e}) — reconnecting...{rep_txt}")
                         need_reopen = True
+                    time.sleep(1.0)
                     break
                 if msg is None:
                     continue
@@ -484,6 +546,25 @@ class SharedDroneHub:
                 mtype = msg.get_type()
                 if mtype == "BAD_DATA":
                     continue
+                # Track HM30 link health: rx bytes/s, packet seq drops, heartbeat jitter
+                try:
+                    raw_len = len(msg.get_msgbuf() or b"")
+                except Exception:
+                    raw_len = 24
+                m_hdr = getattr(msg, "_header", None)
+                m_seq = getattr(m_hdr, "seq", None) if m_hdr is not None else None
+                with self._conn_lock:
+                    ci = self.conn_info[did]
+                    ci["last_rx_mono"] = last_rx_any
+                    ci["rx_byte_window"].append((last_rx_any, raw_len))
+                    if m_seq is not None:
+                        s_key = (msg.get_srcSystem(), msg.get_srcComponent())
+                        prev_seq = ci["last_seq_by_src"].get(s_key)
+                        if prev_seq is not None:
+                            gap = (m_seq - prev_seq - 1) & 0xFF
+                            if 0 < gap < 128:
+                                ci["msg_lost_count"] += gap
+                        ci["last_seq_by_src"][s_key] = m_seq
 
                 src_sys = msg.get_srcSystem()
                 src_comp = msg.get_srcComponent()
@@ -500,7 +581,9 @@ class SharedDroneHub:
                             self.conn_info[did]["identity_error"] = err
                         with cst.lock:
                             cst.identity_error = err
-                        self.event_cb(f"D{did}_ERR", err)
+                        ok_w, rep = self._rate_limit_warn(f"non_arducopter:{did}", 60.0)
+                        if ok_w:
+                            self.event_cb(f"D{did}_ERR", f"{err}{f' (repeats: {rep})' if rep else ''}")
                         continue
                     if src_sys not in (1, 2):
                         err = f"Unknown sysid {src_sys} (expected 1 or 2)"
@@ -509,7 +592,9 @@ class SharedDroneHub:
                             self.conn_info[did]["identity_error"] = err
                         with cst.lock:
                             cst.identity_error = err
-                        self.event_cb(f"D{did}_ERR", err)
+                        ok_w, rep = self._rate_limit_warn(f"unknown_sysid:{did}", 60.0)
+                        if ok_w:
+                            self.event_cb(f"D{did}_ERR", f"{err}{f' (repeats: {rep})' if rep else ''}")
                         continue
                     other = 2 if did == 1 else 1
                     with self._conn_lock:
@@ -526,7 +611,9 @@ class SharedDroneHub:
                                 self.check_states[did].identity_error = dup_err
                             with self.check_states[other].lock:
                                 self.check_states[other].identity_error = dup_err
-                            self.event_cb("SYSID_ERR", dup_err)
+                            ok_w, rep = self._rate_limit_warn(f"dup_sysid:{src_sys}", 60.0)
+                            if ok_w:
+                                self.event_cb("SYSID_ERR", f"{dup_err}{f' (repeats: {rep})' if rep else ''}")
                             continue
                         elif src_sys != expected_sysid:
                             # Swapped cable: route port/baud into matching sysid slot
@@ -634,6 +721,11 @@ class SharedDroneHub:
                         drone.mode_num = int(msg.custom_mode)
                         drone.mode = cc.ARDUPILOT_MODES.get(drone.mode_num, f"MODE_{drone.mode_num}")
                         new_armed = bool(msg.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
+                        if drone.armed is True and new_armed is False:
+                            self.arm_origin[did] = None
+                        elif (drone.armed is False or drone.armed is None) and new_armed is True:
+                            if self.arm_origin.get(did) is None:
+                                self.arm_origin[did] = "pilot"
                         if drone.armed is True and new_armed is False and drone.had_flight:
                             if drone.finished_at is None:
                                 drone.finished_at = now_wall
@@ -652,6 +744,11 @@ class SharedDroneHub:
                         was_link_ok = True
                         self.event_cb(f"D{did}", f"LINK OK (sysid {src_sys})")
                         self.logger.log_message(f"D{did}_LINK", f"LINK OK (sysid {src_sys})", drone_id=did)
+                    with self._conn_lock:
+                        ci = self.conn_info[did]
+                        if ci["last_hb_rx_mono"] is not None:
+                            ci["hb_intervals"].append(now - ci["last_hb_rx_mono"])
+                        ci["last_hb_rx_mono"] = now
                     if not asked_streams:
                         asked_streams = True
                         self._request_streams(conn, did, src_sys, M)
@@ -840,6 +937,10 @@ class SharedDroneHub:
                                 drone.max_wp_seq = seq
                     changed = True
 
+                elif mtype == "EXTENDED_SYS_STATE":
+                    with self._service_lock[did]:
+                        self.service_data[did]["landed_state"] = int(getattr(msg, "landed_state", 0))
+
                 elif mtype == "HOME_POSITION":
                     with drone.lock:
                         drone.home_lat = msg.latitude / 1e7
@@ -923,7 +1024,7 @@ class SharedDroneHub:
 
     def _request_streams(self, conn, did: int, sysid: int, M):
         for msg_id, hz in ((30, 5), (33, 5), (24, 2), (1, 1), (42, 2), (74, 2), (242, 0.5),
-                           (27, 2), (65, 2), (36, 2), (173, 2), (241, 2), (193, 2)):
+                           (27, 2), (65, 2), (36, 2), (173, 2), (241, 2), (193, 2), (245, 2)):
             try:
                 with self.send_locks[did]:
                     conn.mav.command_long_send(
@@ -1168,6 +1269,7 @@ class SharedDroneHub:
                 "last_cal_text": sd["last_cal_text"],
                 "reboot_needed": sd["reboot_needed"],
                 "conn_epoch": sd["conn_epoch"],
+                "landed_state": sd["landed_state"],
             }
         return snap
 
@@ -1436,6 +1538,22 @@ class SharedDroneHub:
                 self.logger.log_message("PROXIMITY", msg, severity=2)
         else:
             self.proximity_alert = None
+
+    def _rate_limit_warn(self, key: str, interval_s: float = 60.0, now_mono: float = None) -> tuple:
+        """Log first occurrence immediately, then at most once per interval_s with repeat count."""
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._warn_lock:
+            st = self._warn_state.get(key)
+            if st is None:
+                self._warn_state[key] = {"last": now, "repeats": 0}
+                return True, 0
+            if (now - st["last"]) >= interval_s:
+                rep = st["repeats"] + 1
+                st["last"] = now
+                st["repeats"] = 0
+                return True, rep
+            st["repeats"] += 1
+            return False, 0
 
     def clear_acks(self, did: int, cmd_id: int = None):
         with self._ack_cond[did]:

@@ -135,8 +135,8 @@ def plan_checksum(wps_ll, alt_m):
     Shared between onboard_mission.py and gcs/logic.py so CHECK can prove the
     exact planned route (not an older file or different height) is on the Pixhawk.
     """
-    pts = [(round(float(lat), 6), round(float(lon), 6)) for lat, lon in wps_ll]
-    payload = f"{len(pts)}|{float(alt_m):.1f}|" + ";".join(f"{a:.6f},{b:.6f}" for a, b in pts)
+    pts = [(round(float(lat) * 1e7), round(float(lon) * 1e7)) for lat, lon in wps_ll]
+    payload = f"{len(pts)}|{float(alt_m):.1f}|" + ";".join(f"{a},{b}" for a, b in pts)
     return f"{zlib.crc32(payload.encode('ascii')) & 0xFFFFFFFF:08x}"
 
 

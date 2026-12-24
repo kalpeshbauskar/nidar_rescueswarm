@@ -373,7 +373,10 @@ class SearchPlan:
 # Session Logger (saves telemetry, messages, commands, survivors & final report)
 # ---------------------------------------------------------------------------
 class SessionLogger:
-    """Thread-safe JSONL session logger in logs/<date_time>/."""
+    """Thread-safe rotating JSONL session logger in logs/<date_time>/ (20 MB x 3 files)."""
+
+    MAX_LOG_BYTES = 20 * 1024 * 1024
+    MAX_BACKUPS = 3
 
     def __init__(self, base_dir: str, meta: dict):
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -390,12 +393,32 @@ class SessionLogger:
         self._f_cmd = open(self.dir / "commands.jsonl", "a", encoding="utf-8")
         self._tel_count = 0
 
+    def _rotate_if_needed(self, attr_name: str, fname: str):
+        fh = getattr(self, attr_name)
+        try:
+            if fh.tell() < self.MAX_LOG_BYTES:
+                return
+            fh.flush()
+            fh.close()
+        except Exception:
+            return
+        base = self.dir / fname
+        for idx in range(self.MAX_BACKUPS, 0, -1):
+            src = self.dir / (fname if idx == 1 else f"{fname}.{idx - 1}")
+            dst = self.dir / f"{fname}.{idx}"
+            if idx == self.MAX_BACKUPS and dst.exists():
+                dst.unlink()
+            if src.exists():
+                src.replace(dst)
+        setattr(self, attr_name, open(base, "a", encoding="utf-8"))
+
     def log_telemetry(self, drone_id: int, snapshot: dict, force: bool = False):
         now = time.monotonic()
         with self.lock:
             if not force and (now - self._last_tel_write.get(drone_id, 0.0)) < 0.2:
                 return
             self._last_tel_write[drone_id] = now
+            self._rotate_if_needed("_f_tel", "telemetry.jsonl")
             rec = {"ts_utc": utc_iso(), "drone_id": drone_id, **snapshot}
             self._f_tel.write(json.dumps(rec) + "\n")
             self._tel_count += 1
@@ -404,6 +427,7 @@ class SessionLogger:
 
     def log_message(self, source: str, text: str, drone_id=None, severity=None, raw_type=None):
         with self.lock:
+            self._rotate_if_needed("_f_msg", "messages.jsonl")
             rec = {
                 "ts_utc": utc_iso(),
                 "source": source,
@@ -417,6 +441,7 @@ class SessionLogger:
 
     def log_command(self, action: str, drone_id: int, status: str, detail: str = ""):
         with self.lock:
+            self._rotate_if_needed("_f_cmd", "commands.jsonl")
             rec = {
                 "ts_utc": utc_iso(),
                 "action": action,

@@ -415,8 +415,10 @@ def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
     return True, "OK"
 
 
-def should_auto_disarm(armed: bool, rel_alt_m, mode: str, had_flight: bool) -> bool:
-    """Item 6: Auto-disarm must NEVER be sent above 0.5 m or in flight."""
+def should_auto_disarm(armed: bool, rel_alt_m, mode: str, had_flight: bool, arm_origin: str = "service") -> bool:
+    """Item 6 / Change 6: Auto-disarm must NEVER be sent above 0.5 m, in flight, or for Single Flight/Fly/Pilot arm."""
+    if arm_origin in ("single_flight", "fly", "pilot"):
+        return False
     if not armed or had_flight:
         return False
     if rel_alt_m is not None and rel_alt_m > 0.5:
@@ -515,10 +517,33 @@ def build_failsafe_summary(params: dict) -> list:
     r_map = {0: "DISABLED (WARNING!)", 1: "Always RTL", 2: "Continue mission in AUTO, else RTL", 3: "Always LAND", 4: "SmartRTL or RTL", 5: "SmartRTL or Land"}
     rows.append(("Lost Radio (RC)", r_map.get(rfs, "unknown") if rfs is not None else "unknown"))
 
-    # Lost GCS
+    # Lost GCS (ArduCopter 4.4.4: FS_GCS_ENABLE=2 removed in 4.0+, see FS_OPTIONS)
     gfs = int(round(params.get("FS_GCS_ENABLE", -1))) if "FS_GCS_ENABLE" in params else None
-    g_map = {0: "DISABLED (mission continues in AUTO)", 1: "Always RTL", 2: "Continue mission in AUTO, else RTL", 3: "SmartRTL or RTL", 4: "SmartRTL or Land", 5: "Always LAND"}
-    rows.append(("Lost Ground Station", g_map.get(gfs, "unknown") if gfs is not None else "unknown"))
+    fso = int(round(params.get("FS_OPTIONS", 0))) if "FS_OPTIONS" in params else None
+    g_map = {
+        0: "DISABLED (hover/continue)",
+        1: "RTL",
+        2: "REMOVED in 4.0+ (use FS_OPTIONS)",
+        3: "SmartRTL or RTL",
+        4: "SmartRTL or Land",
+        5: "LAND",
+        6: "Auto DO_LAND_START or RTL",
+    }
+    g_txt = g_map.get(gfs, "unknown") if gfs is not None else "unknown"
+    if fso is not None:
+        opts = []
+        if fso & 1:
+            opts.append("continue AUTO on RC FS")
+        if fso & 2:
+            opts.append("continue AUTO on GCS FS")
+        if fso & 4:
+            opts.append("continue GUIDED on RC FS")
+        if fso & 8:
+            opts.append("continue LAND on any FS")
+        if fso & 16:
+            opts.append("continue pilot modes on GCS FS")
+        g_txt += f" [FS_OPTIONS={fso}: {', '.join(opts) if opts else 'none'}]"
+    rows.append(("Lost Ground Station", g_txt))
 
     # Fence breach
     fe = int(round(params.get("FENCE_ENABLE", 0))) if "FENCE_ENABLE" in params else None
