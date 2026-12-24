@@ -40,6 +40,7 @@ STALE_THRESHOLDS_S = {
     "attitude": 1.5,       # 3 Hz -> ~1-1.5 s
     "vfr_hud": 2.0,        # 2 Hz -> ~1.5-2 s
     "gps_raw": 4.0,        # 1 Hz -> 4 s
+    "gps2_raw": 4.0,
     "ekf": 4.0,            # 1 Hz -> 4 s
     "rc": 3.0,             # 1 Hz -> 3 s
     "servo": 4.0,          # 1 Hz -> 4 s
@@ -77,6 +78,16 @@ def is_msg_fresh(msg_ts: dict, kind: str, now_mono: float = None, link_ok: bool 
     lim = STALE_THRESHOLDS_S.get(kind, 3.0)
     now = time.monotonic() if now_mono is None else now_mono
     return (now - float(ts)) <= lim
+
+
+def gps_sats_text(ss: dict, now_mono: float = None) -> str:
+    """"GPS1 14 | GPS2 12", each from its own fresh message. "--" = not received (or no second GPS)."""
+    link = bool((ss.get("telemetry") or {}).get("link_ok"))
+    out = []
+    for name, kind, key in (("GPS1", "gps_raw", "gps1_sats"), ("GPS2", "gps2_raw", "gps2_sats")):
+        n = ss.get(key) if is_msg_fresh(ss.get("msg_ts"), kind, now_mono, link) else None
+        out.append(f"{name} {n if n is not None else '--'}")
+    return " | ".join(out)
 
 
 def load_battery_cells(path: str = BATTERY_CFG_PATH) -> dict:
@@ -508,6 +519,10 @@ def load_mission_timer_state_if_active(
         return None
 
 
+def size_text(n: int) -> str:
+    return f"{n / 1024 ** 3:.2f} GB" if n >= 1024 ** 3 else f"{n / 1024 ** 2:.1f} MB"
+
+
 def free_disk_space_text(path: str) -> tuple:
     """Return (free_bytes, human_text)."""
     try:
@@ -572,7 +587,7 @@ def evaluate_grouped_checks(
         else:
             ok_s = int(sats) >= sats_req
             pos_sats = ("pos_sats", f"Satellites (>={sats_req})", STATUS_GOOD if ok_s else STATUS_ACT,
-                        f"{'GOOD' if ok_s else 'ACT NOW'}: {int(sats)} sats (need >={sats_req})")
+                        f"{'GOOD' if ok_s else 'ACT NOW'}: {int(sats)} sats (need >={sats_req})  [{gps_sats_text(service_snap, now)}]")
         hdop = service_snap.get("hdop")
         hdop_lim = float(params.get("GPS_HDOP_GOOD") or 140.0) / 100.0
         if hdop is None:

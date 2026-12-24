@@ -865,7 +865,7 @@ def test_d_main_window_with_armed_drone():
         d.armed = True
         assert pump(6, lambda: win.hub.drones[1].armed)
         pump(0.5)
-        assert win.mode_badge.text() == "PILOT ONLY", "real drone on localhost shown as SIM"
+        assert "TREAT AS REAL DRONE D1" in win.mode_badge.text(), "real drone on localhost shown as SIM"
         assert not win.close() and "ARMED" in BOXES[-1][0], "closed with an armed drone without asking"
         assert win.hub.running
     finally:

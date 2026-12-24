@@ -168,6 +168,7 @@ class SharedDroneHub:
                 "fence_breach": False,
                 "msg_ts": {},             # kind -> last monotonic timestamp
                 "hdop": None,
+                "gps1_sats": None, "gps2_sats": None,
                 "throttle_pct": None,
                 "yaw_rate_dps": 0.0,
                 "home_lat": None, "home_lon": None,
@@ -395,7 +396,7 @@ class SharedDroneHub:
             sd.update(sensors_present=0, sensors_enabled=0, sensors_health=0, vibration=None, imu=None,
                       ekf_flags=None, ekf_vel_var=None, ekf_pos_var=None, ekf_compass_var=None,
                       rc_channels=[], servo_outputs=[], cell_voltages=[], param_total_count=0,
-                      landed_state=None, fence_breach=False, hdop=None, throttle_pct=None,
+                      landed_state=None, fence_breach=False, hdop=None, gps1_sats=None, gps2_sats=None, throttle_pct=None,
                       home_lat=None, home_lon=None, wind_speed_ms=None, wind_dir_deg=None,
                       mah_used=None, min_voltage_v=None, baseline_clips=None, imbalance_since=None)
         with self._conn_lock:
@@ -487,16 +488,18 @@ class SharedDroneHub:
         info["rtk_fixed_s"] = (now - fixed_since) if fixed_since is not None else 0.0
         bw = info.get("rtcm_byte_window")
         if bw is not None:
-            while bw and (now - bw[0][0]) > 2.0:
-                bw.popleft()
-            info["rtcm_bps"] = sum(sz for _, sz in bw) / 2.0
+            with self._conn_lock:            # the reader thread appends to the same list
+                while bw and (now - bw[0][0]) > 2.0:
+                    bw.popleft()
+                info["rtcm_bps"] = sum(sz for _, sz in bw) / 2.0
         else:
             info["rtcm_bps"] = 0.0
         rbw = info.get("rx_byte_window")
         if rbw is not None:
-            while rbw and (now - rbw[0][0]) > 2.0:
-                rbw.popleft()
-            info["rx_bps"] = sum(sz for _, sz in rbw) / 2.0
+            with self._conn_lock:
+                while rbw and (now - rbw[0][0]) > 2.0:
+                    rbw.popleft()
+                info["rx_bps"] = sum(sz for _, sz in rbw) / 2.0
         else:
             info["rx_bps"] = 0.0
         ivs = list(info.get("hb_intervals") or ())
@@ -1123,6 +1126,13 @@ class SharedDroneHub:
                             sd["mah_used"] = float(mc)
                     changed = True
 
+                elif mtype == "GPS2_RAW":
+                    sats2 = int(msg.satellites_visible)
+                    with self._service_lock[did]:
+                        self.service_data[did]["msg_ts"]["gps2_raw"] = now
+                        self.service_data[did]["gps2_sats"] = sats2 if sats2 != 255 else None
+                    changed = True
+
                 elif mtype == "GPS_RAW_INT":
                     fix_num = int(msg.fix_type)
                     sats = int(msg.satellites_visible)
@@ -1131,6 +1141,7 @@ class SharedDroneHub:
                     with self._service_lock[did]:
                         self.service_data[did]["msg_ts"]["gps_raw"] = now
                         self.service_data[did]["hdop"] = eph_m
+                        self.service_data[did]["gps1_sats"] = sats if sats != 255 else None
                     with drone.lock:
                         drone.gps_fix_num = fix_num
                         drone.gps_fix = cc.GPS_FIX_TYPES.get(fix_num, f"FIX_{fix_num}")
@@ -1281,7 +1292,7 @@ class SharedDroneHub:
     def _request_streams(self, conn, did: int, sysid: int, M):
         # Per-drone 57600 HM30 link stream rates: keep position 5 Hz, landed_state 2 Hz,
         # attitude 3 Hz, vfr_hud 2 Hz, wind/battery_status 0.5 Hz, others 1 Hz.
-        for msg_id, hz in ((30, 3), (33, 5), (24, 1), (1, 1), (42, 1), (74, 2), (242, 0.2),
+        for msg_id, hz in ((30, 3), (33, 5), (24, 1), (124, 1), (1, 1), (42, 1), (74, 2), (242, 0.2),
                            (65, 1), (36, 1), (241, 1), (193, 1), (245, 2), (147, 0.5), (168, 0.5), (162, 1)):
             try:
                 with self.send_locks[did]:
@@ -1535,6 +1546,7 @@ class SharedDroneHub:
                 "fence_breach": sd["fence_breach"],
                 "msg_ts": dict(sd["msg_ts"]),
                 "hdop": sd["hdop"],
+                "gps1_sats": sd["gps1_sats"], "gps2_sats": sd["gps2_sats"],
                 "throttle_pct": sd["throttle_pct"],
                 "yaw_rate_dps": sd["yaw_rate_dps"],
                 "home_lat": sd["home_lat"], "home_lon": sd["home_lon"],

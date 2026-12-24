@@ -425,8 +425,9 @@ class SessionLogger:
             if flush_now:
                 fh.flush()
             self.bytes_written += len(line)
-            self.last_write_mono = time.monotonic()
-            self.write_error = None
+            if flush_now:       # only now it has left our memory; a full disk is noticed here
+                self.last_write_mono = time.monotonic()
+                self.write_error = None
         except Exception as e:
             self.write_error = str(e)
 
@@ -1079,6 +1080,8 @@ class UdpVideoReader:
         self.running = False
         self.pipeline = None
         self._thread = None
+        self.rec_tap = False      # True: also offer the received H.264 (not decoded) at rec_sink
+        self.rec_sink = None
 
     def start(self):
         if self.port <= 0:
@@ -1097,10 +1100,16 @@ class UdpVideoReader:
             return
 
         pipe_str = (
-            f"udpsrc port={self.port} "
+            f"udpsrc port={self.port} buffer-size=2097152 "      # a full picture comes in one burst
             'caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
             "! rtpjitterbuffer latency=100 "
-            "! rtph264depay ! h264parse ! avdec_h264 ! videoconvert "
+            "! rtph264depay ! " + (
+                # The recording branch may lose data (leaky), but it can never hold up the live picture
+                "tee name=t t. ! queue leaky=downstream max-size-buffers=0 max-size-time=0 max-size-bytes=8000000 "
+                "! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au "
+                "! appsink name=rec emit-signals=false max-buffers=600 drop=true sync=false async=false "
+                "t. ! queue ! " if self.rec_tap else "") +
+            "h264parse ! avdec_h264 ! videoconvert "
             "! video/x-raw,format=BGR "
             "! appsink name=sink emit-signals=false max-buffers=1 drop=true sync=false"
         )
@@ -1110,6 +1119,7 @@ class UdpVideoReader:
             return
         self.pipeline = pipeline
         sink = pipeline.get_by_name("sink")
+        self.rec_sink = pipeline.get_by_name("rec") if self.rec_tap else None
         pipeline.set_state(Gst.State.PLAYING)
 
         try:
@@ -1136,6 +1146,7 @@ class UdpVideoReader:
                     finally:
                         buf.unmap(mapinfo)
         finally:
+            self.rec_sink = None
             pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
 

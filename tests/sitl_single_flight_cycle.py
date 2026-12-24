@@ -7,6 +7,7 @@ relay on 127.0.0.1 that can lose data and records every command the GCS sends. N
 Usage: python3 tests/sitl_single_flight_cycle.py [real|pilot|link|mission]    (no name = all four)
 Only processes started here are stopped. Do not run while instances 4-7 are used by another flight."""
 import os
+import re
 import shutil
 import signal
 import socket
@@ -168,6 +169,8 @@ def run_group(name):
     parm = os.path.join(td, "extra.parm")
     with open(parm, "w", encoding="utf-8") as fh:
         fh.write(PARAMS.format(fs_options=18 if name == "mission" else 0))
+        if name == "pilot":
+            fh.write("GPS_TYPE2 1\nSIM_GPS2_DISABLE 0\n")          # this drone has two GPS units
     cmd = [os.path.join(ARDUPILOT, "build/sitl/bin/arducopter"), "-S", f"-I{inst}", "--model", "+", "--speedup", "1",
            "--sysid", "1", "--home", "-35.3625433,149.1652370,584,0",
            "--defaults", os.path.join(ARDUPILOT, "Tools/autotest/default_params/copter.parm") + "," + parm]
@@ -280,6 +283,9 @@ def run_group(name):
             say(f"PASS reboot noticed, confirmations cleared; changed by ArduCopter itself: {diff}")
 
         if name == "pilot":
+            gps = lambda: page.live_panel.nvals["gps"].text()
+            assert pump(10, lambda: re.search(r"GPS1 \d+ \| GPS2 \d+", gps())), gps()
+            say(f"PASS real GPS_RAW_INT and GPS2_RAW from ArduCopter: {gps()!r}")
             takeoff(8.0)
             assert pump(30, lambda: (tel()["rel_alt_m"] or 0) > 2.0 and tel()["armed"]), status
             t = pilot.take_over()

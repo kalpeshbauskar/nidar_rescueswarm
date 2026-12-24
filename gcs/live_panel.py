@@ -77,7 +77,7 @@ class LiveTelemetryPanel(QFrame):
         ng.setVerticalSpacing(2)
         self.nvals = {}
         normal_keys = (
-            ("hdg", "Hdg"), ("thr", "Thr"), ("gps", "GPS/Sats"),
+            ("hdg", "Hdg"), ("thr", "Thr"), ("gps", "GPS"),
             ("hdop_ekf", "HDOP/EKF"), ("rc", "RC"), ("flt", "Flight"),
             ("home", "Home"), ("left", "Left (est)"),
             ("vmin", "Volt/Min"), ("climb", "Climb"),
@@ -234,10 +234,9 @@ class LiveTelemetryPanel(QFrame):
                       fl.STATUS_GOOD if (vfr_ok and thr is not None) else fl.STATUS_NODATA)
 
         if gps_ok:
-            sats = tel.get("satellites")
             gf = tel.get("gps_fix") or "--"
             g_st = fl.STATUS_GOOD if gf.upper() in sfl.GOOD_GPS_FIXES else fl.STATUS_ACT
-            self._set_val(self.nvals["gps"], f"{gf} {sats if sats is not None else '--'}sat", g_st)
+            self._set_val(self.nvals["gps"], f"{gf}\n{fl.gps_sats_text(ss, now)}", g_st)
         else:
             self._set_val(self.nvals["gps"], "--", fl.STATUS_NODATA)
 

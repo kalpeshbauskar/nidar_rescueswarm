@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import flight_logic as fl
 from gcs import logic
 
 COMMON_ENDPOINTS = (
@@ -275,7 +276,7 @@ class DroneConnectCard(QFrame):
         gs = snap.get("satellites")
         eph = snap.get("gps_eph_m")
         acc_txt = f"{eph:.2f} m" if eph is not None else "--"
-        self.vals["rtk"].setText(f"{gf} | {gs if gs is not None else '--'} sats | {acc_txt}" if req else "--")
+        self.vals["rtk"].setText(f"{gf} | {snap.get('gps_sats') or gs or '--'} | {acc_txt}" if req else "--")
         fix_s = snap.get("rtk_fixed_s", 0.0)
         bps = snap.get("rtcm_bps", 0.0)
         self.vals["rtcm"].setText(f"FIXED {fix_s:.0f} s | {bps:.0f} B/s" if req else "--")
@@ -573,7 +574,8 @@ class ConnectPage(QWidget):
 
     def refresh_ui(self):
         for did in (1, 2):
-            self.cards[did].update_status(self.hub.get_conn_snapshot(did))
+            self.cards[did].update_status(dict(self.hub.get_conn_snapshot(did),
+                                               gps_sats=fl.gps_sats_text(self.hub.service_snapshot(did))))
         has_err, err_msg = self.hub.has_identity_error()
         self.lbl_id_err.setVisible(has_err)
         if has_err:

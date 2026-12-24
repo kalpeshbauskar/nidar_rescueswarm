@@ -4,6 +4,8 @@ Adds the simulator-only START MISSION button (disabled with 'Pilot launch only'
 unless --simulator is set AND both endpoints are on 127.0.0.1).
 No manual arm, takeoff, waypoint, drop, or tagging buttons exist.
 """
+import os
+import threading
 import time
 
 from PyQt5.QtCore import Qt, pyqtSignal
@@ -16,6 +18,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QTableWidget,
@@ -27,6 +30,7 @@ from PyQt5.QtWidgets import (
 import control_centre as cc
 from gcs import flight_logic as fl
 from gcs.live_panel import LiveTelemetryPanel
+from gcs.video_rec import VideoRecorder, save_snapshot
 
 
 def plan_from_dict(data: dict, drone_id: int) -> cc.SearchPlan:
@@ -102,6 +106,7 @@ class FlyPage(QWidget):
     launch_finished = pyqtSignal(bool, str)
     _launch_status_sig = pyqtSignal(str, str)
     _launch_finished_sig = pyqtSignal(bool, str)
+    _snapshot_sig = pyqtSignal(int, bool, str)
 
     def __init__(self, hub, launcher, video_ports: dict, parent=None):
         super().__init__(parent)
@@ -117,6 +122,13 @@ class FlyPage(QWidget):
             vp = video_ports.get(did)
             if vp:
                 self.video_readers[did] = cc.UdpVideoReader(did, int(vp))
+                self.video_readers[did].rec_tap = True
+        self.recorders = {
+            did: VideoRecorder(did, self.video_readers.get(did), getattr(hub.logger, "dir", "."),
+                               lambda x=did: hub.drones[x].armed, hub.event_cb)
+            for did in (1, 2)
+        }
+        self._snapshot_sig.connect(self._on_snapshot_done)
 
         self._launch_status_sig.connect(self._on_launch_status_ui)
         self._launch_finished_sig.connect(self._on_launch_finished_ui)
@@ -130,8 +142,12 @@ class FlyPage(QWidget):
     def start_video(self):
         for r in self.video_readers.values():
             r.start()
+        for rec in self.recorders.values():
+            rec.start()
 
     def stop_video(self):
+        for rec in self.recorders.values():
+            rec.stop()                    # finish the files before the stream goes away
         for r in self.video_readers.values():
             r.stop()
 
@@ -180,11 +196,9 @@ class FlyPage(QWidget):
         root.addWidget(top)
 
         # Launch step status bar
-        self.lbl_launch_step = QLabel(
-            "Launch status: idle  (START runs: GUIDED → ARM → TAKEOFF 10 m → AUTO → confirm 'search started'; D2 +30 s)"
-            if self.launcher.is_allowed()
-            else "Launch status: Pilot launch only — START disabled (requires --simulator and 127.0.0.1)."
-        )
+        self.lbl_launch_step = QLabel("")
+        self._launch_idle = True          # no launch step shown yet
+        self._show_idle_launch_text()
         self.lbl_launch_step.setWordWrap(True)
         self.lbl_launch_step.setStyleSheet(
             "background-color: #090d16; color: #94a3b8; border: 1px solid #1f2937; "
@@ -220,13 +234,14 @@ class FlyPage(QWidget):
             1: cc.VideoDisplayWidget(1),
             2: cc.VideoDisplayWidget(2),
         }
+        self.btn_rec, self.btn_snap, self.lbl_snap = {}, {}, {}
         for did in (1, 2):
             row_w = QWidget()
             rl = QHBoxLayout(row_w)
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(6)
             rl.addWidget(self.tel_panels[did], stretch=55)
-            rl.addWidget(self.video_widgets[did], stretch=45)
+            rl.addLayout(self._video_column(did), stretch=45)
             ll.addWidget(row_w, stretch=1)
         main_split.addWidget(left_w)
 
@@ -287,6 +302,77 @@ class FlyPage(QWidget):
         main_split.setStretchFactor(0, 46)
         main_split.setStretchFactor(1, 54)
         root.addWidget(main_split, stretch=1)
+
+    def _show_idle_launch_text(self):
+        """Again on every refresh: the drones prove only after connecting that they are simulators."""
+        self.lbl_launch_step.setText(
+            "Launch status: idle  (START runs: GUIDED → ARM → TAKEOFF 10 m → AUTO → confirm 'search started'; D2 +30 s)"
+            if self.launcher.is_allowed()
+            else "Launch status: Pilot launch only — START disabled (needs --simulator and two proven simulators).")
+
+    def _video_column(self, did: int):
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        col.addWidget(self.video_widgets[did], stretch=1)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.btn_rec[did] = QPushButton("RECORD")
+        self.btn_rec[did].clicked.connect(lambda _=False, x=did: self._on_record_clicked(x))
+        self.btn_snap[did] = QPushButton("SNAPSHOT")
+        self.btn_snap[did].setStyleSheet(
+            "QPushButton { background-color: #0369a1; color: #ffffff; border-radius: 4px; padding: 5px 4px; "
+            "font-weight: bold; font-size: 10px; } QPushButton:disabled { background-color: #1e293b; color: #64748b; }")
+        self.btn_snap[did].clicked.connect(lambda _=False, x=did: self._on_snapshot_clicked(x))
+        row.addWidget(self.btn_rec[did], 1)
+        row.addWidget(self.btn_snap[did], 1)
+        col.addLayout(row)
+        self.lbl_snap[did] = QLabel("")
+        self.lbl_snap[did].setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_snap[did].setStyleSheet("color: #94a3b8; font-size: 9px;")
+        col.addWidget(self.lbl_snap[did])
+        return col
+
+    def _on_record_clicked(self, did: int):
+        rec = self.recorders[did]
+        if rec.status()["wanted"]:
+            rec.stop_recording()
+        else:
+            rec.record()
+
+    def _refresh_record_buttons(self):
+        for did, rec in self.recorders.items():
+            st = rec.status()
+            b = self.btn_rec[did]
+            b.setEnabled(st["enabled"])
+            self.btn_snap[did].setEnabled(st["picture"])
+            txt = f"STOP {did}" if st["wanted"] else f"RECORD {did}"
+            if b.text() != txt:
+                b.setText(txt)
+                b.setStyleSheet(
+                    f"QPushButton {{ background-color: {'#475569' if st['wanted'] else '#b45309'}; color: #ffffff; "
+                    "border-radius: 4px; padding: 5px 4px; font-weight: bold; font-size: 10px; }"
+                    "QPushButton:disabled { background-color: #1e293b; color: #64748b; }")
+
+    def _on_snapshot_clicked(self, did: int):
+        tel = self.hub.drones[did].snapshot()
+        pos = (tel.get("lat"), tel.get("lon"), tel.get("rel_alt_m"))
+        # Never write an old position into the name
+        if not tel.get("link_ok") or self.hub.data_age(did, "position") > 1.5 or None in pos:
+            pos = None
+
+        def work():
+            try:
+                path = save_snapshot(did, self.video_readers.get(did), self.recorders[did].out_dir, pos)
+                self._snapshot_sig.emit(did, True, path)
+            except Exception as e:
+                self._snapshot_sig.emit(did, False, str(e))
+        threading.Thread(target=work, daemon=True, name=f"Snapshot{did}").start()
+
+    def _on_snapshot_done(self, did: int, ok: bool, text: str):
+        self.lbl_snap[did].setText(f"Saved {os.path.basename(text)}" if ok else f"SNAPSHOT NOT SAVED: {text}")
+        self.lbl_snap[did].setToolTip(text)
+        self.lbl_snap[did].setStyleSheet(f"color: {'#34d399' if ok else '#f87171'}; font-size: 9px;")
+        self.append_event(f"SNAPSHOT{did}", self.lbl_snap[did].text())
 
     @staticmethod
     def _pill(text: str, color: str) -> QLabel:
@@ -381,6 +467,7 @@ class FlyPage(QWidget):
         self._refresh_start_button(False, True)
 
     def _on_launch_status_ui(self, text: str, level: str):
+        self._launch_idle = False
         col = "#f87171" if level == "ERR" else ("#34d399" if level == "OK" else "#38bdf8")
         self.lbl_launch_step.setText(f"Launch status: {text}")
         self.lbl_launch_step.setStyleSheet(
@@ -479,6 +566,11 @@ class FlyPage(QWidget):
         else:
             self.lbl_timer.setText("MISSION: --:--:--  (15m bonus | 30m limit)")
             self.timer_bar.set_progress(0.0, "#334155")
+
+        self._refresh_record_buttons()
+
+        if self._launch_idle:
+            self._show_idle_launch_text()
 
         # Video widgets
         for did in (1, 2):

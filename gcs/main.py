@@ -48,7 +48,6 @@ from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
 from gcs import flight_logic as fl
 from gcs.fly_page import FlyPage
 from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
-from gcs import logic
 from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
 from gcs.rtk import RtkBaseManager
@@ -145,17 +144,6 @@ class GcsMainWindow(QMainWindow):
         title.setStyleSheet("color: #f8fafc; font-weight: bold; font-size: 13px; letter-spacing: 0.4px;")
         hl.addWidget(title)
 
-        sim_ok = bool(args.simulator) and is_local_127_endpoint(ports[1]) and is_local_127_endpoint(ports[2])
-        mode_txt = "SIM (127.0.0.1)" if sim_ok else "PILOT ONLY"
-        mode_col = "#f59e0b" if sim_ok else "#94a3b8"
-        mode_badge = self.mode_badge = QLabel(mode_txt)
-        mode_badge.setStyleSheet(
-            f"background-color: #090d16; color: {mode_col}; border: 1px solid {mode_col}; "
-            "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 10px; font-weight: bold;"
-        )
-        hl.addWidget(mode_badge)
-
         # 5-minute Setup Timer (hidden after START MISSION)
         self.lbl_setup_timer = QLabel("SETUP: 05:00")
         self.lbl_setup_timer.setStyleSheet(
@@ -179,16 +167,6 @@ class GcsMainWindow(QMainWindow):
             "color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
         )
         hl.addWidget(self.lbl_mission_sub)
-
-        # Part C: REC indicator (red dot + time + free disk space, visible only while writing)
-        self.lbl_rec_hdr = QLabel("")
-        self.lbl_rec_hdr.setVisible(False)
-        self.lbl_rec_hdr.setStyleSheet(
-            "background-color: #090d16; color: #fca5a5; border: 1px solid #ef4444; "
-            "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 10px; font-weight: bold;"
-        )
-        hl.addWidget(self.lbl_rec_hdr)
 
         self.lbl_rtk_hdr = QLabel("RTK: NO BASE")
         self.lbl_rtk_hdr.setStyleSheet(
@@ -215,6 +193,20 @@ class GcsMainWindow(QMainWindow):
         )
         self.btn_abort.clicked.connect(self._on_abort_clicked)
         hl.addWidget(self.btn_abort)
+        # ── Second bar on every page: SIMULATOR / REAL DRONE, and what is really being saved ──
+        self._central = central
+        central.setObjectName("Central")
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.mode_badge = QLabel("")
+        self.mode_badge.setAlignment(Qt.AlignCenter)
+        self.lbl_data_rec, self.lbl_free = QLabel(""), QLabel("")
+        self.lbl_video_rec = {1: QLabel(""), 2: QLabel("")}
+        bar.addWidget(self.mode_badge, 1)
+        for w in (self.lbl_data_rec, self.lbl_video_rec[1], self.lbl_video_rec[2], self.lbl_free):
+            bar.addWidget(w)
+        self._sign_state = {}
+        root.addLayout(bar)
         root.addWidget(hdr)
 
         # ── Global FAILSAFE BANNER on every page (stays until operator confirms) ──
@@ -413,8 +405,7 @@ class GcsMainWindow(QMainWindow):
         surv_rows = self.hub.survivors.snapshot()
         kit_events = self.hub.survivors.kits_snapshot()
 
-        sim_ok = self.launcher.is_allowed()
-        self.mode_badge.setText("SIM (proven by drones)" if sim_ok else "PILOT ONLY")
+        self._refresh_mode_badge()
         if s1["abort_triggered"] or s2["abort_triggered"]:
             self.lbl_abort_state.setText(
                 f"ABORT: D1 {s1['abort_status']} | D2 {s2['abort_status']}"
@@ -548,23 +539,7 @@ class GcsMainWindow(QMainWindow):
                 sub += f" | Est +{em:02d}:{es:02d}"
             self.lbl_mission_sub.setText(sub)
 
-        # Part C: Update REC indicator (visible only while writing, red warning on write failure)
-        rec = self.logger.recording_status() if hasattr(self.logger, "recording_status") else {}
-        if rec.get("write_error"):
-            self.lbl_rec_hdr.setVisible(True)
-            self.lbl_rec_hdr.setText(f"REC WRITE FAILED: {rec['write_error']}")
-            self.lbl_rec_hdr.setStyleSheet(
-                "background-color: #7f1d1d; color: #ffffff; border: 2px solid #ef4444; "
-                "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
-                "font-size: 10px; font-weight: bold;"
-            )
-        elif rec.get("active"):
-            rm, rs_s = divmod(int(rec.get("elapsed_s") or 0), 60)
-            _, free_txt = fl.free_disk_space_text(rec.get("dir") or ".")
-            self.lbl_rec_hdr.setVisible(True)
-            self.lbl_rec_hdr.setText(f"● REC {rm:02d}:{rs_s:02d} ({free_txt})")
-        else:
-            self.lbl_rec_hdr.setVisible(False)
+        self._refresh_rec_signs(s1, s2)
 
         # Unlock PLAN once all flown drones have landed; G1 keeps START locked until kits reloaded
         if self._mission_locked and (not self.launcher.running):
@@ -585,6 +560,85 @@ class GcsMainWindow(QMainWindow):
                 self.check_page.set_needs_kit_reload(True)
                 self.fly_page.set_needs_kit_reload(True)
                 self._post_event("LOCK", "Both drones landed — PLAN unlocked; START locked until KITS RELOADED")
+
+    def _sign(self, lbl: QLabel, text: str, style: str):
+        """Change a sign only when it changed (style sheets are slow)."""
+        if self._sign_state.get(lbl) != style:
+            self._sign_state[lbl] = style
+            lbl.setStyleSheet(style)
+        if lbl.text() != text:
+            lbl.setText(text)
+
+    def _refresh_mode_badge(self):
+        """REAL unless every drone we have heard has itself proved that it is a simulator."""
+        real, sim, unproven = [], [], []
+        for x in (1, 2):
+            if self.hub.drones[x].last_heartbeat is None:
+                continue
+            if self.hub.is_proven_sim(x):
+                sim.append(f"D{x}")
+            elif is_local_127_endpoint(self.hub.ports.get(x) or ""):
+                unproven.append(f"D{x}")
+            else:
+                real.append(f"D{x}")
+        if real or unproven:
+            col, bg, text = "#ffffff", "#7c3aed", []
+            if real:
+                text.append(f"REAL DRONE {' + '.join(real)}")
+            if unproven:
+                text.append(f"TREAT AS REAL DRONE {' + '.join(unproven)} (no simulator proof)")
+            if sim:
+                text.append(f"simulator {' + '.join(sim)}")
+            text = "  |  ".join(text)
+        elif sim:
+            col, bg, text = "#000000", "#facc15", f"SIMULATOR  {' + '.join(sim)}  -  NOT REAL"
+        else:
+            col, bg, text = "#cbd5e1", "#334155", "NO DRONE CONNECTED"
+        self._sign(self.mode_badge, text,
+                   f"background-color: {bg}; color: {col}; border-radius: 4px; padding: 5px 8px; "
+                   "font-size: 15px; font-weight: bold;")
+        frame = f"QWidget#Central {{ border: 4px solid {bg}; }}"        # the same colour around the whole window
+        if self._sign_state.get("frame") != frame:
+            self._sign_state["frame"] = frame
+            self._central.setStyleSheet(frame)
+
+    def _refresh_rec_signs(self, s1: dict, s2: dict):
+        base = ("border-radius: 4px; padding: 5px 7px; font-family: 'DejaVu Sans Mono', monospace; "
+                "font-size: 11px; font-weight: bold; ")
+        red = base + "background-color: #b91c1c; color: #ffffff;"
+        green = base + "background-color: #065f46; color: #ffffff;"
+        grey = base + "background-color: #1e293b; color: #94a3b8;"
+
+        def clock(sec):
+            return "%02d:%02d" % divmod(int(sec), 60)
+
+        rec = self.logger.recording_status()
+        if rec["write_error"]:
+            self._sign(self.lbl_data_rec, f"DATA NOT SAVED: {rec['write_error'][:40]}", red)
+        elif rec["active"]:
+            self._sign(self.lbl_data_rec, f"\u25cf DATA REC {clock(rec['elapsed_s'])} {fl.size_text(rec['bytes_written'])}", green)
+        elif s1.get("link_ok") or s2.get("link_ok"):
+            self._sign(self.lbl_data_rec, "DATA NOT SAVED", red)
+        else:
+            self._sign(self.lbl_data_rec, "DATA: NO DRONE", grey)
+
+        for x, r in self.fly_page.recorders.items():
+            st = r.status()
+            if not st["enabled"]:
+                sign = (f"VIDEO {x} OFF", grey)
+            elif st["saving"]:
+                sign = (f"\u25cf VIDEO REC {x} {clock(st['elapsed_s'])} {fl.size_text(st['bytes'])}"
+                        + ("" if st["picture"] else " (NO PICTURE)"), green if st["picture"] else red)
+            elif st["wanted"]:
+                sign = (f"VIDEO {x} NOT SAVED: {st['why']}", red)
+            elif not st["picture"]:
+                sign = (f"VIDEO {x} NO PICTURE", red)
+            else:
+                sign = (f"VIDEO {x} not recording", grey)
+            self._sign(self.lbl_video_rec[x], *sign)
+
+        free_b, free_txt = fl.free_disk_space_text(rec["dir"])
+        self._sign(self.lbl_free, f"FREE {free_txt}", red if free_b < 2 * 1024 ** 3 else grey)
 
     def armed_drones(self) -> list:
         """Drones that were ARMED in the last heartbeat we got, also if the link is lost now."""

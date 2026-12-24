@@ -65,6 +65,7 @@ class FakeCopter:
         self.params.update(params or {})
         if simulator:
             self.params.update({"SIM_SPEEDUP": 1.0, "SIM_BATT_VOLTAGE": 12.6})
+        self.sats2 = None                # None = no second GPS fitted
         self.volts, self.pct, self.cells = volts, pct, cells
         self.climb_ms, self.hb_hz, self.fix, self.sats = climb_ms, hb_hz, fix, sats
         self.lat, self.lon = LAT0 + (0.0 if sysid == 1 else 4e-5), LON0
@@ -159,6 +160,8 @@ class FakeCopter:
             self._send(mv.attitude_encode(self._ms(), 0, 0, 0, 0, 0, 0))
         if self._due(24, now):
             self._send(mv.gps_raw_int_encode(0, self.fix, la, lo, 584000, 80, 100, 0, 0, self.sats))
+        if self.sats2 is not None and self._due(124, now):
+            self._send(mv.gps2_raw_encode(0, self.fix, la, lo, 584000, 80, 100, 0, 0, self.sats2, 0, 0))
         if self._due(1, now):
             self._send(mv.sys_status_encode(GOOD_BITS, self.bits_enabled, self.bits_health, 100,
                                             int(self.volts * 1000), 50, self.pct, 0, 0, 0, 0, 0, 0))
