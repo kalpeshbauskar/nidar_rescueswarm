@@ -41,7 +41,11 @@ PARAM_NAMES = (
     "RALLY_LIMIT_KM",
 )
 EXPECTED_RTL_LOIT_MS = {1: 5000.0, 2: 60000.0}
+EXPECTED_RTL_ALT_CM = {1: 1500.0, 2: 2000.0}
+D2_RALLY_ALT_M = 20.0             # matches D2 RTL_ALT=2000 (proven in SITL: 30m rally pulls low D2 to 30m!)
+MIN_OBSTACLE_CLEAR_M = 5.0
 MIN_RALLY_PAD_DIST_M = 20.0
+MIN_RALLY_D1_PATH_DIST_M = 20.0   # Decision 4: >= 20 m sideways from D1's straight lines home
 MIN_RALLY_FENCE_DIST_M = 5.0
 PAD_WAIT_DEFAULT_S = {1: 120, 2: 120}
 PROX_HORIZ_M = 15.0
@@ -1353,6 +1357,8 @@ class DroneCheckState:
             self.rally_dist_m = None
             self.rally_clear_confirmed = False
             self.rally_point = None
+            self.rally_path_dist_m = None
+            self.highest_obstacle_m = None   # Decision 3: must be filled in on PLAN page
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1380,6 +1386,8 @@ class DroneCheckState:
                 "rally_dist_m": self.rally_dist_m,
                 "rally_clear_confirmed": self.rally_clear_confirmed,
                 "rally_point": self.rally_point,
+                "rally_path_dist_m": self.rally_path_dist_m,
+                "highest_obstacle_m": self.highest_obstacle_m,
             }
 
 
@@ -1454,17 +1462,27 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
 
     ra = params.get("RTL_ALT")
     ra_peer = peer_snap["params"].get("RTL_ALT") if peer_snap else None
+    did = snap["drone_id"]
+    want_ra = EXPECTED_RTL_ALT_CM.get(did)
+    obs_m = snap.get("highest_obstacle_m")
     if ra is None:
         out.append(("rtl_alt", "RTL_ALT", "GREY", "no data"))
     elif ra <= 0:
         out.append(("rtl_alt", "RTL_ALT", "RED", f"{ra:.0f} cm (must be > 0)"))
-    elif ra_peer is None:
-        out.append(("rtl_alt", "RTL_ALT", "GREY", f"{ra / 100:.0f} m (waiting for peer)"))
-    elif int(round(ra)) == int(round(ra_peer)):
+    elif want_ra is not None and abs(ra - want_ra) > 50.0:
+        out.append(("rtl_alt", "RTL_ALT", "RED",
+                    f"{ra / 100:.0f} m (need {want_ra / 100:.0f} m)"))
+    elif ra_peer is not None and int(round(ra)) == int(round(ra_peer)):
         out.append(("rtl_alt", "RTL_ALT", "RED", f"{ra / 100:.0f} m (SAME as peer!)"))
+    elif obs_m is None:
+        out.append(("rtl_alt", "RTL_ALT", "RED",
+                    f"{ra / 100:.0f} m (enter Highest obstacle on PLAN)"))
+    elif ra / 100.0 < obs_m + MIN_OBSTACLE_CLEAR_M:
+        out.append(("rtl_alt", "RTL_ALT", "RED",
+                    f"{ra / 100:.0f} m < obs {obs_m:.1f}+5m — layer design CANNOT be used"))
     else:
         out.append(("rtl_alt", "RTL_ALT", "GREEN",
-                    f"{ra / 100:.0f} m (diff {abs(ra - ra_peer) / 100.0:.0f} m from peer)"))
+                    f"{ra / 100:.0f} m (obs {obs_m:.1f} m, +{ra / 100.0 - obs_m:.1f} m clear)"))
 
     po = snap["plan_ok"]
     if po is None:
@@ -1533,12 +1551,26 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
 
 
 # ---------------------------------------------------------------------------
-# D2 ABORT Rally Point Helpers (Stage 1)
+# D2 ABORT Rally Point Helpers (Stage 1 Round 2, Decision 4)
 # ---------------------------------------------------------------------------
+def _min_dist_to_d1_corridor(rp_ne, h1_ne, d1_pts_ne):
+    """Smallest sideways distance from rp_ne to every straight line between
+    D1's possible positions (waypoints / sample grid) and D1's pad."""
+    if not d1_pts_ne:
+        return math.dist(rp_ne, h1_ne)
+    return min(nc.seg_dist(rp_ne, q, h1_ne) for q in d1_pts_ne)
+
+
 def validate_d2_rally_point(rally_ll, boundary, home1, home2, nfz_list=None,
                             margin_m: float = MIN_RALLY_FENCE_DIST_M,
-                            rally_limit_km=None):
-    """Validate D2's ABORT rally point: >=20 m from both pads, >=5 m inside fence, outside NFZs."""
+                            rally_limit_km=None, d1_waypoints=None):
+    """Validate D2's ABORT rally point:
+      - inside boundary, >= max(5 m, margin) inside fence
+      - >= 20 m from both pads
+      - outside all no-fly zones (+ margin)
+      - >= 20 m sideways from every straight line between D1's positions and D1's pad
+      - within RALLY_LIMIT_KM
+    """
     if not rally_ll or not boundary or not home1 or not home2:
         return False, "Missing rally point, boundary, or pad coordinates", None, None
     fr = nc.LocalFrame(*home1)
@@ -1561,27 +1593,76 @@ def validate_d2_rally_point(rally_ll, boundary, home1, home2, nfz_list=None,
         nf_ne = [fr.ne(*p) for p in nf]
         if len(nf_ne) >= 3 and (nc.inside(rp, nf_ne) or nc.edge_dist(rp, nf_ne) < NFZ_MARGIN_M):
             return False, f"Rally point inside/too close to no-fly zone #{idx + 1}", d_pad, d_fence
+    if d1_waypoints:
+        # Sample along D1 route segments too so every possible D1 position is covered
+        d1_pts = []
+        wps_ne = [fr.ne(*p) for p in d1_waypoints]
+        d1_pts.extend(wps_ne)
+        for a, b in zip(wps_ne, wps_ne[1:]):
+            L = math.dist(a, b)
+            steps = max(1, int(L // 15.0))
+            for k in range(1, steps):
+                u = k / steps
+                d1_pts.append((a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])))
+        d_corr = _min_dist_to_d1_corridor(rp, h1, d1_pts)
+        if d_corr < MIN_RALLY_D1_PATH_DIST_M:
+            return False, f"Too close to D1's way home ({d_corr:.1f} m < {MIN_RALLY_D1_PATH_DIST_M:.0f} m)", d_pad, d_fence
     if rally_limit_km is not None and d2 > rally_limit_km * 1000.0 - 5.0:
         return False, f"Rally point exceeds RALLY_LIMIT_KM ({d2:.0f} m vs {rally_limit_km * 1000:.0f} m)", d_pad, d_fence
     return True, f"OK ({d_pad:.1f} m from pads, {d_fence:.1f} m from fence)", d_pad, d_fence
 
 
-def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float = 30.0,
-                           margin_m: float = MIN_RALLY_FENCE_DIST_M):
-    """Suggest a valid clear rally point for D2 near the pads (>= 20 m away, >= 5 m inside fence)."""
+def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float = D2_RALLY_ALT_M,
+                           margin_m: float = MIN_RALLY_FENCE_DIST_M,
+                           d1_waypoints=None, d2_waypoints=None):
+    """Suggest a valid clear rally point for D2:
+      - >= 20 m from both pads & >= 20 m sideways from every D1 straight line home
+      - >= max(5 m, margin) inside fence & outside NFZs
+      - prefers D2's side of the field (closest to D2 centroid while near H2)
+    Returns (lat, lon, D2_RALLY_ALT_M) or None if no spot fits.
+    """
     if not boundary or not home1 or not home2:
         return None
     fr = nc.LocalFrame(*home1)
+    h1 = fr.ne(*home1)
     h2 = fr.ne(*home2)
-    # Try rings from 26 m to 60 m east/south/north/west first
-    for radius in (26.0, 32.0, 40.0, 50.0, 65.0, 80.0):
-        for deg in (90, 0, 180, 270, 45, 135, 225, 315, 30, 60, 120, 150, 210, 240, 300, 330):
-            ang = math.radians(deg)
-            cand_ll = fr.ll(h2[0] + math.cos(ang) * radius, h2[1] + math.sin(ang) * radius)
-            ok, _, _, _ = validate_d2_rally_point(cand_ll, boundary, home1, home2, nfz_list, margin_m)
+    b_ne = [fr.ne(*p) for p in boundary]
+    min_n, max_n = min(p[0] for p in b_ne), max(p[0] for p in b_ne)
+    min_e, max_e = min(p[1] for p in b_ne), max(p[1] for p in b_ne)
+    d2_ctr = None
+    if d2_waypoints:
+        d2_ne = [fr.ne(*p) for p in d2_waypoints]
+        d2_ctr = (sum(p[0] for p in d2_ne) / len(d2_ne), sum(p[1] for p in d2_ne) / len(d2_ne))
+    d1_ctr = None
+    if d1_waypoints:
+        d1_ne = [fr.ne(*p) for p in d1_waypoints]
+        d1_ctr = (sum(p[0] for p in d1_ne) / len(d1_ne), sum(p[1] for p in d1_ne) / len(d1_ne))
+
+    best = None
+    best_score = float("inf")
+    step = 8.0
+    n = min_n + margin_m
+    while n <= max_n - margin_m:
+        e = min_e + margin_m
+        while e <= max_e - margin_m:
+            cand_ll = fr.ll(n, e)
+            ok, _, _, _ = validate_d2_rally_point(
+                cand_ll, boundary, home1, home2, nfz_list, margin_m, d1_waypoints=d1_waypoints
+            )
             if ok:
-                return (cand_ll[0], cand_ll[1], float(alt_m))
-    return None
+                d_h2 = math.dist((n, e), h2)
+                # Prefer D2's side of the field AND reasonably close to H2
+                side_pen = 0.0
+                if d2_ctr and d1_ctr:
+                    if math.dist((n, e), d2_ctr) > math.dist((n, e), d1_ctr):
+                        side_pen = 1000.0
+                score = side_pen + d_h2
+                if score < best_score:
+                    best_score = score
+                    best = (cand_ll[0], cand_ll[1], float(alt_m))
+            e += step
+        n += step
+    return best
 
 
 def simulate_abort_separation(start1_ll_alt, start2_ll_alt, home1_ll, d2_rally_ll,

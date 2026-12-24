@@ -404,16 +404,28 @@ class PlanPage(QWidget):
         self.spin_overlap = self._make_spin(*logic.LIMITS["overlap"], 20.0, " %", 5.0)
         self.spin_hfov = self._make_spin(*logic.LIMITS["hfov"], 53.0, " deg", 1.0)
         self.spin_margin = self._make_spin(logic.MIN_FENCE_DIST_NO_RTK, logic.LIMITS["margin"][1], 5.0, " m", 0.5)
+        self.ed_obstacle = QLineEdit()
+        self.ed_obstacle.setPlaceholderText("required (m)")
+        self.ed_obstacle.setStyleSheet(
+            "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 2px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
+        )
+        self.ed_obstacle.textChanged.connect(self._on_obstacle_changed)
         for row, (label, widget) in enumerate([
             ("D1 height:", self.spin_alt1), ("D2 height:", self.spin_alt2),
             ("Speed:", self.spin_speed), ("Overlap:", self.spin_overlap),
             ("Camera HFOV:", self.spin_hfov), ("Distance from fence:", self.spin_margin),
+            ("Highest obstacle (m):", self.ed_obstacle),
         ]):
             kl = QLabel(label)
             kl.setStyleSheet("color: #cbd5e1; font-size: 10px;")
             g3.addWidget(kl, row, 0)
             g3.addWidget(widget, row, 1)
         l3.addLayout(g3)
+        self.lbl_obs_warn = QLabel("Enter highest obstacle (m) — RTL_ALT 15 m / 20 m need >= 5 m clearance.")
+        self.lbl_obs_warn.setWordWrap(True)
+        self.lbl_obs_warn.setStyleSheet("color: #fbbf24; font-size: 9px;")
+        l3.addWidget(self.lbl_obs_warn)
         self.chk_rtk = QCheckBox("RTK FIXED on both drones (allows 3 m from fence)")
         self.chk_rtk.setStyleSheet("color: #94a3b8; font-size: 9px;")
         self.chk_rtk.toggled.connect(self._on_rtk_toggled)
@@ -534,8 +546,37 @@ class PlanPage(QWidget):
                 self.hub.check_states[2].rally_clear_confirmed = bool(checked)
         self._update_upload_buttons()
 
+    def _on_obstacle_changed(self, text: str):
+        raw = text.strip()
+        val = None
+        if raw:
+            try:
+                v = float(raw)
+                if v >= 0:
+                    val = v
+            except ValueError:
+                val = None
+        if val is None:
+            self.lbl_obs_warn.setText("Enter highest obstacle (m) — CHECK stays RED until entered.")
+            self.lbl_obs_warn.setStyleSheet("color: #f87171; font-size: 9px; font-weight: bold;")
+        elif val + logic.MIN_OBSTACLE_CLEAR_M > logic.EXPECTED_RTL_ALT_CM[1] / 100.0:
+            self.lbl_obs_warn.setText(
+                f"WARNING: Obstacle {val:.1f} m + 5 m > D1 RTL_ALT 15 m — this layer design CANNOT be used!"
+            )
+            self.lbl_obs_warn.setStyleSheet("color: #f87171; font-size: 9px; font-weight: bold;")
+        else:
+            self.lbl_obs_warn.setText(
+                f"OK: {val:.1f} m obstacle (D1 RTL 15 m clears +{15 - val:.1f} m; D2 RTL 20 m clears +{20 - val:.1f} m)."
+            )
+            self.lbl_obs_warn.setStyleSheet("color: #34d399; font-size: 9px; font-weight: bold;")
+        if self.hub is not None:
+            for did in (1, 2):
+                with self.hub.check_states[did].lock:
+                    self.hub.check_states[did].highest_obstacle_m = val
+
     def set_d2_rally_point(self, lat: float, lon: float, alt_m: float = None) -> bool:
-        alt = float(alt_m if alt_m is not None else self.spin_alt2.value())
+        # Decision 3: D2 rally height MUST match RTL_ALT=2000 (20 m), NOT 30 m!
+        alt = float(alt_m if alt_m is not None else logic.D2_RALLY_ALT_M)
         self.d2_rally = (lat, lon, alt)
         if not self.area or not self.home1 or not self.home2:
             self.rally_ok = False
@@ -544,15 +585,17 @@ class PlanPage(QWidget):
             self.map_widget.rally_ok = False
             self.map_widget.update()
             return False
+        d1_wps = self.infos.get(1, {}).get("waypoints") if self.infos else None
         ok, msg, d_pad, _ = logic.validate_d2_rally_point(
             (lat, lon), self.area["boundary"], self.home1, self.home2,
             self.nfz_list, max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
+            d1_waypoints=d1_wps,
         )
         self.rally_ok = ok
         self.map_widget.d2_rally = self.d2_rally
         self.map_widget.rally_ok = ok
         self.map_widget.update()
-        self.lbl_rally.setText(f"R2 ({lat:.5f}, {lon:.5f}): {msg}")
+        self.lbl_rally.setText(f"R2 ({lat:.5f}, {lon:.5f}, {alt:.0f} m): {msg}")
         self.lbl_rally.setStyleSheet(
             f"color: {'#e879f9' if ok else '#f87171'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
         )
@@ -724,18 +767,32 @@ class PlanPage(QWidget):
         self.infos = res["infos"]
         self.any_bad = res["blocked"]
 
-        # Suggest a valid D2 ABORT rally point if none picked or current is invalid
+        # Suggest a valid D2 ABORT rally point (>= 20 m from D1's way home, at 20 m alt)
+        d1_wps = self.infos.get(1, {}).get("waypoints")
+        d2_wps = self.infos.get(2, {}).get("waypoints")
         if self.d2_rally is None or not self.rally_ok:
             sug = logic.suggest_d2_rally_point(
                 self.area["boundary"], self.home1, self.home2,
-                self.nfz_list, alt_m=self.spin_alt2.value(),
+                self.nfz_list, alt_m=logic.D2_RALLY_ALT_M,
                 margin_m=max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
+                d1_waypoints=d1_wps, d2_waypoints=d2_wps,
             )
             if sug is not None:
                 self.set_d2_rally_point(*sug)
                 self.chk_rally_clear.setChecked(False)
+            else:
+                self.d2_rally = None
+                self.rally_ok = False
+                self.map_widget.d2_rally = None
+                self.map_widget.rally_ok = False
+                self.lbl_rally.setText(
+                    "NO VALID D2 RALLY SPOT: none is >= 20 m from D1's way home & >= 5 m inside fence!"
+                )
+                self.lbl_rally.setStyleSheet(
+                    "color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
+                )
         else:
-            self.set_d2_rally_point(self.d2_rally[0], self.d2_rally[1], self.spin_alt2.value())
+            self.set_d2_rally_point(self.d2_rally[0], self.d2_rally[1], logic.D2_RALLY_ALT_M)
 
         self.map_widget.infos = self.infos
         self.map_widget.div_lines = res["div_lines_ll"]

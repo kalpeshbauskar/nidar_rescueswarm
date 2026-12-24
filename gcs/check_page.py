@@ -175,7 +175,7 @@ class CheckPage(QWidget):
         root.addWidget(bar)
 
         # Planned reference note
-        self.lbl_plan_ref = QLabel("Planned reference: D1 25 m | D2 30 m | Speed 5.0 m/s  (grey = no data)")
+        self.lbl_plan_ref = QLabel("Planned reference: D1 25 m (RTL 15 m) | D2 30 m (RTL 20 m) | Speed 5.0 m/s  (grey = no data)")
         self.lbl_plan_ref.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
         root.addWidget(self.lbl_plan_ref)
 
@@ -222,7 +222,7 @@ class CheckPage(QWidget):
         self.expected_alt = {1: float(alt1), 2: float(alt2)}
         self.expected_speed = float(speed_mps)
         self.lbl_plan_ref.setText(
-            f"Planned reference: D1 {alt1:.0f} m | D2 {alt2:.0f} m | Speed {speed_mps:.1f} m/s  (grey = no data)"
+            f"Planned reference: D1 {alt1:.0f} m (RTL 15 m) | D2 {alt2:.0f} m (RTL 20 m) | Speed {speed_mps:.1f} m/s  (grey = no data)"
         )
         self.refresh_ui()
 

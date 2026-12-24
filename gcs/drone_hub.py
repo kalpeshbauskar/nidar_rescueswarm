@@ -24,6 +24,9 @@ from gcs import logic
 CMD_SHARED_ASSIGN = 31010   # MAV_CMD_USER_1 (Stage 2)
 CMD_RELEASE_SURV = 31011    # MAV_CMD_USER_2 (Stage 2)
 CMD_PAD_CLEAR = 31012       # MAV_CMD_USER_3 (normal landing clearance)
+MAV_CMD_NAV_LAND = 21       # Decision 2: ABORT when D2 <= 15 m & <= 10 m from pad
+ABORT_D2_LOW_ALT_M = 15.0
+ABORT_D2_NEAR_PAD_M = 10.0
 GCS_SYSID = 254
 
 
@@ -549,24 +552,14 @@ class SharedDroneHub:
         self._grant_pending_pad()
 
     def _d1_safe_for_d2_pad(self) -> bool:
-        """Fix 2: D2 may ONLY get the pad if D1 is DISARMED, or has a fresh link
-        and is in AUTO in SEARCH, DELIVER, or PAD_WAIT (NOT RTL/LANDING/STOPPED)."""
+        """Decision 1: D1 ALWAYS LANDS FIRST.
+        D2 gets PAD_CLEAR ONLY after D1 is DISARMED, never while D1 is in the air."""
         d1 = self.drones[1]
-        now = time.monotonic()
         with d1.lock:
-            if d1.armed is False:
-                return True
-            if d1.armed is None:
-                return False
-            link_ok = d1.is_link_ok(now)
-            return bool(
-                link_ok
-                and d1.mode == "AUTO"
-                and d1.raw_state in ("SEARCH", "DELIVER", "PAD_WAIT")
-            )
+            return d1.armed is False
 
     def _d2_safe_for_d1_pad(self) -> bool:
-        """Mirror safety check before clearing D1 to land on the pad."""
+        """D1 may land when D2 is disarmed, or safely holding/flying away."""
         d2 = self.drones[2]
         now = time.monotonic()
         with d2.lock:
@@ -574,13 +567,11 @@ class SharedDroneHub:
                 return True
             if d2.armed is None:
                 return False
-            link_ok = d2.is_link_ok(now)
-            if not link_ok:
+            if not d2.is_link_ok(now):
                 return False
-            # If D2 is in AUTO (SEARCH/DELIVER/PAD_WAIT), or RTL (goes to rally point >=20m away)
             return bool(
                 (d2.mode == "AUTO" and d2.raw_state in ("SEARCH", "DELIVER", "PAD_WAIT"))
-                or (d2.mode == "RTL" and (d2.rel_alt_m or 0.0) >= 20.0)
+                or (d2.mode == "RTL" and (d2.rel_alt_m or 0.0) >= 18.0)
             )
 
     def _grant_pending_pad(self):
@@ -588,33 +579,27 @@ class SharedDroneHub:
             self._pad_timer_pending = False
             if self.pad_owner is not None or not self._pad_waiters:
                 return
-            eligible = []
-            for d in self._pad_waiters:
-                if d == 2 and not self._d1_safe_for_d2_pad():
-                    continue
-                if d == 1 and not self._d2_safe_for_d1_pad():
-                    continue
-                eligible.append(d)
-            if not eligible:
-                # Re-check periodically while waiting drone holds safely
+            # Decision 1: D1 ALWAYS goes first; D2 ONLY after D1 is DISARMED.
+            chosen = None
+            if 1 in self._pad_waiters and self._d2_safe_for_d1_pad():
+                chosen = 1
+            elif 2 in self._pad_waiters and self._d1_safe_for_d2_pad():
+                chosen = 2
+            if chosen is None:
                 if not getattr(self, "_pad_timer_pending", False):
                     self._pad_timer_pending = True
                     t = threading.Timer(0.5, self._grant_pending_pad)
                     t.daemon = True
                     t.start()
                 return
-            # Lowest battery goes first among eligible waiters (unknown = 100%)
-            def batt_key(d):
-                bp = self.drones[d].battery_pct
-                return (bp if bp is not None else 100, d)
-            chosen = min(eligible, key=batt_key)
             if chosen in self._pad_clear_inflight:
                 return
             self.pad_owner = chosen
             self._pad_waiters.discard(chosen)
             self._pad_clear_inflight.add(chosen)
-        self.event_cb("PAD", f"Granting pad landing clearance to D{chosen}")
-        self.logger.log_command("PAD_CLEAR", chosen, "GRANTED", "peer safe; lowest battery waiting")
+        reason = "D1 always lands first" if chosen == 1 else "D1 is disarmed"
+        self.event_cb("PAD", f"Granting pad landing clearance to D{chosen} ({reason})")
+        self.logger.log_command("PAD_CLEAR", chosen, "GRANTED", reason)
         threading.Thread(target=self._send_pad_clear_worker, args=(chosen,),
                          daemon=True, name=f"PadClearD{chosen}").start()
 
@@ -843,10 +828,46 @@ class SharedDroneHub:
             threading.Thread(target=self._abort_drone_worker, args=(did,), daemon=True,
                              name=f"AbortD{did}").start()
 
+    def _d2_low_near_pad(self) -> bool:
+        """Decision 2: True if D2 is armed, <= 15 m alt, and within 10 m of its pad."""
+        d2 = self.drones[2]
+        with d2.lock:
+            if not d2.armed or not d2.is_link_ok():
+                return False
+            if d2.rel_alt_m is None or d2.rel_alt_m > ABORT_D2_LOW_ALT_M:
+                return False
+            if None in (d2.lat, d2.lon, d2.home_lat, d2.home_lon):
+                return False
+            return cc.geo_dist_m((d2.lat, d2.lon), (d2.home_lat, d2.home_lon)) <= ABORT_D2_NEAR_PAD_M
+
     def _abort_drone_worker(self, did: int):
         drone = self.drones[did]
         accepted = False
         try:
+            # Decision 2: When D2 is <= 15 m and <= 10 m from its pad, send LAND FIRST!
+            # If LAND is not accepted, immediately fall back to RTL with retries.
+            if did == 2 and self._d2_low_near_pad():
+                self.clear_acks(did, MAV_CMD_NAV_LAND)
+                with drone.lock:
+                    drone.abort_status = "SENDING LAND"
+                    drone.abort_detail = "D2 low near pad"
+                self.send_command_long(did, MAV_CMD_NAV_LAND)
+                self.logger.log_command("ABORT_LAND", did, "SENT", "D2 <=15m & <=10m from pad")
+                res = self.wait_ack(did, MAV_CMD_NAV_LAND, cc.ABORT_RETRY_INTERVAL_S)
+                with drone.lock:
+                    in_land = (drone.mode == "LAND")
+                if res == 0 or in_land:
+                    detail = "LAND ACK ACCEPTED" if res == 0 else "MODE LAND"
+                    with drone.lock:
+                        drone.abort_status = "ACCEPTED"
+                        drone.abort_detail = detail
+                    self.event_cb("D2 ABORT", f"LAND ACCEPTED (staying down near pad)")
+                    self.logger.log_command("ABORT_LAND", did, "ACCEPTED", detail)
+                    return
+                reason = cc.MAV_RESULT_NAMES.get(res, "NO ACK") if isinstance(res, int) else "NO ACK"
+                self.event_cb("D2 ABORT", f"LAND not accepted ({reason}) — falling back to RTL")
+                self.logger.log_command("ABORT_LAND", did, "NOT_ACCEPTED", f"{reason}; fallback RTL")
+
             for attempt in range(1, cc.ABORT_MAX_RETRIES + 1):
                 if not self.running:
                     break
