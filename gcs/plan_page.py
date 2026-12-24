@@ -1,9 +1,11 @@
 """PLAN page for NIDAR GCS: Load Area, 2 Launch Points (3 m apart), No-Fly Zones,
 5-degree Angle + Split Optimizer, Onboard Spacing & 1m mine() Grid Check, Upload."""
+import math
 import os
 import threading
+import time
 
-from PyQt5.QtCore import QPointF, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -16,6 +18,7 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QVBoxLayout,
@@ -46,6 +49,7 @@ class PlanMapWidget(QWidget):
         self.nfz_draft = []
         self.gap_pts = []
         self.overlap_pts = []
+        self.live_drones = {}
         self._transform = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumSize(460, 400)
@@ -93,6 +97,9 @@ class PlanMapWidget(QWidget):
         for nf in self.nfz_list:
             pts.extend(nf)
         pts.extend(self.nfz_draft)
+        for ld in self.live_drones.values():
+            if ld and len(ld) >= 2 and (abs(ld[0]) > 0.001 or abs(ld[1]) > 0.001):
+                pts.append((ld[0], ld[1]))
 
         if not pts:
             self._transform = None
@@ -215,6 +222,23 @@ class PlanMapWidget(QWidget):
             p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
             p.drawText(int(wp_px.x() + 8), int(wp_px.y() + 4), f"W{did}")
 
+        # 6d. Live drone GPS markers (D1, D2)
+        for did, ld in (self.live_drones or {}).items():
+            if not ld or (abs(ld[0]) < 0.001 and abs(ld[1]) < 0.001):
+                continue
+            dp = to_px(ld[0], ld[1])
+            dc = QColor("#38bdf8") if did == 1 else QColor("#34d399")
+            p.setBrush(QBrush(dc))
+            p.setPen(QPen(QColor("#ffffff"), 1.5))
+            p.drawPolygon(QPolygonF([
+                QPointF(dp.x(), dp.y() - 6),
+                QPointF(dp.x() + 5, dp.y() + 5),
+                QPointF(dp.x() - 5, dp.y() + 5),
+            ]))
+            p.setPen(dc)
+            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.drawText(int(dp.x() + 7), int(dp.y() - 3), f"D{did}")
+
         # 7. Scale bar, North arrow, Legend
         raw_m = 90.0 / max(scale, 1e-6)
         nice_m = next((c for c in (10, 20, 25, 50, 100, 200, 500, 1000) if c >= raw_m * 0.6), 1000)
@@ -255,6 +279,7 @@ class PlanPage(QWidget):
     plans_updated = pyqtSignal(dict, dict, object)
     area_loaded = pyqtSignal(str)
     routes_done = pyqtSignal(object, str)            # result_dict or None, err_msg
+    gps_done = pyqtSignal(dict, str)
     upload_progress = pyqtSignal(int, int, str)
     upload_done = pyqtSignal(int, bool, str)
 
@@ -279,15 +304,21 @@ class PlanPage(QWidget):
         self.infos = {}
         self.any_bad = False
         self.last_result = None
+        self.planned_homes = {}
         self._making = False
+        self._sampling_gps = False
         self._locked = False
         self._uploading = {1: False, 2: False}
 
         self.routes_done.connect(self._on_routes_done)
+        self.gps_done.connect(self._on_gps_done)
         self.upload_progress.connect(self._on_upload_progress)
         self.upload_done.connect(self._on_upload_done)
 
         self._build_ui(port1, port2)
+        self.live_timer = QTimer(self)
+        self.live_timer.timeout.connect(self._poll_live_drones)
+        self.live_timer.start(500)
 
     def _card(self, title: str):
         box = QFrame()
@@ -342,8 +373,37 @@ class PlanPage(QWidget):
         l1.addWidget(self.lbl_area)
         r_lay.addWidget(c1)
 
-        # 2. Launch points (3 m apart) & No-Fly Zones
-        c2, l2 = self._card("2. LAUNCH (D1 + D2 3 m EAST) & NO-FLY ZONES")
+        # 2. Launch points (USE DRONE GPS or manual backup) & No-Fly Zones
+        c2, l2 = self._card("2. LAUNCH (USE DRONE GPS / MANUAL) & NO-FLY ZONES")
+        gps_row = QHBoxLayout()
+        self.btn_use_gps = QPushButton("USE DRONE GPS (10s AVG)")
+        self.btn_use_gps.setStyleSheet(
+            "QPushButton { background-color: #059669; color: #ffffff; border-radius: 4px; "
+            "padding: 4px 10px; font-weight: bold; font-size: 10px; }"
+            "QPushButton:disabled { background-color: #1e293b; color: #64748b; }"
+        )
+        self.btn_use_gps.clicked.connect(lambda: self.start_use_drone_gps())
+        gps_row.addWidget(self.btn_use_gps)
+        self.lbl_gps_status = QLabel("GPS: idle (click to average 10 s)")
+        self.lbl_gps_status.setWordWrap(True)
+        self.lbl_gps_status.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        gps_row.addWidget(self.lbl_gps_status, stretch=1)
+        l2.addLayout(gps_row)
+
+        self.lbl_live_sep = QLabel("Live drones: --")
+        self.lbl_live_sep.setWordWrap(True)
+        self.lbl_live_sep.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        l2.addWidget(self.lbl_live_sep)
+
+        self.lbl_drift = QLabel("")
+        self.lbl_drift.setVisible(False)
+        self.lbl_drift.setWordWrap(True)
+        self.lbl_drift.setStyleSheet(
+            "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
+            "border-radius: 4px; padding: 3px 6px; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
+        )
+        l2.addWidget(self.lbl_drift)
+
         h_home = QHBoxLayout()
         self.ed_lat = QLineEdit()
         self.ed_lat.setPlaceholderText("D1 Latitude")
@@ -497,7 +557,12 @@ class PlanPage(QWidget):
 
         r_lay.addWidget(c5)
         r_lay.addStretch(1)
-        split.addWidget(right)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        right_scroll.setWidget(right)
+        split.addWidget(right_scroll)
         split.setStretchFactor(0, 58)
         split.setStretchFactor(1, 42)
         root.addWidget(split)
@@ -694,10 +759,15 @@ class PlanPage(QWidget):
         self.set_launch_point(lat, lon)
 
     def set_launch_point(self, lat: float, lon: float) -> bool:
+        h2 = logic.second_launch_point((lat, lon), logic.LAUNCH_SEP_M, 90.0)
+        return self.set_launch_points_measured((lat, lon), h2, measured=False)
+
+    def set_launch_points_measured(self, home1: tuple, home2: tuple = None, measured: bool = True) -> bool:
+        lat, lon = float(home1[0]), float(home1[1])
         self.ed_lat.setText(f"{lat:.6f}")
         self.ed_lon.setText(f"{lon:.6f}")
         self.home1 = (lat, lon)
-        self.home2 = logic.second_launch_point(self.home1, logic.LAUNCH_SEP_M, 90.0)
+        self.home2 = tuple(home2) if home2 is not None else logic.second_launch_point(self.home1, logic.LAUNCH_SEP_M, 90.0)
         self.map_widget.home1 = self.home1
         self.map_widget.home2 = self.home2
         if not self.area:
@@ -710,10 +780,11 @@ class PlanPage(QWidget):
         ok2, d2 = logic.check_launch_point(self.area["boundary"], self.home2[0], self.home2[1], self.nfz_list)
         self.home_ok = ok1 and ok2
         self.map_widget.home_ok = self.home_ok
+        fr_h = nc.LocalFrame(*self.home1)
+        sep_m = math.hypot(*fr_h.ne(*self.home2))
         if self.home_ok:
-            self.lbl_home.setText(
-                f"OK (3 m apart): D1 {d1:.1f} m in | D2 {d2:.1f} m in"
-            )
+            tag = f"GPS {sep_m:.1f} m apart" if measured else f"{sep_m:.1f} m apart"
+            self.lbl_home.setText(f"OK ({tag}): D1 {d1:.1f} m in | D2 {d2:.1f} m in")
             self.lbl_home.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
         else:
             who = "D1 & D2" if (not ok1 and not ok2) else ("D1" if not ok1 else "D2")
@@ -724,6 +795,126 @@ class PlanPage(QWidget):
             self._update_upload_buttons()
         self.map_widget.update()
         return self.home_ok
+
+    def start_use_drone_gps(self, sample_s: float = logic.GPS_AVG_SECONDS):
+        if self._locked or self._sampling_gps or self.hub is None:
+            if self.hub is None:
+                self.lbl_gps_status.setText("NO GPS FIX - go outside (no drone link)")
+            return
+        self._sampling_gps = True
+        self.btn_use_gps.setEnabled(False)
+        self.lbl_gps_status.setText(f"Sampling both drones' GPS for {sample_s:.0f} s...")
+        self.lbl_gps_status.setStyleSheet("color: #38bdf8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+
+        def worker():
+            samples = {1: [], 2: []}
+            reasons = {1: "NO GPS FIX - go outside", 2: "NO GPS FIX - go outside"}
+            deadline = time.monotonic() + max(0.2, float(sample_s))
+            while True:
+                for did in (1, 2):
+                    snap = self.hub.drones[did].snapshot()
+                    ok, msg = logic.evaluate_gps_sample(snap)
+                    if ok:
+                        samples[did].append({
+                            "lat": snap["lat"], "lon": snap["lon"],
+                            "fix_num": logic.gps_fix_num_from_snap(snap) or 3,
+                            "sats": snap["satellites"],
+                        })
+                    else:
+                        reasons[did] = msg
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+            out = {}
+            msgs = []
+            for did in (1, 2):
+                if samples[did]:
+                    avg = logic.average_gps_samples(samples[did])
+                    out[did] = avg
+                    msgs.append(f"D{did}: {avg['fix_label']} {avg['sats']}sat spread={avg['spread_m']:.2f}m")
+                else:
+                    msgs.append(f"D{did}: {reasons[did]}")
+            self.gps_done.emit(out, " | ".join(msgs))
+
+        threading.Thread(target=worker, daemon=True, name="UseDroneGPS").start()
+
+    def _on_gps_done(self, avg_by_drone: dict, summary: str):
+        self._sampling_gps = False
+        self.btn_use_gps.setEnabled(not self._locked)
+        if not avg_by_drone:
+            self.lbl_gps_status.setText(f"NO GPS FIX - go outside ({summary})")
+            self.lbl_gps_status.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            return
+        h1 = (avg_by_drone[1]["lat"], avg_by_drone[1]["lon"]) if 1 in avg_by_drone else self.home1
+        h2 = (avg_by_drone[2]["lat"], avg_by_drone[2]["lon"]) if 2 in avg_by_drone else self.home2
+        if h1 is not None:
+            self.set_launch_points_measured(h1, h2, measured=(1 in avg_by_drone and 2 in avg_by_drone))
+        ok_all = (1 in avg_by_drone and 2 in avg_by_drone)
+        self.lbl_gps_status.setText(summary)
+        self.lbl_gps_status.setStyleSheet(
+            f"color: {'#34d399' if ok_all else '#fbbf24'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
+        )
+
+    def _poll_live_drones(self):
+        if self.hub is None:
+            return
+        for did in (1, 2):
+            p_cur = self.hub.ports.get(did, "")
+            if p_cur and self.ed_port[did].text() != p_cur:
+                self.ed_port[did].setText(p_cur)
+        live_map = {}
+        live_pos = {}
+        fixes = {}
+        for did in (1, 2):
+            s = self.hub.drones[did].snapshot()
+            lat, lon = s.get("lat"), s.get("lon")
+            if s.get("link_ok") and lat is not None and lon is not None and (abs(lat) > 0.001 or abs(lon) > 0.001):
+                fn = logic.gps_fix_num_from_snap(s) or 0
+                live_map[did] = (lat, lon, fn)
+                live_pos[did] = (lat, lon)
+                fixes[did] = fn
+        self.map_widget.live_drones = live_map
+        self.map_widget.update()
+
+        if 1 in live_pos and 2 in live_pos:
+            fr = nc.LocalFrame(*live_pos[1])
+            d_sep = (fr.ne(*live_pos[2])[0] ** 2 + fr.ne(*live_pos[2])[1] ** 2) ** 0.5
+            no_rtk = (fixes.get(1, 0) < 5 or fixes.get(2, 0) < 5)
+            warns = []
+            if d_sep < logic.LAUNCH_SEP_M:
+                warns.append(f"TOO CLOSE ({d_sep:.1f} m < 3 m)")
+            if self.area:
+                need_m = self.spin_margin.value()
+                for did in (1, 2):
+                    ok_in, fd = logic.check_launch_point(self.area["boundary"], live_pos[did][0], live_pos[did][1], self.nfz_list)
+                    if not ok_in:
+                        warns.append(f"D{did} OUTSIDE AREA")
+                    elif fd < need_m:
+                        warns.append(f"D{did} fence {fd:.1f} m < {need_m:.0f} m")
+            approx = " (approx, no RTK)" if no_rtk else " (RTK)"
+            txt = f"Live separation: {d_sep:.1f} m{approx}" + (" — WARN: " + ", ".join(warns) if warns else "")
+            self.lbl_live_sep.setText(txt)
+            self.lbl_live_sep.setStyleSheet(
+                f"color: {'#fbbf24' if warns else '#34d399'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
+            )
+        elif live_pos:
+            did = next(iter(live_pos))
+            self.lbl_live_sep.setText(f"Live: only D{did} has GPS position")
+            self.lbl_live_sep.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        else:
+            self.lbl_live_sep.setText("Live drones: no GPS positions")
+            self.lbl_live_sep.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+
+        # Check > 2 m launch drift after Make Routes
+        if self.planned_homes:
+            drifted, dmsg = logic.check_launch_drift(self.planned_homes, live_pos, logic.LAUNCH_DRIFT_MAX_M)
+            self.lbl_drift.setVisible(drifted)
+            if drifted:
+                self.lbl_drift.setText(f"{dmsg} — Make Routes & upload again!")
+            for did in (1, 2):
+                with self.hub.check_states[did].lock:
+                    self.hub.check_states[did].launch_moved_changed = drifted
+                    self.hub.check_states[did].launch_moved_msg = dmsg if drifted else None
 
     def _on_make_routes(self):
         if self._making:
@@ -782,6 +973,13 @@ class PlanPage(QWidget):
         self.plans = res["plans"]
         self.infos = res["infos"]
         self.any_bad = res["blocked"]
+        self.planned_homes = {1: self.home1, 2: self.home2}
+        self.lbl_drift.setVisible(False)
+        if self.hub is not None:
+            for did in (1, 2):
+                with self.hub.check_states[did].lock:
+                    self.hub.check_states[did].launch_moved_changed = False
+                    self.hub.check_states[did].launch_moved_msg = None
 
         # Suggest a valid D2 ABORT rally point (>= 20 m from D1's way home & whole D2 area->R2 >= 20 m from H1)
         d1_wps = self.infos.get(1, {}).get("waypoints")
@@ -875,7 +1073,7 @@ class PlanPage(QWidget):
         self._locked = bool(locked)
         self.lbl_lock.setVisible(self._locked)
         for w in (
-            self.btn_load, self.ed_lat, self.ed_lon, self.btn_set_home,
+            self.btn_load, self.btn_use_gps, self.ed_lat, self.ed_lon, self.btn_set_home,
             self.btn_draw_nfz, self.btn_finish_nfz, self.btn_clear_nfz,
             self.btn_pick_rally, self.chk_rally_clear,
             self.spin_alt1, self.spin_alt2, self.spin_speed,

@@ -30,6 +30,13 @@ LINK_TIMEOUT_S = 2.0
 MIN_SATS = 8
 MIN_BATTERY_PCT = 50
 SPEED_TOL_CMS = 5.0
+DEFAULT_BAUD = 115200
+BAUD_RATES = (9600, 57600, 115200, 230400, 460800, 921600)
+PORTS_CONFIG_PATH = os.path.expanduser("~/.nidar_gcs/ports.json")
+GPS_FRESH_S = 2.0
+GPS_MAX_SPEED_MPS = 0.5
+GPS_AVG_SECONDS = 10.0
+LAUNCH_DRIFT_MAX_M = 2.0
 PARAM_NAMES = (
     "FENCE_ENABLE",
     "FENCE_TYPE",
@@ -1491,6 +1498,10 @@ class DroneCheckState:
             self.pad_wait_point = None       # Round 3 Item 5: pre-planned (lat, lon)
             self.pad_wait_sent_ok = None     # None/True/False
             self.pad_wait_info = None
+            self.connected_requested = True  # False when slot intentionally disconnected
+            self.identity_error = None       # Duplicate sysid / unknown sysid / non-ArduCopter
+            self.launch_moved_changed = False
+            self.launch_moved_msg = None
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1529,6 +1540,10 @@ class DroneCheckState:
                 "pad_wait_point": self.pad_wait_point,
                 "pad_wait_sent_ok": self.pad_wait_sent_ok,
                 "pad_wait_info": self.pad_wait_info,
+                "connected_requested": self.connected_requested,
+                "identity_error": self.identity_error,
+                "launch_moved_changed": self.launch_moved_changed,
+                "launch_moved_msg": self.launch_moved_msg,
             }
 
 
@@ -1538,9 +1553,13 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
     age = snap["link_age_s"]
     params = snap["params"]
 
-    if age is None:
+    if snap.get("identity_error"):
+        out.append(("link", "Link", "RED", snap["identity_error"]))
+    elif age is None:
         if snap["wrong_sysid"] is not None:
             out.append(("link", "Link", "RED", f"wrong sysid {snap['wrong_sysid']}"))
+        elif not snap.get("connected_requested", True):
+            out.append(("link", "Link", "GREY", "NOT CONNECTED"))
         else:
             out.append(("link", "Link", "GREY", "no data"))
     elif age <= LINK_TIMEOUT_S:
@@ -1628,7 +1647,10 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
     po = snap["plan_ok"]
     p_cnt, p_alt, p_csum = snap.get("plan_wp_count"), snap.get("plan_alt_m"), snap.get("plan_csum")
     e_cnt, e_alt, e_csum = snap.get("expected_wp_count"), snap.get("expected_alt_m_plan"), snap.get("expected_csum")
-    if po is None:
+    if snap.get("launch_moved_changed"):
+        out.append(("plan_ok", "Plan OK", "RED",
+                    snap.get("launch_moved_msg") or "LAUNCH POSITION CHANGED — remake & upload"))
+    elif po is None:
         out.append(("plan_ok", "Plan OK", "GREY", "no data"))
     elif not po:
         out.append(("plan_ok", "Plan OK", "RED", snap["plan_info"] or "FAIL"))
@@ -2410,3 +2432,252 @@ class CheckMonitor:
             except Exception:
                 pass
         self.conns.clear()
+
+
+# ---------------------------------------------------------------------------
+# service-rtk Stage 1: Connection classification, port persistence, FIND DRONES,
+# Launch GPS validation/averaging, and >2 m launch drift detection (no Qt)
+# ---------------------------------------------------------------------------
+def is_local_sim_port(port: str) -> bool:
+    """True only for local 127.0.0.1 / localhost UDP or TCP endpoints."""
+    if not port:
+        return False
+    p = port.strip().lower()
+    return (
+        p.startswith(("udpin:127.0.0.1:", "udpout:127.0.0.1:", "udp:127.0.0.1:", "tcp:127.0.0.1:"))
+        or p.startswith(("udpin:localhost:", "udpout:localhost:", "udp:localhost:", "tcp:localhost:"))
+    )
+
+
+def classify_connection(port: str, description: str = "") -> str:
+    """Classify connection medium as 'simulator', 'USB', 'radio', or 'network'."""
+    if not port:
+        return "disconnected"
+    p = port.strip()
+    pl = p.lower()
+    dl = (description or "").lower()
+    if is_local_sim_port(p):
+        return "simulator"
+    if pl.startswith(("udp", "tcp")):
+        return "network"
+    if "hm30" in dl or "sik" in dl or "rfd" in dl or "radio" in dl or "telemetry" in dl:
+        return "radio"
+    if pl.startswith("/dev/ttyacm") or pl.startswith("/dev/ttyusb") or pl.startswith("/dev/serial") or pl.startswith("com"):
+        return "USB"
+    return "serial"
+
+
+def is_usb_connection(port: str, description: str = "") -> bool:
+    """True if connected via USB serial (bench only; START disabled)."""
+    return classify_connection(port, description) == "USB"
+
+
+def load_saved_ports(path: str = None) -> dict:
+    """Load remembered per-drone port/baud settings from ~/.nidar_gcs/ports.json."""
+    target = os.path.expanduser(path or PORTS_CONFIG_PATH)
+    default = {
+        "1": {"port": "/dev/ttyUSB0", "baud": DEFAULT_BAUD},
+        "2": {"port": "/dev/ttyUSB1", "baud": DEFAULT_BAUD},
+    }
+    if not os.path.isfile(target):
+        return default
+    try:
+        with open(target, encoding="utf-8") as fh:
+            data = json.load(fh)
+        for k in ("1", "2"):
+            if k in data and isinstance(data[k], dict):
+                default[k]["port"] = str(data[k].get("port") or default[k]["port"])
+                default[k]["baud"] = int(data[k].get("baud") or DEFAULT_BAUD)
+        return default
+    except Exception:
+        return default
+
+
+def save_ports(ports_cfg: dict, path: str = None) -> bool:
+    """Save per-drone port/baud settings cleanly without failing on permissions."""
+    target = os.path.expanduser(path or PORTS_CONFIG_PATH)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        payload = {
+            str(k): {
+                "port": str(v.get("port", "")),
+                "baud": int(v.get("baud", DEFAULT_BAUD)),
+            }
+            for k, v in ports_cfg.items()
+        }
+        with open(target, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def list_available_serial_ports() -> list:
+    """Return list of dicts {device, description, hwid} using pyserial if installed."""
+    try:
+        from serial.tools import list_ports
+        return [
+            {
+                "device": p.device,
+                "description": p.description or "",
+                "hwid": p.hwid or "",
+            }
+            for p in sorted(list_ports.comports(), key=lambda x: x.device)
+        ]
+    except Exception:
+        return []
+
+
+def probe_serial_ports(port_list=None, baud_list=(DEFAULT_BAUD, 57600), timeout_s=1.2,
+                       conn_factory=None) -> list:
+    """FIND DRONES: briefly listen on each candidate port/baud for a HEARTBEAT.
+
+    Tests can pass `port_list` and `conn_factory` so real serial ports are NEVER opened.
+    Returns list of dicts: {port, baud, description, sysid, autopilot, is_arducopter, status}.
+    """
+    from pymavlink import mavutil
+
+    M = mavutil.mavlink
+    if port_list is None:
+        port_list = list_available_serial_ports()
+    factory = conn_factory or (lambda port, baud: mavutil.mavlink_connection(port, baud=baud, source_system=254))
+    results = []
+    for entry in port_list:
+        dev = entry["device"] if isinstance(entry, dict) else str(entry)
+        desc = entry.get("description", "") if isinstance(entry, dict) else ""
+        found = None
+        for baud in baud_list:
+            conn = None
+            try:
+                conn = factory(dev, baud)
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    msg = conn.recv_match(type="HEARTBEAT", blocking=True,
+                                          timeout=min(0.25, max(0.02, deadline - time.monotonic())))
+                    if msg is None or msg.get_type() == "BAD_DATA":
+                        continue
+                    if msg.get_srcComponent() != 1:
+                        continue
+                    sysid = int(msg.get_srcSystem())
+                    ap = int(msg.autopilot)
+                    is_ap = (ap == M.MAV_AUTOPILOT_ARDUPILOTMEGA)
+                    found = {
+                        "port": dev,
+                        "baud": baud,
+                        "description": desc,
+                        "sysid": sysid,
+                        "autopilot": ap,
+                        "is_arducopter": is_ap,
+                        "status": f"sysid {sysid} ({'ArduCopter' if is_ap else f'autopilot {ap}'})",
+                    }
+                    break
+            except Exception as e:
+                found = {
+                    "port": dev, "baud": baud, "description": desc,
+                    "sysid": None, "autopilot": None, "is_arducopter": False,
+                    "status": f"open error: {e}",
+                }
+                break
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            if found is not None:
+                break
+        if found is None:
+            results.append({
+                "port": dev, "baud": baud_list[0] if baud_list else DEFAULT_BAUD,
+                "description": desc, "sysid": None, "autopilot": None,
+                "is_arducopter": False, "status": "no heartbeat",
+            })
+        else:
+            results.append(found)
+    return results
+
+
+_GPS_FIX_BY_NAME = {v: k for k, v in GPS_FIX_TYPES.items()}
+
+
+def gps_fix_num_from_snap(snap: dict):
+    """Extract numeric GPS fix_type from either DroneCheckState or DroneTelemetry snapshot."""
+    if not snap:
+        return None
+    if snap.get("gps_fix_num") is not None:
+        return int(snap["gps_fix_num"])
+    gf = snap.get("gps_fix")
+    if isinstance(gf, int):
+        return gf
+    if isinstance(gf, str):
+        return _GPS_FIX_BY_NAME.get(gf.strip().upper())
+    return None
+
+
+def evaluate_gps_sample(snap: dict) -> tuple:
+    """Validate one drone telemetry snapshot for launch-position GPS capture.
+
+    Accepts ONLY: fresh (< 2 s), 3D fix or better (>= 3), >= 8 sats,
+    disarmed (armed is False), not moving (speed_h <= 0.5 m/s), non-(0, 0).
+    Returns (ok: bool, reason: str).
+    """
+    if not snap or snap.get("link_age_s") is None or snap["link_age_s"] > GPS_FRESH_S:
+        return False, "NO GPS FIX - go outside (stale/no link)"
+    fix = gps_fix_num_from_snap(snap)
+    if fix is None or fix < 3:
+        return False, "NO GPS FIX - go outside"
+    sats = snap.get("satellites")
+    if sats is None or sats < MIN_SATS:
+        return False, f"NO GPS FIX - go outside ({sats or 0} sats < {MIN_SATS})"
+    if snap.get("armed") is not False:
+        return False, "Drone must be DISARMED to capture launch position"
+    spd = snap.get("speed_h")
+    if spd is not None and spd > GPS_MAX_SPEED_MPS:
+        return False, f"Drone is moving ({spd:.1f} m/s > {GPS_MAX_SPEED_MPS:.1f} m/s)"
+    lat, lon = snap.get("lat"), snap.get("lon")
+    if lat is None or lon is None or (abs(lat) < 0.001 and abs(lon) < 0.001):
+        return False, "NO GPS FIX - go outside (0, 0 position)"
+    return True, GPS_FIX_TYPES.get(fix, f"FIX_{fix}")
+
+
+def average_gps_samples(samples: list) -> dict:
+    """Average valid (lat, lon, fix_num, sats) samples and compute max spread in m."""
+    if not samples:
+        raise ValueError("No valid GPS samples collected.")
+    lat_m = sum(s["lat"] for s in samples) / len(samples)
+    lon_m = sum(s["lon"] for s in samples) / len(samples)
+    fr = nc.LocalFrame(lat_m, lon_m)
+    spread = max(math.hypot(*fr.ne(s["lat"], s["lon"])) for s in samples)
+    best_fix = max(s.get("fix_num", 3) for s in samples)
+    min_sats = min(s.get("sats", 0) for s in samples)
+    return {
+        "lat": lat_m,
+        "lon": lon_m,
+        "spread_m": spread,
+        "fix_type": best_fix,
+        "fix_label": GPS_FIX_TYPES.get(best_fix, f"FIX_{best_fix}"),
+        "sats": min_sats,
+        "count": len(samples),
+    }
+
+
+def check_launch_drift(planned_homes: dict, live_positions: dict,
+                       threshold_m: float = LAUNCH_DRIFT_MAX_M) -> tuple:
+    """Return (changed: bool, msg: str) if any planned drone moved > threshold_m."""
+    if not planned_homes:
+        return False, ""
+    moved = []
+    for did in (1, 2):
+        ph = planned_homes.get(did)
+        lp = live_positions.get(did)
+        if ph is None or lp is None or None in lp:
+            continue
+        if abs(lp[0]) < 0.001 and abs(lp[1]) < 0.001:
+            continue
+        fr = nc.LocalFrame(ph[0], ph[1])
+        d = math.hypot(*fr.ne(lp[0], lp[1]))
+        if d > threshold_m:
+            moved.append(f"D{did} moved {d:.1f} m")
+    if moved:
+        return True, "LAUNCH POSITION CHANGED (" + ", ".join(moved) + ")"
+    return False, ""

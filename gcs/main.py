@@ -43,9 +43,11 @@ from PyQt5.QtWidgets import (
 
 import control_centre as cc
 from gcs.check_page import CheckPage
+from gcs.connect_page import ConnectPage
 from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
 from gcs.fly_page import FlyPage
 from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
+from gcs import logic
 from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
 
@@ -168,8 +170,9 @@ class GcsMainWindow(QMainWindow):
         hl.addWidget(self.btn_abort)
         root.addWidget(hdr)
 
-        # ── 4 Pages sharing ONE hub ──
+        # ── 5 Pages sharing ONE hub (CONNECT first) ──
         self.tabs = QTabWidget()
+        self.connect_page = ConnectPage(self.hub)
         self.plan_page = PlanPage(
             out_dir=os.path.expanduser(args.out),
             port1=args.drone1, port2=args.drone2,
@@ -191,6 +194,7 @@ class GcsMainWindow(QMainWindow):
         self.fly_page.launch_finished.connect(self._on_launch_finished)
         self.check_page.kits_reloaded_confirmed.connect(self._on_kits_reloaded)
 
+        self.tabs.addTab(self.connect_page, "CONNECT")
         self.tabs.addTab(self.plan_page, "PLAN")
         self.tabs.addTab(self.check_page, "CHECK")
         self.tabs.addTab(self.fly_page, "FLY")
@@ -255,11 +259,18 @@ class GcsMainWindow(QMainWindow):
             self.plan_page.set_locked(False)
             self._post_event("LOCK", "PLAN unlocked (launch ended before take-off)")
 
+    def _build_abort_confirm_text(self) -> str:
+        lines = self.hub.describe_abort_plan()
+        return (
+            "Cancel any launch in progress and command connected drones to return now?\n\n"
+            + "\n".join(lines)
+        )
+
     def _on_abort_clicked(self):
         ans = QMessageBox.critical(
             self,
             "Confirm ABORT ALL / RETURN HOME",
-            "Cancel any launch in progress and command BOTH drones to RTL now?",
+            self._build_abort_confirm_text(),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -316,7 +327,9 @@ class GcsMainWindow(QMainWindow):
                 "color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
             )
 
-        self.fly_page.set_check_ready(self.check_page.is_ready())
+        id_err, _ = self.hub.has_identity_error()
+        usb_conn = self.hub.has_usb_connection()
+        self.fly_page.set_check_ready(self.check_page.is_ready() and (not id_err) and (not usb_conn))
         self.fly_page.set_needs_kit_reload(self._needs_kit_reload)
         self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
         self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
@@ -340,6 +353,8 @@ class GcsMainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.ui_timer.stop()
+        self.connect_page.timer.stop()
+        self.plan_page.live_timer.stop()
         self.launcher.cancel()
         self.check_page.shutdown()
         self.fly_page.stop_video()
