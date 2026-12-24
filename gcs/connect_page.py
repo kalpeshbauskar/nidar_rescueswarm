@@ -5,12 +5,15 @@ import threading
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -139,6 +142,8 @@ class DroneConnectCard(QFrame):
             ("quality", "Link Quality"),
             ("age", "Last Message"),
             ("comp191", "Onboard Computer"),
+            ("rtk", "RTK Fix / Sats / Acc"),
+            ("rtcm", "RTK Fixed / RTCM Rate"),
         )
         for r, (k, title) in enumerate(fields):
             kl = QLabel(title + ":")
@@ -252,15 +257,25 @@ class DroneConnectCard(QFrame):
             self.vals["comp191"].setText("NOT SEEN")
             self.vals["comp191"].setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
 
+        gf = snap.get("gps_fix") or "--"
+        gs = snap.get("satellites")
+        eph = snap.get("gps_eph_m")
+        acc_txt = f"{eph:.2f} m" if eph is not None else "--"
+        self.vals["rtk"].setText(f"{gf} | {gs if gs is not None else '--'} sats | {acc_txt}" if req else "--")
+        fix_s = snap.get("rtk_fixed_s", 0.0)
+        bps = snap.get("rtcm_bps", 0.0)
+        self.vals["rtcm"].setText(f"FIXED {fix_s:.0f} s | {bps:.0f} B/s" if req else "--")
+
 
 class ConnectPage(QWidget):
     """First tab: connect one or two drones via USB/radio/UDP/TCP, FIND DRONES, sysid routing."""
 
     probe_finished = pyqtSignal(list)
 
-    def __init__(self, hub, ports_config_path: str = None, probe_fn=None, parent=None):
+    def __init__(self, hub, rtk_manager=None, ports_config_path: str = None, probe_fn=None, parent=None):
         super().__init__(parent)
         self.hub = hub
+        self.rtk = rtk_manager
         self.ports_config_path = ports_config_path or logic.PORTS_CONFIG_PATH
         self._probe_fn = probe_fn or logic.probe_serial_ports
         self._probing = False
@@ -346,13 +361,69 @@ class ConnectPage(QWidget):
         self.tbl_found = QTableWidget(0, 4)
         self.tbl_found.setHorizontalHeaderLabels(["Port", "Baud", "Description", "Detected Drone"])
         self.tbl_found.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tbl_found.setMaximumHeight(160)
+        self.tbl_found.setMaximumHeight(120)
         self.tbl_found.setStyleSheet(
             "QTableWidget { background-color: #090d16; color: #e2e8f0; border: 1px solid #1f2937; "
             "gridline-color: #1f2937; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; }"
             "QHeaderView::section { background-color: #111827; color: #38bdf8; border: 1px solid #1f2937; padding: 4px; }"
         )
         root.addWidget(self.tbl_found)
+
+        # Stage 2: RTK Base (ZED-F9P) Panel
+        rtk_box = QFrame()
+        rtk_box.setObjectName("RtkCard")
+        rtk_box.setStyleSheet(
+            "QFrame#RtkCard { background-color: #111827; border: 1px solid #1f2937; border-radius: 8px; }"
+        )
+        rl = QVBoxLayout(rtk_box)
+        rl.setContentsMargins(12, 8, 12, 8)
+        rl.setSpacing(6)
+
+        rt_hdr = QHBoxLayout()
+        rt_title = QLabel("RTK BASE (ZED-F9P USB — NO INTERNET REQUIRED)")
+        rt_title.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
+        rt_hdr.addWidget(rt_title)
+        rt_hdr.addStretch(1)
+        self.lbl_rtk_badge = QLabel("NO BASE")
+        self.lbl_rtk_badge.setStyleSheet(
+            "background-color: #1e293b; color: #94a3b8; border: 1px solid #475569; "
+            "border-radius: 4px; padding: 2px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
+        )
+        rt_hdr.addWidget(self.lbl_rtk_badge)
+        rl.addLayout(rt_hdr)
+
+        r_cfg = QHBoxLayout()
+        self.cmb_rtk_port = QComboBox(); self.cmb_rtk_port.setEditable(True)
+        for p in ("/dev/ttyACM0", "/dev/ttyUSB0", "/dev/ttyACM1"):
+            self.cmb_rtk_port.addItem(p)
+        self.cmb_rtk_baud = QComboBox()
+        for b in (38400, 57600, 115200, 230400, 460800):
+            self.cmb_rtk_baud.addItem(str(b), b)
+        self.cmb_rtk_baud.setCurrentIndex(2)  # 115200 default
+        self.cmb_rtk_mode = QComboBox()
+        self.cmb_rtk_mode.addItems(["SURVEY-IN", "FIXED"])
+        self.sp_svin_dur = QSpinBox(); self.sp_svin_dur.setRange(10, 600); self.sp_svin_dur.setValue(60); self.sp_svin_dur.setSuffix(" s")
+        self.sp_svin_acc = QDoubleSpinBox(); self.sp_svin_acc.setRange(0.2, 10.0); self.sp_svin_acc.setValue(2.0); self.sp_svin_acc.setSuffix(" m")
+        self.ed_fix_lat = QLineEdit(); self.ed_fix_lat.setPlaceholderText("Fixed Lat")
+        self.ed_fix_lon = QLineEdit(); self.ed_fix_lon.setPlaceholderText("Fixed Lon")
+        self.ed_fix_alt = QLineEdit(); self.ed_fix_alt.setPlaceholderText("Alt m")
+        self.btn_rtk_conn = QPushButton("CONNECT BASE")
+        self.btn_rtk_conn.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        self.btn_rtk_conn.clicked.connect(self._on_rtk_connect)
+        self.btn_rtk_disc = QPushButton("DISCONNECT BASE")
+        self.btn_rtk_disc.setStyleSheet("background-color: #334155; color: #e2e8f0; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        self.btn_rtk_disc.clicked.connect(self._on_rtk_disconnect)
+        for w in (QLabel("Port:"), self.cmb_rtk_port, QLabel("Baud:"), self.cmb_rtk_baud,
+                  self.cmb_rtk_mode, self.sp_svin_dur, self.sp_svin_acc,
+                  self.ed_fix_lat, self.ed_fix_lon, self.ed_fix_alt,
+                  self.btn_rtk_conn, self.btn_rtk_disc):
+            r_cfg.addWidget(w)
+        rl.addLayout(r_cfg)
+
+        self.lbl_rtk_stats = QLabel("Base: NO BASE (app works normally without RTK) | RTCM: 0 B/s | Bad CRC dropped: 0")
+        self.lbl_rtk_stats.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        rl.addWidget(self.lbl_rtk_stats)
+        root.addWidget(rtk_box)
 
     def refresh_serial_ports(self):
         devs = [p["device"] for p in logic.list_available_serial_ports()]
@@ -417,6 +488,21 @@ class ConnectPage(QWidget):
     def _on_disconnect_slot(self, did: int):
         self.hub.disconnect_drone(did)
 
+    def _on_rtk_connect(self):
+        if self.rtk is None:
+            return
+        port = self.cmb_rtk_port.currentText().strip()
+        baud = int(self.cmb_rtk_baud.currentData() or 115200)
+        mode = self.cmb_rtk_mode.currentText()
+        lat = float(self.ed_fix_lat.text() or 0.0) if self.ed_fix_lat.text().strip() else 0.0
+        lon = float(self.ed_fix_lon.text() or 0.0) if self.ed_fix_lon.text().strip() else 0.0
+        alt = float(self.ed_fix_alt.text() or 0.0) if self.ed_fix_alt.text().strip() else 0.0
+        self.rtk.connect(port, baud, mode, self.sp_svin_dur.value(), self.sp_svin_acc.value(), (lat, lon, alt))
+
+    def _on_rtk_disconnect(self):
+        if self.rtk is not None:
+            self.rtk.disconnect()
+
     def refresh_ui(self):
         for did in (1, 2):
             self.cards[did].update_status(self.hub.get_conn_snapshot(did))
@@ -424,3 +510,22 @@ class ConnectPage(QWidget):
         self.lbl_id_err.setVisible(has_err)
         if has_err:
             self.lbl_id_err.setText(f"BLOCKED (uploads & START disabled): {err_msg}")
+        if self.rtk is not None:
+            rs = self.rtk.snapshot()
+            st = rs["status"]
+            self.lbl_rtk_badge.setText(st)
+            if st == "READY":
+                self.lbl_rtk_badge.setStyleSheet("background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; border-radius: 4px; padding: 2px 8px; font-weight: bold;")
+            elif st == "CORRECTIONS LOST":
+                self.lbl_rtk_badge.setStyleSheet("background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; border-radius: 4px; padding: 2px 8px; font-weight: bold;")
+            elif st == "SURVEYING":
+                self.lbl_rtk_badge.setStyleSheet("background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 4px; padding: 2px 8px; font-weight: bold;")
+            else:
+                self.lbl_rtk_badge.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #475569; border-radius: 4px; padding: 2px 8px; font-weight: bold;")
+            sats = rs["base_sats"] if rs["base_sats"] is not None else "--"
+            acc = f"{rs['base_acc_m']:.2f} m" if rs["base_acc_m"] is not None else "--"
+            age = f"{rs['corr_age_s']:.1f} s" if rs["corr_age_s"] is not None else "--"
+            self.lbl_rtk_stats.setText(
+                f"Status: {st} | Mode: {rs['mode']} | Sats: {sats} | Acc: {acc} | "
+                f"Age: {age} | Rate: {rs['bytes_per_sec']:.0f} B/s | Bad CRC dropped: {rs['bad_crc_count']}"
+            )

@@ -1,6 +1,7 @@
 """CHECK page for NIDAR GCS: strictly read-only pre-flight checks for both drones."""
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -38,6 +39,7 @@ class DroneCheckCard(QFrame):
         ("pad_wait", "Pad Wait Pt"),
         ("bays", "Bays Closed"),
         ("camera", "Camera"),
+        ("rtk", "RTK corrections"),
     )
 
     def __init__(self, drone_id: int, accent_hex: str, parent=None):
@@ -208,6 +210,21 @@ class CheckPage(QWidget):
         rl.addWidget(self.btn_kits_reloaded)
         root.addWidget(reload_bar)
 
+        # Stage 2: Allow flying without RTK (only before start, when no base is ready)
+        rtk_bar = QFrame()
+        rtk_bar.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        rkl = QHBoxLayout(rtk_bar)
+        rkl.setContentsMargins(10, 6, 10, 6)
+        self.chk_allow_no_rtk = QCheckBox("NO RTK BASE — accept flying WITHOUT RTK (before START only)")
+        self.chk_allow_no_rtk.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
+        self.chk_allow_no_rtk.toggled.connect(self._on_allow_no_rtk_toggled)
+        rkl.addWidget(self.chk_allow_no_rtk)
+        self.lbl_rtk_chk = QLabel("RTK Base: NO BASE")
+        self.lbl_rtk_chk.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        rkl.addStretch(1)
+        rkl.addWidget(self.lbl_rtk_chk)
+        root.addWidget(rtk_bar)
+
         # Side-by-side Drone 1 & Drone 2 cards
         cards_row = QHBoxLayout()
         cards_row.setSpacing(10)
@@ -261,6 +278,15 @@ class CheckPage(QWidget):
         self._refresh_reload_button()
         self.kits_reloaded_confirmed.emit()
 
+    def _on_allow_no_rtk_toggled(self, checked: bool):
+        for did in (1, 2):
+            with self.states[did].lock:
+                self.states[did].rtk_allow_no_rtk = bool(checked)
+        self.refresh_ui()
+
+    def set_rtk_locked(self, locked: bool):
+        self.chk_allow_no_rtk.setEnabled(not locked)
+
     def _toggle_connect(self):
         if self.hub is not None:
             return
@@ -311,6 +337,10 @@ class CheckPage(QWidget):
         ready, green_cnt, total_cnt = logic.is_fleet_ready(e1, e2)
         self.last_ready = ready
         self._refresh_reload_button()
+        st_txt = s1.get("rtk_status_text") or "NO BASE"
+        age_s = s1.get("rtk_corr_age_s")
+        age_str = f" ({age_s:.1f}s)" if age_s is not None else ""
+        self.lbl_rtk_chk.setText(f"RTK Base: {st_txt}{age_str}")
         if ready:
             self.lbl_ready.setText(f"READY  —  {green_cnt} / {total_cnt} checks green")
             self.lbl_ready.setStyleSheet(

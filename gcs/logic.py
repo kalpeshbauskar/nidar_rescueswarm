@@ -1502,6 +1502,11 @@ class DroneCheckState:
             self.identity_error = None       # Duplicate sysid / unknown sysid / non-ArduCopter
             self.launch_moved_changed = False
             self.launch_moved_msg = None
+            self.rtk_base_connected = False
+            self.rtk_base_ready = False
+            self.rtk_last_corr_mono = None
+            self.rtk_status_text = "NO BASE"
+            self.rtk_allow_no_rtk = False
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1544,6 +1549,11 @@ class DroneCheckState:
                 "identity_error": self.identity_error,
                 "launch_moved_changed": self.launch_moved_changed,
                 "launch_moved_msg": self.launch_moved_msg,
+                "rtk_base_connected": self.rtk_base_connected,
+                "rtk_base_ready": self.rtk_base_ready,
+                "rtk_corr_age_s": (now - self.rtk_last_corr_mono) if self.rtk_last_corr_mono is not None else None,
+                "rtk_status_text": self.rtk_status_text,
+                "rtk_allow_no_rtk": self.rtk_allow_no_rtk,
             }
 
 
@@ -1742,6 +1752,22 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
         out.append(("pad_wait", "Pad Wait Pt", "GREEN", snap.get("pad_wait_info") or "OK"))
     else:
         out.append(("pad_wait", "Pad Wait Pt", "RED", snap.get("pad_wait_info") or "invalid / not ACKed"))
+
+    # Stage 2 RTK corrections check
+    r_conn = snap.get("rtk_base_connected", False)
+    r_ready = snap.get("rtk_base_ready", False)
+    r_age = snap.get("rtk_corr_age_s")
+    r_allow = snap.get("rtk_allow_no_rtk", False)
+    if r_ready and r_age is not None and r_age < 3.0:
+        out.append(("rtk", "RTK corrections", "GREEN", f"OK ({r_age:.1f}s old)"))
+    elif r_allow:
+        out.append(("rtk", "RTK corrections", "GREEN", "ACCEPTED (no RTK)"))
+    elif r_conn and (snap.get("rtk_status_text") == "CORRECTIONS LOST" or (r_age is not None and r_age >= 3.0)):
+        out.append(("rtk", "RTK corrections", "RED", "CORRECTIONS LOST"))
+    elif r_conn:
+        out.append(("rtk", "RTK corrections", "GREY", snap.get("rtk_status_text") or "SURVEYING"))
+    else:
+        out.append(("rtk", "RTK corrections", "GREY", "NO BASE (accept below or connect)"))
 
     return out
 

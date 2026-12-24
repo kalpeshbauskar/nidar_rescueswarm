@@ -12,6 +12,7 @@ SUITES = [
     ("tests/test_round4.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_round4.py")]),
     ("tests/test_service_rtk_stage1.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_service_rtk_stage1.py")]),
     ("tests/test_service_page.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_service_page.py")]),
+    ("tests/test_rtk.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_rtk.py")]),
     ("tests/test_realistic_missions.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_realistic_missions.py")]),
 ]
 

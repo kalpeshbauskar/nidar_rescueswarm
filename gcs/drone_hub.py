@@ -20,6 +20,7 @@ if REPO_ROOT not in sys.path:
 
 import control_centre as cc
 from gcs import logic
+from gcs import rtk
 
 CMD_SHARED_ASSIGN = 31010   # MAV_CMD_USER_1 (Stage 2)
 CMD_RELEASE_SURV = 31011    # MAV_CMD_USER_2 (Stage 2)
@@ -89,6 +90,10 @@ class SharedDroneHub:
                 "comp191_last_seen": None,
                 "identity_error": None,
                 "last_open_error": None,
+                "gps_eph_m": None,
+                "rtk_fixed_since": None,
+                "rtcm_byte_window": collections.deque(),
+                "rtcm_dropped_budget": 0,
             }
             for did in (1, 2)
         }
@@ -343,6 +348,17 @@ class SharedDroneHub:
         info["link_age_s"] = d["link_age_s"]
         info["link_quality_pct"] = d["link_quality_pct"]
         info["sysid"] = d["sysid"]
+        info["gps_fix"] = d["gps_fix"]
+        info["satellites"] = d["satellites"]
+        fixed_since = info.get("rtk_fixed_since")
+        info["rtk_fixed_s"] = (now - fixed_since) if fixed_since is not None else 0.0
+        bw = info.get("rtcm_byte_window")
+        if bw is not None:
+            while bw and (now - bw[0][0]) > 2.0:
+                bw.popleft()
+            info["rtcm_bps"] = sum(sz for _, sz in bw) / 2.0
+        else:
+            info["rtcm_bps"] = 0.0
         return info
 
     def stop(self):
@@ -771,6 +787,8 @@ class SharedDroneHub:
                 elif mtype == "GPS_RAW_INT":
                     fix_num = int(msg.fix_type)
                     sats = int(msg.satellites_visible)
+                    eph_raw = int(getattr(msg, "eph", 65535))
+                    eph_m = (eph_raw / 100.0) if (0 < eph_raw < 65535) else None
                     with drone.lock:
                         drone.gps_fix_num = fix_num
                         drone.gps_fix = cc.GPS_FIX_TYPES.get(fix_num, f"FIX_{fix_num}")
@@ -780,6 +798,13 @@ class SharedDroneHub:
                         cst.gps_fix = fix_num
                         if sats != 255:
                             cst.satellites = sats
+                    with self._conn_lock:
+                        self.conn_info[did]["gps_eph_m"] = eph_m
+                        if fix_num == 6:
+                            if self.conn_info[did]["rtk_fixed_since"] is None:
+                                self.conn_info[did]["rtk_fixed_since"] = time.monotonic()
+                        else:
+                            self.conn_info[did]["rtk_fixed_since"] = None
                     changed = True
 
                 elif mtype == "PARAM_VALUE":
@@ -1163,6 +1188,47 @@ class SharedDroneHub:
         except Exception as e:
             self.logger.log_command(f"CMD_INT_{cmd_id}", did, "SEND_ERR", str(e))
             return False
+
+    def send_rtcm_frame(self, frame_bytes: bytes, seq_id: int):
+        """Forward valid RTCM3 frame to BOTH drones as <= 180 B GPS_RTCM_DATA.
+
+        Non-blocking & rate-budgeted so ABORT, heartbeats, and commands are NEVER
+        delayed even on a slow 57600 baud SIYI HM30 link.
+        """
+        parts = rtk.fragment_rtcm_for_mavlink(frame_bytes, seq_id)
+        if not parts:
+            return
+        now = time.monotonic()
+        for did in (1, 2):
+            conn = self.conns.get(did)
+            if conn is None or not self.drones[did].is_link_ok(now):
+                continue
+            baud = self.bauds.get(did, logic.DEFAULT_BAUD)
+            max_bps = 2400.0 if (not is_local_127_endpoint(self.ports.get(did, "")) and baud <= 57600) else 12000.0
+            with self._conn_lock:
+                bw = self.conn_info[did]["rtcm_byte_window"]
+                while bw and (now - bw[0][0]) > 2.0:
+                    bw.popleft()
+                cur_bps = sum(sz for _, sz in bw) / 2.0
+                if cur_bps + (len(frame_bytes) / 2.0) > max_bps:
+                    self.conn_info[did]["rtcm_dropped_budget"] += 1
+                    continue
+            # Non-blocking lock acquisition: ABORT / HEARTBEAT / commands always win!
+            if not self.send_locks[did].acquire(blocking=False):
+                with self._conn_lock:
+                    self.conn_info[did]["rtcm_dropped_budget"] += 1
+                continue
+            try:
+                sent_bytes = 0
+                for flags, ln, data180 in parts:
+                    conn.mav.gps_rtcm_data_send(flags, ln, data180)
+                    sent_bytes += ln
+                with self._conn_lock:
+                    self.conn_info[did]["rtcm_byte_window"].append((now, sent_bytes))
+            except Exception:
+                pass
+            finally:
+                self.send_locks[did].release()
 
     # ------------------------------------------------------------------ Pad coordinator (Item 2)
     def _on_drone_pad_wait(self, did: int):

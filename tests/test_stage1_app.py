@@ -275,6 +275,7 @@ def test_round2_app(app):
     assert not win.check_page.is_ready(), "CHECK must stay RED when obstacle 12 m + 5 m > 15 m!"
     assert "CANNOT be used" in win.plan_page.lbl_obs_warn.text()
     win.plan_page.ed_obstacle.setText("8")
+    win.check_page.chk_allow_no_rtk.setChecked(True)
     t0 = time.monotonic()
     while time.monotonic() - t0 < 5.0 and not win.check_page.is_ready():
         pump(app, 0.15)

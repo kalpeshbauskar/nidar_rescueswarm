@@ -50,6 +50,7 @@ from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
 from gcs import logic
 from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
+from gcs.rtk import RtkBaseManager
 from gcs.service_page import ServicePage
 
 SETUP_TIMER_S = 5 * 60
@@ -101,6 +102,7 @@ class GcsMainWindow(QMainWindow):
             self.hub, simulator_flag=bool(args.simulator), d2_delay_s=d2_delay_s
         )
         self.hub.set_cancel_launch_callback(self.launcher.cancel)
+        self.rtk_manager = RtkBaseManager(self.hub)
 
         self._build_ui(args, ports)
 
@@ -152,6 +154,14 @@ class GcsMainWindow(QMainWindow):
         )
         hl.addWidget(self.lbl_setup_timer)
 
+        self.lbl_rtk_hdr = QLabel("RTK: NO BASE")
+        self.lbl_rtk_hdr.setStyleSheet(
+            "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 11px; font-weight: bold;"
+        )
+        hl.addWidget(self.lbl_rtk_hdr)
+
         hl.addStretch(1)
 
         self.lbl_abort_state = QLabel("ABORT: READY")
@@ -173,7 +183,7 @@ class GcsMainWindow(QMainWindow):
 
         # ── 5 Pages sharing ONE hub (CONNECT first) ──
         self.tabs = QTabWidget()
-        self.connect_page = ConnectPage(self.hub)
+        self.connect_page = ConnectPage(self.hub, rtk_manager=self.rtk_manager)
         self.plan_page = PlanPage(
             out_dir=os.path.expanduser(args.out),
             port1=args.drone1, port2=args.drone2,
@@ -335,6 +345,23 @@ class GcsMainWindow(QMainWindow):
         self.fly_page.set_check_ready(self.check_page.is_ready() and (not id_err) and (not usb_conn))
         self.fly_page.set_needs_kit_reload(self._needs_kit_reload)
         self.service_page.set_mission_locked(self._mission_locked)
+        self.check_page.set_rtk_locked(self._mission_locked or bool(s1.get("armed")) or bool(s2.get("armed")))
+
+        rs = self.rtk_manager.snapshot()
+        rst = rs["status"]
+        if rst == "READY":
+            self.lbl_rtk_hdr.setText(f"RTK: READY ({rs['bytes_per_sec']:.0f} B/s)")
+            self.lbl_rtk_hdr.setStyleSheet("background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+        elif rst == "CORRECTIONS LOST":
+            self.lbl_rtk_hdr.setText("RTK: CORRECTIONS LOST")
+            self.lbl_rtk_hdr.setStyleSheet("background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+        elif rst == "SURVEYING":
+            acc_t = f" {rs['base_acc_m']:.1f}m" if rs["base_acc_m"] is not None else ""
+            self.lbl_rtk_hdr.setText(f"RTK: SURVEY{acc_t}")
+            self.lbl_rtk_hdr.setStyleSheet("background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+        else:
+            self.lbl_rtk_hdr.setText("RTK: NO BASE")
+            self.lbl_rtk_hdr.setStyleSheet("background-color: #090d16; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
         self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
         self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
 
@@ -360,6 +387,7 @@ class GcsMainWindow(QMainWindow):
         self.connect_page.timer.stop()
         self.plan_page.live_timer.stop()
         self.service_page.timer.stop()
+        self.rtk_manager.disconnect()
         self.launcher.cancel()
         self.check_page.shutdown()
         self.fly_page.stop_video()
