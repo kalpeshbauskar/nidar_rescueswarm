@@ -9,6 +9,7 @@ SUITES = [
     ("nidar_ardupilot/test_core.py", [sys.executable, os.path.join(REPO_ROOT, "nidar_ardupilot/test_core.py")]),
     ("tests/test_stage1_unit.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_stage1_unit.py")]),
     ("tests/test_stage1_app.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_stage1_app.py")]),
+    ("tests/test_round4.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_round4.py")]),
     ("tests/test_realistic_missions.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_realistic_missions.py")]),
 ]
 

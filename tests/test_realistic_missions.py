@@ -60,12 +60,15 @@ def build_mission_pool(num_fields=12, seed=101, d2_alt=32.0):
             continue
         d1_ll = res["infos"][1]["waypoints"]
         d2_ll = res["infos"][2]["waypoints"]
+        d1_area = res.get("d1_area_ll")
+        d2_area = res.get("d2_area_ll")
         r2_ll = logic.suggest_d2_rally_point(
             boundary, h1, h2, alt_m=logic.D2_RALLY_ALT_M, margin_m=5.0,
-            d1_waypoints=d1_ll, d2_waypoints=d2_ll,
+            d1_waypoints=d1_ll, d2_waypoints=d2_ll, d2_area=d2_area,
         )
         wp_pair, wp_ok, _ = logic.suggest_pad_wait_points(
             boundary, h1, h2, d1_waypoints=d1_ll, d2_waypoints=d2_ll, margin_m=5.0,
+            d1_area=d1_area, d2_area=d2_area,
         )
         if r2_ll is None or not wp_ok:
             continue
@@ -78,7 +81,14 @@ def build_mission_pool(num_fields=12, seed=101, d2_alt=32.0):
             "d2_wps": [fr.ne(*p) for p in d2_ll],
             "w1": fr.ne(*wp_pair[1]),
             "w2": fr.ne(*wp_pair[2]),
+            "swapped": bool(res.get("swapped_halves")),
+            "swap_cost_min": float(res.get("swap_time_cost_min", 0.0)),
         })
+    swapped = [f["swap_cost_min"] for f in pool if f["swapped"]]
+    print(f"Pool built: {len(pool)}/{num_fields} valid whole-area fields "
+          f"(swapped={len(swapped)}, mean swap cost={sum(swapped)/len(swapped):+.2f} min)"
+          if swapped else f"Pool built: {len(pool)}/{num_fields} valid whole-area fields (swapped=0)",
+          flush=True)
     assert len(pool) >= 4, f"Only {len(pool)} valid planned fields built"
     return pool
 
@@ -279,9 +289,25 @@ def run_mission(field, rng, abort_at=None, link_loss_at=None, d2_loit_s=5.0, d1_
         def d1_clear():
             if not (link1_ok and link2_ok):
                 return False
-            return st2["done"] or (st2["mode"] == "AUTO" and st2["phase"] in (
-                "ground", "takeoff", "search", "to_drop", "drop", "climb_after_drop", "to_wait", "pad_wait"
-            )) or (st2["mode"] == "RTL" and st2["z"] >= 18.0)
+            if st2["done"]:
+                return True
+            # Round 4 Item 2: D1 gets PAD_CLEAR for W1 -> H1 ONLY when D2 is not
+            # descending, dropping, or climbing within 20 m of the W1 -> H1 line.
+            if st2["mode"] == "AUTO":
+                if st2["phase"] in ("ground", "takeoff", "search", "to_wait", "pad_wait"):
+                    return True
+                if st2["phase"] in ("to_drop", "drop", "climb_after_drop"):
+                    if st2["phase"] == "to_drop" and st2["z"] >= 30.0:
+                        return True
+                    d_line = nc.seg_dist((st2["n"], st2["e"]), field["w1"], field["h1"])
+                    return d_line >= logic.MIN_RALLY_PAD_DIST_M
+                return False
+            if st2["mode"] == "RTL" and st2["z"] >= 18.0:
+                if st2["z"] < 30.0:
+                    d_line = nc.seg_dist((st2["n"], st2["e"]), field["w1"], field["h1"])
+                    return d_line >= logic.MIN_RALLY_PAD_DIST_M
+                return True
+            return False
 
         def d2_clear():
             if not (link1_ok and link2_ok):

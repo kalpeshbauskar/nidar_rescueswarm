@@ -601,10 +601,11 @@ class PlanPage(QWidget):
             self.map_widget.update()
             return False
         d1_wps = self.infos.get(1, {}).get("waypoints") if self.infos else None
+        d2_area = self.last_result.get("d2_area_ll") if getattr(self, "last_result", None) else None
         ok, msg, d_pad, _ = logic.validate_d2_rally_point(
             (lat, lon), self.area["boundary"], self.home1, self.home2,
             self.nfz_list, max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
-            d1_waypoints=d1_wps,
+            d1_waypoints=d1_wps, d2_area=d2_area,
         )
         self.rally_ok = ok
         self.map_widget.d2_rally = self.d2_rally
@@ -782,15 +783,17 @@ class PlanPage(QWidget):
         self.infos = res["infos"]
         self.any_bad = res["blocked"]
 
-        # Suggest a valid D2 ABORT rally point (>= 20 m from D1's way home, at 20 m alt)
+        # Suggest a valid D2 ABORT rally point (>= 20 m from D1's way home & whole D2 area->R2 >= 20 m from H1)
         d1_wps = self.infos.get(1, {}).get("waypoints")
         d2_wps = self.infos.get(2, {}).get("waypoints")
+        d1_area = res.get("d1_area_ll")
+        d2_area = res.get("d2_area_ll")
         if self.d2_rally is None or not self.rally_ok:
             sug = logic.suggest_d2_rally_point(
                 self.area["boundary"], self.home1, self.home2,
                 self.nfz_list, alt_m=logic.D2_RALLY_ALT_M,
                 margin_m=max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
-                d1_waypoints=d1_wps, d2_waypoints=d2_wps,
+                d1_waypoints=d1_wps, d2_waypoints=d2_wps, d2_area=d2_area,
             )
             if sug is not None:
                 self.set_d2_rally_point(*sug)
@@ -809,11 +812,12 @@ class PlanPage(QWidget):
         else:
             self.set_d2_rally_point(self.d2_rally[0], self.d2_rally[1], logic.D2_RALLY_ALT_M)
 
-        # Round 3 Item 5: Pre-planned pad wait points W1, W2
+        # Round 3 Item 5 + Round 4 Item 2: Pre-planned pad wait points W1, W2 (whole-area checks)
         wps_pair, w_ok, w_msg = logic.suggest_pad_wait_points(
             self.area["boundary"], self.home1, self.home2,
             self.nfz_list, d1_waypoints=d1_wps, d2_waypoints=d2_wps,
             margin_m=max(logic.MIN_RALLY_FENCE_DIST_M, self.spin_margin.value()),
+            d1_area=d1_area, d2_area=d2_area,
         )
         self.wait_points = wps_pair or {}
         self.wait_ok = w_ok
@@ -850,6 +854,8 @@ class PlanPage(QWidget):
                 f"{i['metres']:.0f}m, srch {i['search_min']:.1f}m, tot {i['minutes']:.1f}m, "
                 f"batt~{i['batt_pct']:.0f}%, fnc>={i['fence_dist_m']:.1f}m"
             )
+        if res.get("swapped_halves"):
+            lines.append(f"NOTE: Halves swapped so D1 gets pads (time cost: {res.get('swap_time_cost_min', 0):+.2f} min)")
         if res["warnings"]:
             lines.append("WARN: " + "; ".join(res["warnings"]))
         if res["block_reasons"]:

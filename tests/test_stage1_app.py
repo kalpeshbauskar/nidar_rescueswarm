@@ -29,6 +29,7 @@ from PyQt5.QtWidgets import QApplication
 
 import gcs.main as gcs_main
 from gcs import logic
+import nidar_core as nc
 
 M = mavutil.mavlink
 LAT0, LON0 = -35.3625433, 149.1652370
@@ -137,6 +138,15 @@ class Round2Drone:
                 last_st = now
                 comp.mav.statustext_send(6, b"NIDAR plan ok: ready")
                 comp.mav.statustext_send(6, b"NIDAR bays closed")
+                if self.mission:
+                    wps = [it for it in self.mission[1:] if it.command == 16]
+                    if wps:
+                        wps_ll = [(w.x / 1e7, w.y / 1e7) for w in wps]
+                        alt_m = float(wps[-1].z)
+                        csum = nc.plan_checksum(wps_ll, alt_m)
+                        comp.mav.statustext_send(
+                            6, f"NIDAR PL n={len(wps)} z={alt_m:.0f} c={csum} b=1".encode()
+                        )
                 comp.mav.statustext_send(
                     6, f"NIDAR ST {self.state_word} r{self.session_code}-{self.flight_num} t={10 if self.armed else 0} s=0 k=0 fps=25.0".encode()
                 )

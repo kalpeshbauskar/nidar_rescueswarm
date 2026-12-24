@@ -78,28 +78,39 @@ def read_drone_log(path, first_servo, open_pwm, closed_pwm, airborne_alt,
     cur = None
     armed = False
     pos = None
+    last_home = None
     samples = []
     last_servo = {}
     mid = (open_pwm + closed_pwm) / 2.0
     is_open = (lambda v: v > mid) if open_pwm > closed_pwm else (lambda v: 0 < v < mid)
 
     while True:
-        m = log.recv_match(type=['HEARTBEAT', 'GLOBAL_POSITION_INT', 'SERVO_OUTPUT_RAW'])
+        m = log.recv_match(type=['HEARTBEAT', 'HOME_POSITION', 'GLOBAL_POSITION_INT', 'SERVO_OUTPUT_RAW'])
         if m is None:
             break
         if sysid is not None and m.get_srcSystem() != sysid:
             continue
         t, kind = m._timestamp, m.get_type()
-        if kind == 'HEARTBEAT':
+        if kind == 'HOME_POSITION':
+            if pos is None or True:
+                h_ll = (m.latitude / 1e7, m.longitude / 1e7)
+                if cur is not None and cur.get('home') is None:
+                    cur['home'] = h_ll
+                last_home = h_ll
+        elif kind == 'HEARTBEAT':
             if m.get_srcComponent() != 1 or m.type == 6:
                 continue
             armed = bool(m.base_mode & 128)
             if armed and cur is None:
                 cur = dict(start=t, end=None, up=None, auto=None, drops=[], servo=False,
-                           sysid=m.get_srcSystem())
+                           sysid=m.get_srcSystem(),
+                           home=last_home,
+                           land_pos=None)
                 flights.append(cur)
             elif not armed and cur is not None:
                 cur['end'] = t
+                if pos is not None:
+                    cur['land_pos'] = (pos[0], pos[1], pos[2])
                 cur = None
             if cur is not None and cur['auto'] is None and m.custom_mode == 3:
                 cur['auto'] = t
@@ -107,6 +118,8 @@ def read_drone_log(path, first_servo, open_pwm, closed_pwm, airborne_alt,
             pos = (m.lat / 1e7, m.lon / 1e7, m.relative_alt / 1000.0,
                    m.vx / 100.0, m.vy / 100.0)
             samples.append((t, pos[0], pos[1], pos[2], armed))
+            if cur is not None and cur['home'] is None and pos[2] < 0.5:
+                cur['home'] = (pos[0], pos[1])
             if cur is not None and cur['up'] is None and pos[2] > airborne_alt:
                 cur['up'] = t
         elif kind == 'SERVO_OUTPUT_RAW':
@@ -128,12 +141,20 @@ def read_drone_log(path, first_servo, open_pwm, closed_pwm, airborne_alt,
         flight = airborne_flights[flight_num - 1]
     else:
         flight = airborne_flights[-1]
+    # Prefer the exact post-disarm ground position (<= 2 s after disarm) over the
+    # last in-flight packet emitted before the disarming heartbeat.
+    if flight['end'] is not None:
+        post = [s for s in samples if flight['end'] <= s[0] <= flight['end'] + 2.0]
+        if post:
+            flight['land_pos'] = (post[0][1], post[0][2], post[0][3])
+    # Keep ALL samples (caller slices to [first_arm, last_disarm] so ground waits
+    # during the other drone's launch & landing are NEVER missed!)
     win_start = flight['start'] - 5.0
     win_end = (flight['end'] + 5.0) if flight['end'] is not None else float('inf')
     flight_samples = [s for s in samples if win_start <= s[0] <= win_end]
     return dict(flight=flight, flight_count=len(airborne_flights),
                 flight_index=airborne_flights.index(flight) + 1,
-                samples=flight_samples, path=expanded)
+                samples=flight_samples, all_samples=samples, path=expanded)
 
 
 def interp_sample(samples, times, t):
@@ -287,21 +308,32 @@ def main():
     d2 = read_drone_log(a.log2, a.first_servo, a.open, a.closed, a.airborne_alt, flight_num=a.flight)
     f1, f2 = d1['flight'], d2['flight']
 
+    first_arm = min(f1['start'], f2['start'])
     first_up = min(f1['up'], f2['up'])
     end1 = f1['end'] or d1['samples'][-1][0]
     end2 = f2['end'] or d2['samples'][-1][0]
     last_end = max(end1, end2)
     both_landed = (f1['end'] is not None) and (f2['end'] is not None)
 
+    # Round 4 Item 3: Slice separation samples to [first_arm, last_end] (NOT per-flight overlap!)
+    # so D2 sitting on the ground at D1 launch & D1 disarmed during D2 landing are INCLUDED.
+    s1_full = [s for s in d1['all_samples'] if first_arm <= s[0] <= last_end]
+    s2_full = [s for s in d2['all_samples'] if first_arm <= s[0] <= last_end]
+
+    # Determine landing positions, distance from own pad, and landing order
+    order_pairs = sorted([(end1, 1, f1, d1), (end2, 2, f2, d2)], key=lambda x: x[0])
+    land_order = {order_pairs[0][1]: '1st', order_pairs[1][1]: '2nd'}
+
     print('=== TWO-DRONE FLIGHT TIMING ===')
     print(f'Drone 1 (sysid {f1["sysid"]}): flight {d1["flight_index"]}/{d1["flight_count"]}, '
-          f'take-off +{clock(f1["up"] - first_up)}, '
-          f'duration {clock(end1 - f1["up"])}'
+          f'arm +{clock(f1["start"] - first_arm)}, take-off +{clock(f1["up"] - first_up)}, '
+          f'duration {clock(end1 - f1["up"])}, landed {land_order[1]}'
           + ('' if f1['end'] else ' (NOT LANDED)'))
     print(f'Drone 2 (sysid {f2["sysid"]}): flight {d2["flight_index"]}/{d2["flight_count"]}, '
-          f'take-off +{clock(f2["up"] - first_up)}, '
-          f'duration {clock(end2 - f2["up"])}'
+          f'arm +{clock(f2["start"] - first_arm)}, take-off +{clock(f2["up"] - first_up)}, '
+          f'duration {clock(end2 - f2["up"])}, landed {land_order[2]}'
           + ('' if f2['end'] else ' (NOT LANDED)'))
+    print(f'First arming to last disarm:   {clock(last_end - first_arm)}')
     total_label = 'First take-off to last landing' if both_landed else 'First take-off to last log sample'
     total_s = last_end - first_up
     print(f'{total_label}: {clock(total_s)}')
@@ -313,8 +345,29 @@ def main():
         else:
             print('  Time check: OVER 30 min mission limit')
 
-    sep = analyze_separation_and_pad(d1['samples'], d2['samples'], first_up, last_end, a.airborne_alt)
-    print('\n=== SEPARATION & PAD CHECK ===')
+    print('\n=== LANDING POSITIONS & ORDER ===')
+    for did, f, d in ((1, f1, d1), (2, f2, d2)):
+        lp = f.get('land_pos')
+        if lp is None and d['samples']:
+            lp = d['samples'][-1][1:4]
+        hm = f.get('home')
+        if hm is None and d['samples']:
+            hm = d['samples'][0][1:3]
+        if lp is not None and hm is not None:
+            dn, de = metres(hm, lp[:2])
+            dp = math.hypot(dn, de)
+            print(f'Drone {did} ({land_order[did]} to land): '
+                  f'({lp[0]:.7f}, {lp[1]:.7f})  dist from own pad={dp:.2f} m '
+                  f'({abs(dn):.2f} m {"N" if dn >= 0 else "S"}, {abs(de):.2f} m {"E" if de >= 0 else "W"})')
+        elif lp is not None:
+            print(f'Drone {did} ({land_order[did]} to land): ({lp[0]:.7f}, {lp[1]:.7f})  pad unknown')
+        else:
+            print(f'Drone {did} ({land_order[did]} to land): landing position unknown')
+
+    sep = analyze_separation_and_pad(s1_full, s2_full, first_up, last_end, a.airborne_alt)
+    print('\n=== SEPARATION & PAD CHECK (first arming to last disarm) ===')
+    if not s1_full or not s2_full:
+        sep = None
     if sep is None:
         print('Logs do not overlap in time; cannot measure separation or pad overlap.')
     else:

@@ -25,8 +25,8 @@ echo "=== DRONE $d SIMULATOR: $alt m ==="
 cd ~/ardupilot/ArduCopter && ../Tools/autotest/sim_vehicle.py -v ArduCopter -N -w -I $i --sysid $d --use-dir "$F/drone$d" --add-param-file "$F/d$d.parm" --custom-location=$home,584,0 --out=127.0.0.1:$out --console --map
 EOF
   cat > "$F/soft$d.sh" <<EOF
-echo "=== DRONE $d MISSION SOFTWARE ==="
-cd $R && python3 nidar_ardupilot/upload_plan.py "$F/search_drone$d.plan" --port tcp:127.0.0.1:${p}2 && python3 tools/sim_survivors.py --port tcp:127.0.0.1:${p}2 --truth-port tcp:127.0.0.1:${p}3 --survivors "$F/survivors.txt" --log "$F/drone$d/nidar_logs" --allow-delivery
+echo "=== DRONE $d MISSION SOFTWARE (upload plan from GCS PLAN page) ==="
+cd $R && python3 tools/sim_survivors.py --port tcp:127.0.0.1:${p}2 --truth-port tcp:127.0.0.1:${p}3 --survivors "$F/survivors.txt" --log "$F/drone$d/nidar_logs" --allow-delivery
 EOF
   echo "Drone $d: home $home, height $alt m"
 done

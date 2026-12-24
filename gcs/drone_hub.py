@@ -25,6 +25,11 @@ CMD_SHARED_ASSIGN = 31010   # MAV_CMD_USER_1 (Stage 2)
 CMD_RELEASE_SURV = 31011    # MAV_CMD_USER_2 (Stage 2)
 CMD_PAD_CLEAR = 31012       # MAV_CMD_USER_3 (normal landing clearance)
 CMD_SET_PAD_WAIT = 31013    # MAV_CMD_USER_4 (pre-planned pad wait point)
+CMD_EXTEND_PAD_WAIT = 31014 # MAV_CMD_USER_5 (extend D2 hold while D1 airborne)
+PAD_HOLD_EXTEND_AFTER_S = 80.0   # send extend before ArduCopter 120 s hold expires
+PAD_HOLD_EXTEND_EVERY_S = 60.0   # repeat interval while D1 is still not disarmed
+PAD_HOLD_MIN_BATT_PCT = 45       # stop extending if D2 battery drops below reserve
+PAD_HOLD_MAX_MISSION_S = 26 * 60 # leave >= 2 min margin before 28 min limit
 MAV_CMD_NAV_LAND = 21       # Decision 2: ABORT when D2 <= 15 m & <= 10 m from pad
 MAV_CMD_ARM_DISARM = 400    # Round 3 Item 1: disarm if armed on ground at ABORT
 ABORT_D2_LOW_ALT_M = 15.0
@@ -84,11 +89,16 @@ class SharedDroneHub:
         self._t0_mono = time.monotonic()
         self._last_drift_warn = 0.0
 
-        # One-at-a-time normal-mission pad coordinator (Item 2)
+        # One-at-a-time normal-mission pad coordinator (Item 2 + Round 4 Item 1/2)
         self._pad_lock = threading.Lock()
         self.pad_owner = None            # None, 1, or 2
         self._pad_waiters = set()
         self._pad_clear_inflight = set()
+        self._d2_hold_started = None
+        self._d2_last_extend = 0.0
+        self.pad_wait_points = {1: None, 2: None}
+        self.pads = {1: None, 2: None}
+        self.expected_plan_spec = {1: None, 2: None}
 
         # Proximity monitor (D4)
         self.proximity_alert = None      # (dh, dv) or None
@@ -126,9 +136,26 @@ class SharedDroneHub:
             self._pad_waiters.clear()
             self._pad_clear_inflight.clear()
             self._pad_timer_pending = False
+            self._d2_hold_started = None
+            self._d2_last_extend = 0.0
         self.proximity_alert = None
         for did in (1, 2):
             self.search_started[did].clear()
+
+    def set_expected_plans(self, plans: dict):
+        """Round 4 Item 4: Store expected route (count, alt, checksum) for CHECK."""
+        for did in (1, 2):
+            spec = logic.plan_spec_from_qgc((plans or {}).get(did))
+            self.expected_plan_spec[did] = spec
+            with self.check_states[did].lock:
+                if spec is not None:
+                    self.check_states[did].expected_wp_count = spec["wp_count"]
+                    self.check_states[did].expected_alt_m_plan = spec["alt_m"]
+                    self.check_states[did].expected_csum = spec["csum"]
+                else:
+                    self.check_states[did].expected_wp_count = None
+                    self.check_states[did].expected_alt_m_plan = None
+                    self.check_states[did].expected_csum = None
 
     def set_cancel_launch_callback(self, cb):
         self._cancel_launch_cb = cb
@@ -464,6 +491,16 @@ class SharedDroneHub:
                 cst.bays_closed = False
             elif body == "NO CAMERA PICTURES":
                 cst.camera_alert = True
+            pl = logic.parse_nidar_plan_body(body)
+            if pl is not None:
+                cst.plan_ok = pl["has_plan"]
+                cst.plan_wp_count = pl["wp_count"]
+                cst.plan_alt_m = pl["alt_m"]
+                cst.plan_csum = pl["csum"]
+                if pl["bays_closed"] is not None:
+                    cst.bays_closed = pl["bays_closed"]
+                if pl["has_plan"]:
+                    cst.plan_info = f"{pl['wp_count']} pts, {pl['alt_m']:.0f} m, #{pl['csum']}"
             st_info = cc.parse_nidar_status_body(body)
             if st_info is not None:
                 fps = st_info["fps"]
@@ -535,8 +572,11 @@ class SharedDroneHub:
     # ------------------------------------------------------------------ Pad coordinator (Item 2)
     def _on_drone_pad_wait(self, did: int):
         need_timer = False
+        now = time.monotonic()
         with self._pad_lock:
             self._pad_waiters.add(did)
+            if did == 2 and self._d2_hold_started is None:
+                self._d2_hold_started = now
             if self.pad_owner is None and not getattr(self, "_pad_timer_pending", False):
                 self._pad_timer_pending = True
                 need_timer = True
@@ -548,6 +588,8 @@ class SharedDroneHub:
     def _on_drone_disarmed(self, did: int):
         with self._pad_lock:
             self._pad_waiters.discard(did)
+            if did == 2:
+                self._d2_hold_started = None
             if self.pad_owner == did:
                 self.pad_owner = None
                 self.event_cb("PAD", f"D{did} disarmed — pad released")
@@ -561,20 +603,85 @@ class SharedDroneHub:
             return d1.armed is False
 
     def _d2_safe_for_d1_pad(self) -> bool:
-        """D1 may land when D2 is disarmed, or safely holding/flying away."""
+        """Round 4 Item 2: D1 gets PAD_CLEAR for W1 -> pad ONLY when D2 is not
+        descending, dropping, or climbing within 20 m of the W1 -> H1 segment."""
         d2 = self.drones[2]
         now = time.monotonic()
         with d2.lock:
             if d2.armed is False:
                 return True
-            if d2.armed is None:
+            if d2.armed is None or not d2.is_link_ok(now):
                 return False
-            if not d2.is_link_ok(now):
+            mode = d2.mode
+            raw_state = d2.raw_state
+            alt = d2.rel_alt_m or 0.0
+            climb = abs(d2.climb_rate or 0.0)
+            spd = d2.speed_h if d2.speed_h is not None else 0.0
+            lat, lon = d2.lat, d2.lon
+        if mode == "AUTO" and raw_state in ("SEARCH", "PAD_WAIT"):
+            return True
+        if mode == "AUTO" and raw_state == "DELIVER":
+            vertical_busy = (alt < 30.0) or (climb > 0.3) or (spd < 0.5)
+            if not vertical_busy:
+                return True
+            w1 = self.pad_wait_points.get(1)
+            h1 = self.pads.get(1)
+            if w1 is not None and h1 is not None and lat is not None and lon is not None:
+                import nidar_core as nc
+                fr = nc.LocalFrame(*h1)
+                d_line = nc.seg_dist(fr.ne(lat, lon), fr.ne(*w1), (0.0, 0.0))
+                return d_line >= logic.MIN_RALLY_PAD_DIST_M
+            return False
+        if mode == "RTL" and alt >= 18.0:
+            w1 = self.pad_wait_points.get(1)
+            h1 = self.pads.get(1)
+            if alt < 30.0 and w1 is not None and h1 is not None and lat is not None and lon is not None:
+                import nidar_core as nc
+                fr = nc.LocalFrame(*h1)
+                d_line = nc.seg_dist(fr.ne(lat, lon), fr.ne(*w1), (0.0, 0.0))
+                return d_line >= logic.MIN_RALLY_PAD_DIST_M
+            return True
+        return False
+
+    def _maybe_extend_d2_hold(self):
+        """Round 4 Item 1: While link is good and D1 is NOT down, extend D2's hold
+        before its 120 s timer expires, limited by battery reserve and mission time."""
+        now_mono = time.monotonic()
+        with self._pad_lock:
+            if 2 not in self._pad_waiters or self._d2_hold_started is None:
                 return False
-            return bool(
-                (d2.mode == "AUTO" and d2.raw_state in ("SEARCH", "DELIVER", "PAD_WAIT"))
-                or (d2.mode == "RTL" and (d2.rel_alt_m or 0.0) >= 18.0)
-            )
+            if self.pad_owner == 2 or 2 in self._pad_clear_inflight:
+                return False
+            held_s = now_mono - self._d2_hold_started
+            since_ext = now_mono - self._d2_last_extend
+            if held_s < PAD_HOLD_EXTEND_AFTER_S or since_ext < PAD_HOLD_EXTEND_EVERY_S:
+                return False
+        if self._d1_safe_for_d2_pad():
+            return False
+        d2 = self.drones[2]
+        with d2.lock:
+            if not d2.is_link_ok(now_mono) or d2.abort_triggered:
+                return False
+            batt = d2.battery_pct
+            t_start = d2.took_off_at
+        if batt is not None and batt < PAD_HOLD_MIN_BATT_PCT:
+            self.event_cb("PAD", f"D2 hold NOT extended: battery {batt}% < {PAD_HOLD_MIN_BATT_PCT}%")
+            self.logger.log_command("PAD_WAIT_EXTEND", 2, "SKIPPED", f"battery {batt}%")
+            return False
+        if t_start is not None and (time.time() - t_start) >= PAD_HOLD_MAX_MISSION_S:
+            self.event_cb("PAD", "D2 hold NOT extended: near 28 min mission limit")
+            self.logger.log_command("PAD_WAIT_EXTEND", 2, "SKIPPED", "near time limit")
+            return False
+        with self._pad_lock:
+            self._d2_last_extend = now_mono
+        self.clear_acks(2, CMD_EXTEND_PAD_WAIT)
+        ok_tx = self.send_command_int(2, CMD_EXTEND_PAD_WAIT, p1=1.0,
+                                      target_comp=cc.MAV_COMP_ONBOARD_COMPUTER)
+        res = self.wait_ack(2, CMD_EXTEND_PAD_WAIT, 1.5) if ok_tx else None
+        status = "ACCEPTED" if res == 0 else ("DENIED" if res is not None else "NO_ACK")
+        self.event_cb("PAD", f"D2 hold extended (D1 still not disarmed) -> {status}")
+        self.logger.log_command("PAD_WAIT_EXTEND", 2, status, f"held {held_s:.0f}s")
+        return res == 0
 
     def _grant_pending_pad(self):
         with self._pad_lock:
@@ -588,17 +695,23 @@ class SharedDroneHub:
             elif 2 in self._pad_waiters and self._d1_safe_for_d2_pad():
                 chosen = 2
             if chosen is None:
+                need_extend_check = (2 in self._pad_waiters)
                 if not getattr(self, "_pad_timer_pending", False):
                     self._pad_timer_pending = True
                     t = threading.Timer(0.5, self._grant_pending_pad)
                     t.daemon = True
                     t.start()
-                return
-            if chosen in self._pad_clear_inflight:
-                return
-            self.pad_owner = chosen
-            self._pad_waiters.discard(chosen)
-            self._pad_clear_inflight.add(chosen)
+            else:
+                need_extend_check = False
+                if chosen in self._pad_clear_inflight:
+                    return
+                self.pad_owner = chosen
+                self._pad_waiters.discard(chosen)
+                self._pad_clear_inflight.add(chosen)
+        if chosen is None:
+            if need_extend_check:
+                self._maybe_extend_d2_hold()
+            return
         reason = "D1 always lands first" if chosen == 1 else "D1 is disarmed"
         self.event_cb("PAD", f"Granting pad landing clearance to D{chosen} ({reason})")
         self.logger.log_command("PAD_CLEAR", chosen, "GRANTED", reason)

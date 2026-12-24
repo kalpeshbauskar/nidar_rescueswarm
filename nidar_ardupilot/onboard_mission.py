@@ -25,7 +25,7 @@ os.environ.setdefault('MAVLINK20', '1')
 from pymavlink import mavutil
 from nidar_core import (LAND, item, LocalFrame, RTL, SERVO, WAYPOINT, SurvivorTracker,
                         delivery_items, delivery_seconds, inside, edge_dist, order_targets,
-                        pad_landing_items, path_inside, pixel_to_ground, seg_dist)
+                        pad_landing_items, path_inside, pixel_to_ground, plan_checksum, seg_dist)
 
 M = mavutil.mavlink
 AUTO = 3                                  # ArduCopter flight mode numbers
@@ -33,6 +33,7 @@ CMD_SHARED_ASSIGN = M.MAV_CMD_USER_1      # 31010: reserved for Stage 2
 CMD_RELEASE_SURV = M.MAV_CMD_USER_2       # 31011: reserved for Stage 2
 CMD_PAD_CLEAR = M.MAV_CMD_USER_3          # 31012: grant normal-mission pad landing
 CMD_SET_PAD_WAIT = M.MAV_CMD_USER_4       # 31013: pre-planned pad wait point (Round 3)
+CMD_EXTEND_PAD_WAIT = M.MAV_CMD_USER_5    # 31014: extend PAD_WAIT hold while D1 airborne (Round 4)
 DEFAULT_GCS_SYSID = 254
 PAD_WAIT_DIST_M = 28.0                    # >= 25 m from pads while waiting to land
 # Both drones hold 120 s (> D2's ~58 s full landing time from wait point incl. wind margin)
@@ -73,11 +74,12 @@ class Onboard:
         self.last_frame = self.told_tilt = self.asked = 0
         self.told_wrong = False
         self.frame_times = collections.deque(maxlen=60)
-        self.last_status_tx = self.last_surv_tx = 0
+        self.last_status_tx = self.last_surv_tx = self.last_plan_tx = 0
         self.surv_tx_idx = 0
         self.last_surv_snapshot = []
         self.ever_landed = False
         self.last_elapsed = 0
+        self.bays_attempted = False
         # G8: never send anything until autopilot HEARTBEAT reveals our real sysid
         self.sysid_known = False
         self.session_code = _new_session_code()
@@ -88,6 +90,7 @@ class Onboard:
         self.pad_land_seq = None
         self.pad_cleared = False
         self.wait_started_at = None
+        self.wait_extended_count = 0
         self.assigned_wait_ll = None              # Round 3: pre-planned wait point from GCS
 
     # ---------------------------------------------------------- messages
@@ -150,6 +153,25 @@ class Onboard:
                 self.say(f'pad wait pt set')
             else:
                 self._reply_gcs_ack(cmd, M.MAV_RESULT_DENIED, src_sys, src_comp)
+        elif cmd == CMD_EXTEND_PAD_WAIT:
+            # Round 4 Item 1: Reset hold timer in-place while link is good & D1 not down,
+            # capped by battery reserve and max_minutes. Without link, drone goes to rally spot.
+            elapsed = (time.time() - self.took_off_at) if self.took_off_at else 0.0
+            batt_ok = (self.battery < 0) or (self.battery >= self.a.min_battery)
+            time_ok = elapsed < (self.a.max_minutes * 60.0 - 60.0)
+            if (self.pad_wait_seq is not None and self.state == 'PAD_WAIT'
+                    and self.mode == AUTO and not self.pad_cleared
+                    and batt_ok and time_ok):
+                ok = self.jump(self.pad_wait_seq)
+                self._reply_gcs_ack(
+                    cmd, M.MAV_RESULT_ACCEPTED if ok else M.MAV_RESULT_TEMPORARILY_REJECTED,
+                    src_sys, src_comp)
+                if ok:
+                    self.wait_extended_count += 1
+                    self.wait_started_at = time.time()
+                    self.say(f'pad wait extended #{self.wait_extended_count}')
+            else:
+                self._reply_gcs_ack(cmd, M.MAV_RESULT_DENIED, src_sys, src_comp)
         elif cmd in (CMD_SHARED_ASSIGN, CMD_RELEASE_SURV):
             # Stage 1: protocol proven; full sharing logic enabled in Stage 2
             self._reply_gcs_ack(cmd, M.MAV_RESULT_UNSUPPORTED, src_sys, src_comp)
@@ -161,7 +183,8 @@ class Onboard:
         # Accept ONLY specific GCS commands from configured GCS sysid
         if src_comp != 1:
             if k == 'COMMAND_INT' and src_sys == self.gcs_sysid and msg.command in (
-                    CMD_SHARED_ASSIGN, CMD_RELEASE_SURV, CMD_PAD_CLEAR, CMD_SET_PAD_WAIT):
+                    CMD_SHARED_ASSIGN, CMD_RELEASE_SURV, CMD_PAD_CLEAR,
+                    CMD_SET_PAD_WAIT, CMD_EXTEND_PAD_WAIT):
                 self._handle_gcs_command(msg)
             return
         if k == 'HEARTBEAT':
@@ -328,8 +351,10 @@ class Onboard:
         """On the ground: hold all doors closed, and learn if the outputs are free."""
         if not self.a.allow_delivery or self.armed:
             return
+        self.bays_attempted = True
         self.bays_ok = all(self.command(M.MAV_CMD_DO_SET_SERVO, self.a.first_servo + k,
                                         self.a.closed) for k in range(5))
+        self.last_plan_tx = 0.0
         self.say('bays closed' if self.bays_ok else 'servo outputs refused, no delivery',
                  M.MAV_SEVERITY_INFO if self.bays_ok else M.MAV_SEVERITY_WARNING)
 
@@ -363,8 +388,12 @@ class Onboard:
             (n1, e1), (n2, e2), (n3, e3) = path[:3]
             L = math.dist(path[0], path[1])
             spacing = max(spacing, abs((n2 - n1) * (e3 - e1) - (e2 - e1) * (n3 - n1)) / L)
+        wps_ll = [(w.x / 1e7, w.y / 1e7) for w in wps]
+        csum = plan_checksum(wps_ll, last.z)
         self.plan = dict(frame=fr, path=path, handover=last.seq, alt=last.z, raw=items,
-                         half=spacing / 2, fence=[fr.ne(c.x / 1e7, c.y / 1e7) for c in corners])
+                         half=spacing / 2, fence=[fr.ne(c.x / 1e7, c.y / 1e7) for c in corners],
+                         wp_count=len(wps), csum=csum)
+        self.last_plan_tx = 0.0
         self.tracker = SurvivorTracker(self.a.merge, self.a.min_hits)
         self.say(f'plan ok: {len(wps)} points, {last.z:.0f} m, lane {spacing:.0f} m')
         return True
@@ -591,6 +620,16 @@ class Onboard:
             self._send_nidar_raw(
                 f'ST {st} r{self.session_code}-{self.flight_num} t={sec} s={len(snap)} k={self.used} fps={fps:.1f}'
             )
+        if now - self.last_plan_tx >= 5.0:
+            self.last_plan_tx = now
+            b_flag = ('1' if self.bays_ok else '0') if self.bays_attempted else '?'
+            if self.plan is not None:
+                # Round 4 Item 4: repeat plan height, count, checksum, and bay status every 5 s
+                self._send_nidar_raw(
+                    f"PL n={self.plan['wp_count']} z={self.plan['alt']:.0f} c={self.plan['csum']} b={b_flag}"
+                )
+            else:
+                self._send_nidar_raw(f'PL none b={b_flag}')
         if snap and self.flight_num > 0 and now - self.last_surv_tx >= 1.0:
             self.last_surv_tx = now
             idx = self.surv_tx_idx % len(snap)
@@ -643,6 +682,7 @@ class Onboard:
             self.pad_wait_seq = self.pad_land_seq = None
             self.pad_cleared = False
             self.wait_started_at = None
+            self.wait_extended_count = 0
             if self.plan is not None:
                 self.tracker = SurvivorTracker(self.a.merge, self.a.min_hits)
             self.state = 'SEARCH'
@@ -687,6 +727,7 @@ class Onboard:
         finally:
             self.say = say
         if ok and (self.plan['path'], self.plan['alt']) != old:
+            self.last_plan_tx = 0.0
             self.say('new plan read')
         if not ok:
             self.plan = None

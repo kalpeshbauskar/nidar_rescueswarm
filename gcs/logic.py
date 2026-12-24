@@ -9,6 +9,7 @@ import heapq
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -1178,11 +1179,131 @@ def make_dual_plans(boundary: list, home1: tuple, settings: PlanSettings,
             mp.write_waypoints(base, plans[did])
             files[did] = plan_path
 
+    # Round 4 Item 2: Whole-area polygons for D1 and D2 (exact half-plane clips)
+    side1, side2 = -1, +1
+    d1_area_ne = _clip_halfplane(poly_ne, c, s, best["y_div"], side1)
+    d2_area_ne = _clip_halfplane(poly_ne, c, s, best["y_div"], side2)
+    swapped_halves = False
+    swap_time_cost_min = 0.0
+
+    # Check if D2's whole area -> R2 cannot stay >= 20 m from D1's pad (e.g. pads inside D2's half)
+    d1_area_ll = [fr.ll(*p) for p in d1_area_ne] if len(d1_area_ne) >= 3 else []
+    d2_area_ll = [fr.ll(*p) for p in d2_area_ne] if len(d2_area_ne) >= 3 else []
+    r2_check = suggest_d2_rally_point(
+        boundary, home1, home2, nfz_list, alt_m=D2_RALLY_ALT_M,
+        margin_m=max(MIN_RALLY_FENCE_DIST_M, settings.margin),
+        d1_waypoints=best["wps1_ll"], d2_waypoints=best["wps2_ll"],
+        d2_area=d2_area_ll,
+    )
+    if r2_check is None and len(d1_area_ne) >= 3 and len(d2_area_ne) >= 3:
+        # Try giving D1 the half that contains the pads:
+        #   1) Try the winning (angle_deg, y_div) first (instant)
+        #   2) If that leaves gap > 0.3% or no R2, search edge-aligned & top angles + splits
+        #      for a clean swapped plan (gap <= 0.3%, overlap == 0, valid whole-area R2).
+        orig_makespan = best["makespan_min"]
+        orig_split_frac = best["split_frac"]
+        sw_trials = [(best["angle_deg"], best["y_div"], round(1.0 - orig_split_frac, 3))]
+        sw_angles = sorted(set(edge_angles) | {float(best["angle_deg"])})
+        for ang_d in sw_angles:
+            ar = math.radians(ang_d)
+            cc_, ss_ = math.cos(ar), math.sin(ar)
+            rp_ = [_rot(p, cc_, ss_) for p in poly_ne]
+            lo_, hi_ = min(p[1] for p in rp_), max(p[1] for p in rp_)
+            for frac_ in (0.35, 0.42, 0.48, 0.52, 0.58, 0.65):
+                sw_trials.append((ang_d, lo_ + frac_ * (hi_ - lo_), frac_))
+
+        best_sw = None
+        best_sw_rank = None
+        for ang_d, yd, sf in sw_trials:
+            ar = math.radians(ang_d)
+            cc_, ss_ = math.cos(ar), math.sin(ar)
+            sw_d2_ne = _clip_halfplane(poly_ne, cc_, ss_, yd, -1)
+            if len(sw_d2_ne) < 3 or nc.inside(home1_ne, sw_d2_ne):
+                continue
+            sw_d1_ne = _clip_halfplane(poly_ne, cc_, ss_, yd, +1)
+            if len(sw_d1_ne) < 3:
+                continue
+            swapped_cand = _build_swapped_candidate(
+                fr, poly_ne, nfz_ne_list, router, boundary, home1_ne, home2_ne,
+                ang_d, yd, settings,
+            )
+            if swapped_cand is None or not (swapped_cand["sp_ok_both"] and swapped_cand["fence_ok_both"]):
+                continue
+            swapped_cand["split_frac"] = sf
+            sw_d1_ll = [fr.ll(*p) for p in sw_d1_ne]
+            sw_d2_ll = [fr.ll(*p) for p in sw_d2_ne]
+            # Fast 2 m grid screen first
+            g2 = simulate_mine_grid(
+                boundary, nfz_list, swapped_cand["wps1_ll"], swapped_cand["wps2_ll"],
+                swapped_cand["ob_sp1"], swapped_cand["ob_sp2"], ar, yd, step_m=2.0,
+            )
+            if g2["overlap_count"] > 0 or g2["gap_pct"] > GAP_WARN_MAX_PCT:
+                continue
+            r2_sw = suggest_d2_rally_point(
+                boundary, home1, home2, nfz_list, alt_m=D2_RALLY_ALT_M,
+                margin_m=max(MIN_RALLY_FENCE_DIST_M, settings.margin),
+                d1_waypoints=swapped_cand["wps1_ll"], d2_waypoints=swapped_cand["wps2_ll"],
+                d2_area=sw_d2_ll,
+            )
+            if r2_sw is None:
+                continue
+            rk = (swapped_cand["makespan_min"], g2["gap_pct"])
+            if best_sw_rank is None or rk < best_sw_rank:
+                best_sw_rank = rk
+                best_sw = (swapped_cand, sw_d1_ne, sw_d2_ne, sw_d1_ll, sw_d2_ll, ar, yd, cc_, ss_)
+                # Early exit if first (same-angle) swap already passed cleanly
+                if ang_d == best["angle_deg"] and yd == best["y_div"]:
+                    break
+
+        if best_sw is not None:
+            swapped_cand, sw_d1_ne, sw_d2_ne, sw_d1_ll, sw_d2_ll, ar, yd, cc_, ss_ = best_sw
+            sw_grid = simulate_mine_grid(
+                boundary, nfz_list, swapped_cand["wps1_ll"], swapped_cand["wps2_ll"],
+                swapped_cand["ob_sp1"], swapped_cand["ob_sp2"], ar, yd, step_m=1.0,
+            )
+            if sw_grid["overlap_count"] == 0 and sw_grid["gap_pct"] <= GAP_WARN_MAX_PCT:
+                swap_time_cost_min = swapped_cand["makespan_min"] - orig_makespan
+                swapped_halves = True
+                best = swapped_cand
+                grid = sw_grid
+                d1_area_ne, d2_area_ne = sw_d1_ne, sw_d2_ne
+                d1_area_ll, d2_area_ll = sw_d1_ll, sw_d2_ll
+                rp_sw = [_rot(p, cc_, ss_) for p in poly_ne]
+                div_segs = _scanline_intervals(rp_sw, yd)
+                div_lines_ll = [(fr.ll(*_unrot((a_, yd), cc_, ss_)),
+                                 fr.ll(*_unrot((b_, yd), cc_, ss_))) for a_, b_ in div_segs]
+                plans = {
+                    1: _build_qgc_plan(boundary, home1, best["wps1_ll"], settings.alt1, settings.speed, settings.hold),
+                    2: _build_qgc_plan(boundary, home2, best["wps2_ll"], settings.alt2, settings.speed, settings.hold),
+                }
+                infos[1]["waypoints"] = best["wps1_ll"]
+                infos[2]["waypoints"] = best["wps2_ll"]
+                infos[1]["area_ha"], infos[2]["area_ha"] = best["area1"], best["area2"]
+                infos[1]["lanes"], infos[2]["lanes"] = best["lanes1"], best["lanes2"]
+                infos[1]["lane"], infos[2]["lane"] = best["step1"], best["step2"]
+                infos[1]["onboard_spacing"], infos[2]["onboard_spacing"] = best["ob_sp1"], best["ob_sp2"]
+                infos[1]["metres"], infos[2]["metres"] = best["t1"]["dist_m"], best["t2"]["dist_m"]
+                infos[1]["search_min"], infos[2]["search_min"] = best["t1"]["search_min"], best["t2"]["search_min"]
+                infos[1]["minutes"], infos[2]["minutes"] = best["t1"]["total_min"], best["t2"]["total_min"]
+                infos[1]["batt_pct"], infos[2]["batt_pct"] = best["t1"]["batt_pct"], best["t2"]["batt_pct"]
+                infos[1]["fence_dist_m"], infos[2]["fence_dist_m"] = best["fence_dist1"], best["fence_dist2"]
+                min_fence_all = min(best["fence_dist1"], best["fence_dist2"])
+                if out_dir:
+                    for did in (1, 2):
+                        base = os.path.join(out_dir, f"search_drone{did}")
+                        with open(base + ".plan", "w", encoding="utf-8") as fh:
+                            json.dump(plans[did], fh, indent=1)
+                        mp.write_waypoints(base, plans[did])
+
     return {
         "plans": plans, "infos": infos,
         "source": best["source"],
         "angle_deg": best["angle_deg"], "split_frac": best["split_frac"],
+        "y_div": best["y_div"],
         "div_lines_ll": div_lines_ll,
+        "d1_area_ll": d1_area_ll, "d2_area_ll": d2_area_ll,
+        "swapped_halves": swapped_halves,
+        "swap_time_cost_min": swap_time_cost_min,
         "makespan_min": best["makespan_min"],
         "old_total_min": old_total_min,
         "old_valid": old_valid,
@@ -1350,6 +1471,12 @@ class DroneCheckState:
             self.params = {}
             self.plan_ok = None
             self.plan_info = None
+            self.plan_wp_count = None
+            self.plan_alt_m = None
+            self.plan_csum = None
+            self.expected_wp_count = None
+            self.expected_alt_m_plan = None
+            self.expected_csum = None
             self.bays_closed = None
             self.cam_fps = None
             self.camera_alert = False
@@ -1382,6 +1509,12 @@ class DroneCheckState:
                 "params": dict(self.params),
                 "plan_ok": self.plan_ok,
                 "plan_info": self.plan_info,
+                "plan_wp_count": self.plan_wp_count,
+                "plan_alt_m": self.plan_alt_m,
+                "plan_csum": self.plan_csum,
+                "expected_wp_count": self.expected_wp_count,
+                "expected_alt_m_plan": self.expected_alt_m_plan,
+                "expected_csum": self.expected_csum,
                 "bays_closed": self.bays_closed,
                 "cam_fps": self.cam_fps,
                 "camera_alert": self.camera_alert,
@@ -1493,11 +1626,35 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
                     f"{ra / 100:.0f} m (obs {obs_m:.1f} m, +{ra / 100.0 - obs_m:.1f} m clear)"))
 
     po = snap["plan_ok"]
+    p_cnt, p_alt, p_csum = snap.get("plan_wp_count"), snap.get("plan_alt_m"), snap.get("plan_csum")
+    e_cnt, e_alt, e_csum = snap.get("expected_wp_count"), snap.get("expected_alt_m_plan"), snap.get("expected_csum")
     if po is None:
         out.append(("plan_ok", "Plan OK", "GREY", "no data"))
+    elif not po:
+        out.append(("plan_ok", "Plan OK", "RED", snap["plan_info"] or "FAIL"))
+    elif e_csum is not None:
+        # Round 4 Item 4: strict height, waypoint count & checksum comparison vs app plan
+        if p_csum is None or p_cnt is None or p_alt is None:
+            out.append(("plan_ok", "Plan OK", "RED",
+                        f"waiting for route checksum ({snap['plan_info'] or 'old msg'})"))
+        else:
+            mism = []
+            if abs(p_alt - e_alt) > 0.5:
+                mism.append(f"alt {p_alt:.0f}m vs {e_alt:.0f}m")
+            if p_cnt != e_cnt:
+                mism.append(f"{p_cnt} vs {e_cnt} pts")
+            if p_csum != e_csum:
+                mism.append(f"csum {p_csum}!={e_csum}")
+            if mism:
+                out.append(("plan_ok", "Plan OK", "RED", "WRONG ROUTE: " + ", ".join(mism)))
+            else:
+                out.append(("plan_ok", "Plan OK", "GREEN",
+                            f"{p_cnt} pts, {p_alt:.0f} m, #{p_csum}"))
     else:
-        out.append(("plan_ok", "Plan OK", "GREEN" if po else "RED",
-                    snap["plan_info"] or ("OK" if po else "FAIL")))
+        detail = (f"{p_cnt} pts, {p_alt:.0f} m, #{p_csum}"
+                  if (p_cnt is not None and p_alt is not None and p_csum is not None)
+                  else (snap["plan_info"] or "OK"))
+        out.append(("plan_ok", "Plan OK", "GREEN", detail))
 
     bc = snap["bays_closed"]
     if bc is None:
@@ -1568,7 +1725,204 @@ def evaluate_drone_checks(snap: dict, peer_snap: dict, expected_alt_m: float,
 
 
 # ---------------------------------------------------------------------------
-# D2 ABORT Rally Point Helpers (Stage 1 Round 2, Decision 4)
+# Round 4 Item 4: Plan checksum & repeated PL status message parser
+# ---------------------------------------------------------------------------
+_RE_PL = re.compile(r"^PL\s+n=(\d+)\s+z=(\d+(?:\.\d+)?)\s+c=([0-9a-fA-F]{8})\s+b=([01?])$")
+_RE_PL_NONE = re.compile(r"^PL\s+none\s+b=([01?])$")
+
+
+def parse_nidar_plan_body(body: str):
+    """Parses repeated 5 s 'PL ...' statustext body (after stripping 'NIDAR ')."""
+    m = _RE_PL.match(body.strip())
+    if m:
+        b = m.group(4)
+        return {
+            "has_plan": True,
+            "wp_count": int(m.group(1)),
+            "alt_m": float(m.group(2)),
+            "csum": m.group(3).lower(),
+            "bays_closed": True if b == "1" else (False if b == "0" else None),
+        }
+    m2 = _RE_PL_NONE.match(body.strip())
+    if m2:
+        b = m2.group(1)
+        return {
+            "has_plan": False,
+            "wp_count": None,
+            "alt_m": None,
+            "csum": None,
+            "bays_closed": True if b == "1" else (False if b == "0" else None),
+        }
+    return None
+
+
+def plan_spec_from_qgc(plan: dict):
+    """Computes (wp_count, alt_m, csum) matching onboard_mission.py's load_plan()."""
+    if not plan or "mission" not in plan:
+        return None
+    items = plan["mission"].get("items", [])
+    end = next((n for n, it in enumerate(items) if it.get("command") == nc.RTL), None)
+    if end is not None:
+        items = items[:end + 1]
+    wps = [it for it in items if it.get("command") == nc.WAYPOINT]
+    if not wps:
+        return None
+    wps_ll = [(float(it["params"][4]), float(it["params"][5])) for it in wps]
+    alt_m = float(wps[-1].get("Altitude", wps[-1]["params"][6]))
+    return {
+        "wp_count": len(wps_ll),
+        "alt_m": alt_m,
+        "csum": nc.plan_checksum(wps_ll, alt_m),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Round 4 Item 2: Whole-Area Polygon & Convex Hull Helpers
+# ---------------------------------------------------------------------------
+def _clip_halfplane(poly_ne, c, s, y_div, side):
+    """Sutherland-Hodgman clip of poly_ne to half-plane side*(y_rot - y_div) >= 0."""
+    if not poly_ne:
+        return []
+
+    def y_signed(p):
+        return side * ((-p[0] * s + p[1] * c) - y_div)
+
+    out = []
+    n = len(poly_ne)
+    for i in range(n):
+        a = poly_ne[i - 1]
+        b = poly_ne[i]
+        da, db = y_signed(a), y_signed(b)
+        a_in, b_in = da >= 0.0, db >= 0.0
+        if a_in and b_in:
+            out.append(b)
+        elif a_in and not b_in:
+            t = da / (da - db) if (da - db) != 0 else 0.0
+            out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+        elif not a_in and b_in:
+            t = da / (da - db) if (da - db) != 0 else 0.0
+            out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+            out.append(b)
+    return out
+
+
+def _convex_hull(pts):
+    """Monotone chain convex hull of 2D points."""
+    uniq = sorted(set((float(p[0]), float(p[1])) for p in pts))
+    if len(uniq) <= 2:
+        return uniq
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in uniq:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _d2_area_rally_clearance_to_h1(d2_area_ne, r2_ne, h1_ne):
+    """Exact minimum distance from H1 to ANY straight line from ANY point in D2's
+    whole area polygon to R2 (0.0 if H1 is inside hull(A2 U {R2}))."""
+    if not d2_area_ne:
+        return math.dist(h1_ne, r2_ne)
+    hull = _convex_hull(list(d2_area_ne) + [r2_ne])
+    if len(hull) < 3:
+        return min(nc.seg_dist(h1_ne, p, r2_ne) for p in d2_area_ne)
+    if nc.inside(h1_ne, hull):
+        return 0.0
+    return nc.edge_dist(h1_ne, hull)
+
+
+def _point_to_poly_clearance(p, poly_ne):
+    """Signed-like clearance: 0.0 if inside poly_ne, else min distance to boundary."""
+    if not poly_ne or len(poly_ne) < 3:
+        return float("inf")
+    if nc.inside(p, poly_ne):
+        return 0.0
+    return nc.edge_dist(p, poly_ne)
+
+
+def _seg_crosses_poly(a, b, poly_ne):
+    """True if segment a-b intersects or enters poly_ne."""
+    if not poly_ne or len(poly_ne) < 3:
+        return False
+    if nc.inside(a, poly_ne) or nc.inside(b, poly_ne):
+        return True
+    mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+    if nc.inside(mid, poly_ne):
+        return True
+    for i in range(len(poly_ne)):
+        if _seg_to_seg_dist(a, b, poly_ne[i - 1], poly_ne[i]) == 0.0:
+            return True
+    return False
+
+
+def _build_swapped_candidate(fr, poly_ne, nfz_ne_list, router, boundary_ll,
+                             home1_ne, home2_ne, angle_deg, y_div, settings):
+    """Re-plans lanes with D1 assigned to +1 half (>= y_div) and D2 to -1 half (<= y_div)."""
+    a = math.radians(angle_deg)
+    c, s = math.cos(a), math.sin(a)
+    rot_poly = [_rot(p, c, s) for p in poly_ne]
+    rot_nfzs = [[_rot(p, c, s) for p in nf] for nf in nfz_ne_list]
+    lo = min(p[1] for p in rot_poly)
+    hi = max(p[1] for p in rot_poly)
+    sp1_t = max(nc.swath(settings.alt1, settings.hfov) * (1.0 - settings.overlap / 100.0),
+                2.0 * MIN_HALF_LANE_ONBOARD + 0.05)
+    sp2_t = max(nc.swath(settings.alt2, settings.hfov) * (1.0 - settings.overlap / 100.0),
+                2.0 * MIN_HALF_LANE_ONBOARD + 0.05)
+    runs1, step1 = _build_half_lanes(rot_poly, rot_nfzs, y_div, hi, sp1_t, settings.margin, poly_ne, c, s)
+    runs2, step2 = _build_half_lanes(rot_poly, rot_nfzs, lo, y_div, sp2_t, settings.margin, poly_ne, c, s)
+    if not runs1 or not runs2:
+        return None
+    r1 = SafeRouter(poly_ne, nfz_ne_list, settings.margin, NFZ_MARGIN_M, half_constraint=(c, s, y_div, +1))
+    r2 = SafeRouter(poly_ne, nfz_ne_list, settings.margin, NFZ_MARGIN_M, half_constraint=(c, s, y_div, -1))
+    wps1_ne, pair1_ok, bad1 = _order_and_route_lanes(runs1, c, s, r1, home1_ne)
+    if bad1 > 0:
+        wps1_ne, pair1_ok, bad1 = _order_and_route_lanes(runs1, c, s, router, home1_ne)
+    wps2_ne, pair2_ok, bad2 = _order_and_route_lanes(runs2, c, s, r2, home2_ne)
+    if bad2 > 0:
+        wps2_ne, pair2_ok, bad2 = _order_and_route_lanes(runs2, c, s, router, home2_ne)
+    if len(wps1_ne) < 3 or len(wps2_ne) < 3:
+        return None
+    wps1_ll = [fr.ll(*p) for p in wps1_ne]
+    wps2_ll = [fr.ll(*p) for p in wps2_ne]
+    ob_sp1 = onboard_computed_spacing(wps1_ll, boundary_ll)
+    ob_sp2 = onboard_computed_spacing(wps2_ll, boundary_ll)
+    sp1_ok = pair1_ok and abs(ob_sp1 - step1) <= 0.6
+    sp2_ok = pair2_ok and abs(ob_sp2 - step2) <= 0.6
+    fd1 = min_route_fence_dist(wps1_ne, home1_ne, poly_ne)
+    fd2 = min_route_fence_dist(wps2_ne, home2_ne, poly_ne)
+    t1 = _estimate_drone_times(wps1_ne, home1_ne, settings.alt1, settings.speed, settings.hold)
+    t2 = _estimate_drone_times(wps2_ne, home2_ne, settings.alt2, settings.speed, settings.hold)
+    return {
+        "source": "new_swapped",
+        "angle_deg": angle_deg, "angle_rad": a, "y_div": y_div,
+        "split_frac": 0.5,
+        "makespan_min": max(t1["total_min"], t2["total_min"]),
+        "sp_ok_both": sp1_ok and sp2_ok,
+        "fence_ok_both": (fd1 >= settings.margin - 0.1) and (fd2 >= settings.margin - 0.1),
+        "fence_dist1": fd1, "fence_dist2": fd2,
+        "wps1_ne": wps1_ne, "wps2_ne": wps2_ne,
+        "wps1_ll": wps1_ll, "wps2_ll": wps2_ll,
+        "step1": step1, "step2": step2, "ob_sp1": ob_sp1, "ob_sp2": ob_sp2,
+        "t1": t1, "t2": t2,
+        "area1": _half_area_ha(rot_poly, rot_nfzs, y_div, hi),
+        "area2": _half_area_ha(rot_poly, rot_nfzs, lo, y_div),
+        "lanes1": sum(1 for r in runs1 if r),
+        "lanes2": sum(1 for r in runs2 if r),
+    }
+
+
+# ---------------------------------------------------------------------------
+# D2 ABORT Rally Point Helpers (Stage 1 Round 2 Decision 4 + Round 4 Item 2)
 # ---------------------------------------------------------------------------
 def _min_dist_to_d1_corridor(rp_ne, h1_ne, d1_pts_ne):
     """Smallest sideways distance from rp_ne to every straight line between
@@ -1580,12 +1934,14 @@ def _min_dist_to_d1_corridor(rp_ne, h1_ne, d1_pts_ne):
 
 def validate_d2_rally_point(rally_ll, boundary, home1, home2, nfz_list=None,
                             margin_m: float = MIN_RALLY_FENCE_DIST_M,
-                            rally_limit_km=None, d1_waypoints=None):
+                            rally_limit_km=None, d1_waypoints=None, d2_area=None):
     """Validate D2's ABORT rally point:
       - inside boundary, >= max(5 m, margin) inside fence
       - >= 20 m from both pads
       - outside all no-fly zones (+ margin)
       - >= 20 m sideways from every straight line between D1's positions and D1's pad
+      - if d2_area given: every straight line from ANY point in D2's WHOLE area to R2
+        must stay >= 20 m from D1's pad
       - within RALLY_LIMIT_KM
     """
     if not rally_ll or not boundary or not home1 or not home2:
@@ -1624,6 +1980,11 @@ def validate_d2_rally_point(rally_ll, boundary, home1, home2, nfz_list=None,
         d_corr = _min_dist_to_d1_corridor(rp, h1, d1_pts)
         if d_corr < MIN_RALLY_D1_PATH_DIST_M:
             return False, f"Too close to D1's way home ({d_corr:.1f} m < {MIN_RALLY_D1_PATH_DIST_M:.0f} m)", d_pad, d_fence
+    if d2_area and len(d2_area) >= 3:
+        d2_area_ne = [fr.ne(*p) for p in d2_area]
+        d_h1_area = _d2_area_rally_clearance_to_h1(d2_area_ne, rp, h1)
+        if d_h1_area < MIN_RALLY_PAD_DIST_M:
+            return False, f"D2 area->R2 passes {d_h1_area:.1f} m from D1 pad (< {MIN_RALLY_PAD_DIST_M:.0f} m)", d_pad, d_fence
     if rally_limit_km is not None and d2 > rally_limit_km * 1000.0 - 5.0:
         return False, f"Rally point exceeds RALLY_LIMIT_KM ({d2:.0f} m vs {rally_limit_km * 1000:.0f} m)", d_pad, d_fence
     return True, f"OK ({d_pad:.1f} m from pads, {d_fence:.1f} m from fence)", d_pad, d_fence
@@ -1631,9 +1992,11 @@ def validate_d2_rally_point(rally_ll, boundary, home1, home2, nfz_list=None,
 
 def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float = D2_RALLY_ALT_M,
                            margin_m: float = MIN_RALLY_FENCE_DIST_M,
-                           d1_waypoints=None, d2_waypoints=None):
+                           d1_waypoints=None, d2_waypoints=None, d2_area=None):
     """Suggest a valid clear rally point for D2:
       - >= 20 m from both pads & >= 20 m sideways from every D1 straight line home
+      - if d2_area provided: every straight line from ANY point in D2's whole area to R2
+        stays >= 20 m from D1's pad
       - >= max(5 m, margin) inside fence & outside NFZs
       - prefers D2's side of the field (closest to D2 centroid while near H2)
     Returns (lat, lon, D2_RALLY_ALT_M) or None if no spot fits.
@@ -1664,11 +2027,11 @@ def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float =
         while e <= max_e - margin_m:
             cand_ll = fr.ll(n, e)
             ok, _, _, _ = validate_d2_rally_point(
-                cand_ll, boundary, home1, home2, nfz_list, margin_m, d1_waypoints=d1_waypoints
+                cand_ll, boundary, home1, home2, nfz_list, margin_m,
+                d1_waypoints=d1_waypoints, d2_area=d2_area,
             )
             if ok:
                 d_h2 = math.dist((n, e), h2)
-                # Prefer D2's side of the field AND reasonably close to H2
                 side_pen = 0.0
                 if d2_ctr and d1_ctr:
                     if math.dist((n, e), d2_ctr) > math.dist((n, e), d1_ctr):
@@ -1683,11 +2046,14 @@ def suggest_d2_rally_point(boundary, home1, home2, nfz_list=None, alt_m: float =
 
 
 def suggest_pad_wait_points(boundary, home1, home2, nfz_list=None,
-                            d1_waypoints=None, d2_waypoints=None, margin_m: float = 5.0):
-    """Round 3 Item 5: Pick (w1, w2) pad wait points BEFORE take-off:
+                            d1_waypoints=None, d2_waypoints=None, margin_m: float = 5.0,
+                            d1_area=None, d2_area=None):
+    """Round 3 Item 5 + Round 4 Item 2: Pick (w1, w2) pad wait points BEFORE take-off:
       - both inside fence by >= margin_m & outside NFZs
       - each >= 25 m from BOTH pads
       - >= 25 m from EACH OTHER
+      - W1 on D1's side, >= 20 m from D2's WHOLE area polygon (if d2_area provided)
+        and D1's straight line to W1 must NOT cross D2's area
       - D2's wait point >= 20 m sideways from every D1 straight line home
     Returns (dict {1: (lat, lon), 2: (lat, lon)} or None, ok: bool, msg: str).
     """
@@ -1698,6 +2064,8 @@ def suggest_pad_wait_points(boundary, home1, home2, nfz_list=None,
     h2 = fr.ne(*home2)
     b_ne = [fr.ne(*p) for p in boundary]
     nfzs_ne = [[fr.ne(*p) for p in nf] for nf in (nfz_list or []) if len(nf) >= 3]
+    d1_area_ne = [fr.ne(*p) for p in d1_area] if (d1_area and len(d1_area) >= 3) else None
+    d2_area_ne = [fr.ne(*p) for p in d2_area] if (d2_area and len(d2_area) >= 3) else None
     d1_pts = []
     if d1_waypoints:
         wps_ne = [fr.ne(*p) for p in d1_waypoints]
@@ -1729,7 +2097,24 @@ def suggest_pad_wait_points(boundary, home1, home2, nfz_list=None,
 
     d1_ref = fr.ne(*d1_waypoints[-1]) if d1_waypoints else h1
     d2_ref = fr.ne(*d2_waypoints[-1]) if d2_waypoints else h2
-    w1_cands = sorted(cands, key=lambda p: math.dist(p, h1) + 0.3 * math.dist(p, d1_ref))[:20]
+    # Round 4 Item 2: W1 MUST be on D1's side, >= 20 m from D2's WHOLE area,
+    # and D1's straight line from D1's waypoints/area to W1 must not cross D2's area.
+    w1_valid = list(cands)
+    if d2_area_ne is not None:
+        w1_filtered = []
+        for p in cands:
+            if _point_to_poly_clearance(p, d2_area_ne) < MIN_RALLY_PAD_DIST_M:
+                continue
+            if d1_area_ne is not None and not nc.inside(p, d1_area_ne):
+                continue
+            if _seg_crosses_poly(d1_ref, p, d2_area_ne):
+                continue
+            w1_filtered.append(p)
+        if not w1_filtered:
+            return None, False, "NO VALID D1 PAD WAIT: none is >= 20 m from D2's whole area on D1's side"
+        w1_valid = w1_filtered
+    w1_cands = sorted(w1_valid, key=lambda p: math.dist(p, h1) + 0.3 * math.dist(p, d1_ref))[:20]
+
     w2_valid = [
         p for p in cands
         if (not d1_pts or _min_dist_to_d1_corridor(p, h1, d1_pts) >= MIN_RALLY_D1_PATH_DIST_M)
@@ -1751,10 +2136,12 @@ def suggest_pad_wait_points(boundary, home1, home2, nfz_list=None,
     if best_pair is None:
         return None, False, "NO VALID PAD WAIT PAIR: cannot separate W1 and W2 by >= 25 m"
     w1_ll, w2_ll = fr.ll(*best_pair[0]), fr.ll(*best_pair[1])
+    extra = (f", W1->D2area={_point_to_poly_clearance(best_pair[0], d2_area_ne):.0f} m"
+             if d2_area_ne is not None else "")
     return (
         {1: w1_ll, 2: w2_ll},
         True,
-        f"OK (W1-W2={math.dist(*best_pair):.0f} m, pads>={min(math.dist(best_pair[0], h1), math.dist(best_pair[1], h2)):.0f} m)",
+        f"OK (W1-W2={math.dist(*best_pair):.0f} m, pads>={min(math.dist(best_pair[0], h1), math.dist(best_pair[1], h2)):.0f} m{extra})",
     )
 
 
@@ -1960,6 +2347,14 @@ class CheckMonitor:
                             st.cam_fps, st.last_st_time = fps, time.monotonic()
                             if fps > 0.0:
                                 st.camera_alert = False
+                        pl = parse_nidar_plan_body(body)
+                        if pl is not None:
+                            st.plan_ok = pl["has_plan"]
+                            st.plan_wp_count = pl["wp_count"]
+                            st.plan_alt_m = pl["alt_m"]
+                            st.plan_csum = pl["csum"]
+                            if pl["bays_closed"] is not None:
+                                st.bays_closed = pl["bays_closed"]
                 continue
 
             if src_comp != 1:

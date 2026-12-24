@@ -220,9 +220,13 @@ class GcsMainWindow(QMainWindow):
     def _on_plans_updated(self, plans: dict, _infos: dict, settings):
         self.check_page.set_plan_targets(settings.alt1, settings.alt2, settings.speed)
         self.fly_page.set_plans(plans)
+        self.hub.set_expected_plans(plans)
         self.launcher.d1_search_alt_m = float(settings.alt1)
         if self.plan_page.home1 and self.plan_page.home2:
             self.launcher.pads = {1: self.plan_page.home1, 2: self.plan_page.home2}
+            self.hub.pads = {1: self.plan_page.home1, 2: self.plan_page.home2}
+        if self.plan_page.wait_points:
+            self.hub.pad_wait_points = dict(self.plan_page.wait_points)
 
     def _on_mission_started(self):
         # G6: Clear all lists/timers/report state from any previous flight

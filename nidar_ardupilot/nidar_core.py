@@ -3,6 +3,7 @@ import math
 import re
 import statistics
 import zipfile
+import zlib
 
 EARTH = 6378137.0
 
@@ -126,6 +127,17 @@ def lanes(poly, spacing, margin, part, parts):
             out += [(xa * c - y * s, xa * s + y * c),
                     (xb * c - y * s, xb * s + y * c)]
     return out, step
+
+
+def plan_checksum(wps_ll, alt_m):
+    """Deterministic 8-char hex CRC32 of a search route (count, height, waypoints).
+
+    Shared between onboard_mission.py and gcs/logic.py so CHECK can prove the
+    exact planned route (not an older file or different height) is on the Pixhawk.
+    """
+    pts = [(round(float(lat), 6), round(float(lon), 6)) for lat, lon in wps_ll]
+    payload = f"{len(pts)}|{float(alt_m):.1f}|" + ";".join(f"{a:.6f},{b:.6f}" for a, b in pts)
+    return f"{zlib.crc32(payload.encode('ascii')) & 0xFFFFFFFF:08x}"
 
 
 def item(cmd, lat=0, lon=0, alt=0, p1=0, p2=0, p3=0, p4=0):
