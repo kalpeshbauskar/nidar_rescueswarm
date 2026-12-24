@@ -1,0 +1,639 @@
+"""Single shared MAVLink connection per drone for ALL GCS pages (Plan, Check, Fly, Report).
+
+Opens each drone's port ONCE so Plan uploads, Check parameter queries, Fly telemetry,
+Report data, Start Mission, and Abort never clash on UDP ports.
+Reuses control_centre.py classes directly without editing control_centre.py.
+"""
+import collections
+import math
+import os
+import sys
+import threading
+import time
+from urllib.parse import urlparse
+
+os.environ.setdefault("MAVLINK20", "1")
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import control_centre as cc
+from gcs import logic
+
+
+def is_local_127_endpoint(port: str) -> bool:
+    """Strictly True ONLY for network endpoints hosted on 127.0.0.1."""
+    if not port:
+        return False
+    if "://" in port:
+        parsed = urlparse(port)
+        return parsed.scheme.lower() in ("tcp", "udp", "udpin", "udpout") and parsed.hostname == "127.0.0.1"
+    parts = port.split(":")
+    return (
+        len(parts) == 3
+        and parts[0].lower() in ("tcp", "udp", "udpin", "udpout")
+        and parts[1] == "127.0.0.1"
+        and parts[2].isdigit()
+    )
+
+
+class SharedDroneHub:
+    """Owns ONE pymavlink connection per drone and fans data out to all 4 pages."""
+
+    def __init__(self, ports: dict, logger: cc.SessionLogger, event_cb, on_first_takeoff):
+        self.ports = {1: ports[1], 2: ports[2]}
+        self.logger = logger
+        self.event_cb = event_cb
+        self.on_first_takeoff = on_first_takeoff
+
+        # Shared state models reused directly from control_centre.py + gcs/logic.py
+        self.drones = {1: cc.DroneTelemetry(1, 1), 2: cc.DroneTelemetry(2, 2)}
+        self.check_states = {1: logic.DroneCheckState(1, 1), 2: logic.DroneCheckState(2, 2)}
+        self.survivors = cc.SurvivorRegistry(cc.DUP_RADIUS_M)
+
+        self.conns = {}
+        self.send_locks = {1: threading.Lock(), 2: threading.Lock()}
+        self.running = False
+        self._threads = []
+
+        # Per-drone mailboxes routed by the single reader thread
+        self._mission_boxes = {
+            1: collections.defaultdict(collections.deque),
+            2: collections.defaultdict(collections.deque),
+        }
+        self._mission_cond = {1: threading.Condition(), 2: threading.Condition()}
+        self._ack_boxes = {1: collections.deque(maxlen=64), 2: collections.deque(maxlen=64)}
+        self._ack_cond = {1: threading.Condition(), 2: threading.Condition()}
+
+        # Track whether 'NIDAR search started' arrived for each drone
+        self.search_started = {1: threading.Event(), 2: threading.Event()}
+
+        # Abort control
+        self._abort_lock = threading.Lock()
+        self._abort_active = False
+        self._cancel_launch_cb = None
+
+    def set_cancel_launch_callback(self, cb):
+        self._cancel_launch_cb = cb
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        for did in (1, 2):
+            t = threading.Thread(target=self._run_drone, args=(did,), daemon=True, name=f"HubD{did}")
+            t.start()
+            self._threads.append(t)
+
+    def stop(self):
+        self.running = False
+        for did in (1, 2):
+            with self._mission_cond[did]:
+                self._mission_cond[did].notify_all()
+            with self._ack_cond[did]:
+                self._ack_cond[did].notify_all()
+        for conn in list(self.conns.values()):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self.conns.clear()
+
+    def _run_drone(self, did: int):
+        from pymavlink import mavutil
+
+        M = mavutil.mavlink
+        drone = self.drones[did]
+        cst = self.check_states[did]
+        port = self.ports[did]
+        expected_sysid = did
+
+        self.event_cb(f"D{did}", f"Shared hub listening on {port} (expecting sysid {expected_sysid})")
+        self.logger.log_message(f"D{did}_LINK", f"Opening shared link {port}", drone_id=did)
+
+        try:
+            conn = mavutil.mavlink_connection(port, source_system=254,
+                                              source_component=M.MAV_COMP_ID_MISSIONPLANNER)
+        except Exception as e:
+            self.event_cb(f"D{did}_ERR", f"Cannot open {port}: {e}")
+            self.logger.log_message(f"D{did}_ERR", f"Cannot open {port}: {e}", drone_id=did)
+            return
+
+        self.conns[did] = conn
+        asked_streams = False
+        asked_params_at = 0.0
+        was_link_ok = False
+        last_hb_out = 0.0
+
+        while self.running:
+            now = time.monotonic()
+            if now - last_hb_out >= 1.0:
+                last_hb_out = now
+                try:
+                    with self.send_locks[did]:
+                        conn.mav.heartbeat_send(M.MAV_TYPE_GCS, M.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                except Exception:
+                    pass
+
+            if was_link_ok and not drone.is_link_ok(now):
+                was_link_ok = False
+                self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s)")
+                self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)", drone_id=did)
+
+            if cst.sysid is not None and (now - asked_params_at) >= 3.0:
+                with cst.lock:
+                    missing = [n for n in logic.PARAM_NAMES if n not in cst.params]
+                if missing:
+                    asked_params_at = now
+                    for name in missing:
+                        self._send_param_read(conn, did, expected_sysid, name)
+
+            try:
+                msg = conn.recv_match(blocking=True, timeout=0.05)
+            except Exception as e:
+                if self.running:
+                    self.event_cb(f"D{did}_ERR", f"MAVLink read error: {e}")
+                time.sleep(0.1)
+                continue
+            if msg is None:
+                continue
+            mtype = msg.get_type()
+            if mtype == "BAD_DATA":
+                continue
+
+            src_sys = msg.get_srcSystem()
+            src_comp = msg.get_srcComponent()
+
+            if src_sys != expected_sysid:
+                with cst.lock:
+                    cst.wrong_sysid = src_sys
+                with drone.lock:
+                    if drone.wrong_sysid_seen != src_sys:
+                        drone.wrong_sysid_seen = src_sys
+                        self.event_cb(f"D{did}_ERR",
+                                      f"Ignoring unexpected sysid {src_sys} (expected {expected_sysid})")
+                continue
+
+            # Route STATUSTEXT from both autopilot (1) and Jetson onboard computer (191)
+            if mtype == "STATUSTEXT":
+                if src_comp in (1, cc.MAV_COMP_ONBOARD_COMPUTER):
+                    raw_text = msg.text if isinstance(msg.text, str) else msg.text.decode("utf-8", "replace")
+                    txt = raw_text.strip("\x00 ").strip()
+                    if not cc.is_hidden_statustext(txt):
+                        cc.handle_nidar_statustext(
+                            drone, self.survivors, self.logger, self.event_cb,
+                            self.on_first_takeoff, txt, severity=getattr(msg, "severity", None),
+                        )
+                        self._mirror_statustext_to_check(did, cst, txt)
+                continue
+
+            if src_comp != 1:
+                continue
+
+            # Route mission/fence protocol packets to Plan uploader mailbox
+            if mtype in ("MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK",
+                         "MISSION_COUNT", "MISSION_ITEM_INT"):
+                with self._mission_cond[did]:
+                    self._mission_boxes[did][mtype].append(msg)
+                    self._mission_cond[did].notify_all()
+                continue
+
+            now = time.monotonic()
+            changed = False
+            if mtype == "HEARTBEAT":
+                if msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
+                    continue
+                was_ok = drone.is_link_ok(now)
+                with drone.lock:
+                    drone.last_heartbeat = now
+                    drone.hb_times.append(now)
+                    drone.sysid = src_sys
+                    drone.mode_num = int(msg.custom_mode)
+                    drone.mode = cc.ARDUPILOT_MODES.get(drone.mode_num, f"MODE_{drone.mode_num}")
+                    new_armed = bool(msg.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
+                    if drone.armed is True and new_armed is False and drone.had_flight:
+                        if drone.finished_at is None:
+                            drone.finished_at = now
+                        drone.raw_state = "LANDED"
+                    drone.armed = new_armed
+                    conn.target_system = src_sys
+                    conn.target_component = 1
+                with cst.lock:
+                    cst.last_heartbeat = now
+                    cst.sysid = src_sys
+                    cst.wrong_sysid = None
+                if not was_ok:
+                    was_link_ok = True
+                    self.event_cb(f"D{did}", f"LINK OK (sysid {src_sys})")
+                    self.logger.log_message(f"D{did}_LINK", f"LINK OK (sysid {src_sys})", drone_id=did)
+                if not asked_streams:
+                    asked_streams = True
+                    self._request_streams(conn, did, src_sys, M)
+                    self.refresh_params(did)
+                    asked_params_at = now
+                changed = True
+
+            elif mtype == "GLOBAL_POSITION_INT":
+                lat, lon = msg.lat / 1e7, msg.lon / 1e7
+                rel_alt = msg.relative_alt / 1000.0
+                vx, vy, vz = msg.vx / 100.0, msg.vy / 100.0, msg.vz / 100.0
+                took_off_now = False
+                with drone.lock:
+                    drone.lat, drone.lon, drone.rel_alt_m = lat, lon, rel_alt
+                    if drone.max_alt_m is None or rel_alt > drone.max_alt_m:
+                        drone.max_alt_m = rel_alt
+                    drone.vx, drone.vy, drone.vz = vx, vy, vz
+                    drone.speed_h = math.hypot(vx, vy)
+                    drone.climb_rate = -vz
+                    if not drone.trail or cc.geo_dist_m(drone.trail[-1], (lat, lon)) >= 0.5:
+                        drone.trail.append((lat, lon))
+                    if drone.armed and rel_alt > 1.0:
+                        drone.had_flight = True
+                        if drone.took_off_at is None:
+                            drone.took_off_at = now
+                            took_off_now = True
+                if took_off_now:
+                    self.on_first_takeoff(now, did)
+                changed = True
+
+            elif mtype == "VFR_HUD":
+                with drone.lock:
+                    drone.speed_h = float(msg.groundspeed)
+                    drone.climb_rate = float(msg.climb)
+                    drone.heading_deg = float(msg.heading)
+                changed = True
+
+            elif mtype == "ATTITUDE":
+                with drone.lock:
+                    drone.roll_deg = math.degrees(msg.roll)
+                    drone.pitch_deg = math.degrees(msg.pitch)
+                    drone.heading_deg = (math.degrees(msg.yaw) + 360.0) % 360.0
+                changed = True
+
+            elif mtype == "SYS_STATUS":
+                with drone.lock:
+                    if msg.battery_remaining >= 0:
+                        bp = int(msg.battery_remaining)
+                        drone.battery_pct = bp
+                        if drone.min_battery_pct is None or bp < drone.min_battery_pct:
+                            drone.min_battery_pct = bp
+                    if msg.voltage_battery != 65535:
+                        drone.battery_v = msg.voltage_battery / 1000.0
+                    if msg.current_battery != -1:
+                        drone.battery_a = msg.current_battery / 100.0
+                with cst.lock:
+                    if msg.battery_remaining >= 0:
+                        cst.battery_pct = int(msg.battery_remaining)
+                    if msg.voltage_battery != 65535:
+                        cst.battery_v = msg.voltage_battery / 1000.0
+                changed = True
+
+            elif mtype == "BATTERY_STATUS":
+                with drone.lock:
+                    if msg.battery_remaining >= 0:
+                        bp = int(msg.battery_remaining)
+                        drone.battery_pct = bp
+                        if drone.min_battery_pct is None or bp < drone.min_battery_pct:
+                            drone.min_battery_pct = bp
+                    if msg.current_battery != -1:
+                        drone.battery_a = msg.current_battery / 100.0
+                changed = True
+
+            elif mtype == "GPS_RAW_INT":
+                fix_num = int(msg.fix_type)
+                sats = int(msg.satellites_visible)
+                with drone.lock:
+                    drone.gps_fix_num = fix_num
+                    drone.gps_fix = cc.GPS_FIX_TYPES.get(fix_num, f"FIX_{fix_num}")
+                    if sats != 255:
+                        drone.satellites = sats
+                with cst.lock:
+                    cst.gps_fix = fix_num
+                    if sats != 255:
+                        cst.satellites = sats
+                changed = True
+
+            elif mtype == "PARAM_VALUE":
+                pid = (msg.param_id if isinstance(msg.param_id, str)
+                       else msg.param_id.decode("ascii", "ignore")).strip("\x00 ")
+                with cst.lock:
+                    cst.params[pid] = float(msg.param_value)
+
+            elif mtype == "MISSION_CURRENT":
+                with drone.lock:
+                    drone.current_wp = int(msg.seq)
+                changed = True
+
+            elif mtype == "HOME_POSITION":
+                with drone.lock:
+                    drone.home_lat = msg.latitude / 1e7
+                    drone.home_lon = msg.longitude / 1e7
+                changed = True
+
+            elif mtype == "COMMAND_ACK":
+                cmd_id, result = int(msg.command), int(msg.result)
+                rname = cc.MAV_RESULT_NAMES.get(result, f"CODE_{result}")
+                self.logger.log_message(f"D{did}_ACK", f"cmd={cmd_id} result={rname}",
+                                        drone_id=did, raw_type="COMMAND_ACK")
+                with self._ack_cond[did]:
+                    self._ack_boxes[did].append((now, cmd_id, result))
+                    self._ack_cond[did].notify_all()
+
+            if changed:
+                self.logger.log_telemetry(did, drone.snapshot())
+
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _mirror_statustext_to_check(self, did: int, cst: logic.DroneCheckState, txt: str):
+        if not txt.startswith("NIDAR "):
+            return
+        body = txt[6:].strip()
+        if body == "search started":
+            self.search_started[did].set()
+        with cst.lock:
+            if body.startswith("plan ok:"):
+                cst.plan_ok, cst.plan_info = True, body[8:].strip()
+            elif body in (
+                "plan is not a NIDAR search plan",
+                "no fence on the Pixhawk",
+                "fence is switched off",
+                "could not read the fence settings",
+                "plan could not be read again",
+                "no plan was loaded, watching only",
+            ) or body.startswith(("FENCE_ALT_MAX is too low", "FENCE_RADIUS is too small")):
+                cst.plan_ok, cst.plan_info = False, body
+            elif body == "bays closed":
+                cst.bays_closed = True
+            elif body in ("servo outputs refused, no delivery", "servo outputs not ready, no delivery"):
+                cst.bays_closed = False
+            elif body == "NO CAMERA PICTURES":
+                cst.camera_alert = True
+            m_st = cc._RE_STATUS.match(body)
+            if m_st:
+                fps = float(m_st.group(5))
+                cst.cam_fps, cst.last_st_time = fps, time.monotonic()
+                if fps > 0.0:
+                    cst.camera_alert = False
+
+    def _request_streams(self, conn, did: int, sysid: int, M):
+        for msg_id, hz in ((30, 5), (33, 5), (24, 2), (1, 1), (42, 2), (74, 2), (242, 0.5)):
+            try:
+                with self.send_locks[did]:
+                    conn.mav.command_long_send(
+                        sysid, 1, M.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                        msg_id, 1e6 / hz, 0, 0, 0, 0, 0,
+                    )
+            except Exception:
+                pass
+
+    def _send_param_read(self, conn, did: int, sysid: int, name: str):
+        try:
+            with self.send_locks[did]:
+                conn.mav.param_request_read_send(sysid, 1, name.encode("ascii"), -1)
+        except Exception:
+            pass
+
+    def refresh_params(self, drone_id=None):
+        targets = (drone_id,) if drone_id else (1, 2)
+        for did in targets:
+            conn = self.conns.get(did)
+            if conn is None:
+                continue
+            for name in logic.PARAM_NAMES:
+                self._send_param_read(conn, did, did, name)
+
+    # ------------------------------------------------------------------ Commands
+    def send_command_long(self, did: int, cmd_id: int, p1=0, p2=0, p3=0, p4=0,
+                          p5=0, p6=0, p7=0, confirmation=0):
+        conn = self.conns.get(did)
+        if conn is None:
+            return False
+        try:
+            with self.send_locks[did]:
+                conn.mav.command_long_send(did, 1, cmd_id, confirmation, p1, p2, p3, p4, p5, p6, p7)
+            return True
+        except Exception as e:
+            self.logger.log_command(f"CMD_{cmd_id}", did, "SEND_ERR", str(e))
+            return False
+
+    def clear_acks(self, did: int, cmd_id: int = None):
+        with self._ack_cond[did]:
+            if cmd_id is None:
+                self._ack_boxes[did].clear()
+            else:
+                kept = [x for x in self._ack_boxes[did] if x[1] != cmd_id]
+                self._ack_boxes[did].clear()
+                self._ack_boxes[did].extend(kept)
+
+    def wait_ack(self, did: int, cmd_id: int, timeout: float, cancel_event=None):
+        """Waits for COMMAND_ACK for cmd_id. Returns result int, 'CANCELLED', or None."""
+        end = time.monotonic() + timeout
+        with self._ack_cond[did]:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return "CANCELLED"
+                for idx, (ts, cid, res) in enumerate(self._ack_boxes[did]):
+                    if cid == cmd_id:
+                        del self._ack_boxes[did][idx]
+                        return res
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._ack_cond[did].wait(timeout=min(0.1, rem))
+
+    # ------------------------------------------------------------------ Upload via shared link
+    def _wait_mission_msg(self, did: int, kinds: tuple, timeout: float, predicate=None):
+        end = time.monotonic() + timeout
+        with self._mission_cond[did]:
+            while True:
+                for k in kinds:
+                    q = self._mission_boxes[did][k]
+                    while q:
+                        msg = q.popleft()
+                        if predicate is None or predicate(msg):
+                            return msg
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._mission_cond[did].wait(timeout=min(0.1, rem))
+
+    def upload_plan(self, did: int, plan: dict, progress_cb=None, timeout: float = 15.0):
+        """Uploads fence + mission over the EXISTING shared connection (zero port clash)."""
+        from pymavlink import mavutil
+        import upload_plan as up
+
+        M = mavutil.mavlink
+        try:
+            route, fence = up.rows(plan)
+        except Exception as e:
+            return False, f"FAILED: invalid plan ({e})"
+
+        conn = self.conns.get(did)
+        drone = self.drones[did]
+        if conn is None or not drone.is_link_ok():
+            return False, f"FAILED: no link to Drone {did} on {self.ports[did]}."
+        with drone.lock:
+            if drone.sysid != did:
+                return False, f"FAILED: wrong system ID (got {drone.sysid}, expected {did})."
+            if drone.armed:
+                return False, "FAILED: drone is armed. Disarm it first."
+
+        try:
+            self._upload_kind(conn, did, fence, 1, progress_cb, 5, 22, M, timeout)
+            self._verify_kind(conn, did, fence, 1, progress_cb, 27, 23, timeout)
+            self._upload_kind(conn, did, route, 0, progress_cb, 50, 25, M, timeout)
+            self._verify_kind(conn, did, route, 0, progress_cb, 75, 25, timeout)
+        except Exception as e:
+            return False, f"FAILED: {e}"
+
+        if progress_cb:
+            progress_cb(100, "OK")
+        self.logger.log_command("UPLOAD_PLAN", did, "OK",
+                                f"{len(route) - 1} items, {len(fence)} fence corners")
+        return True, f"OK: {len(route) - 1} mission items and {len(fence)} fence corners stored."
+
+    def _upload_kind(self, conn, did, items, kind, progress_cb, base_pct, span_pct, M, timeout):
+        label = "fence" if kind == 1 else "mission"
+        with self._mission_cond[did]:
+            for q in self._mission_boxes[did].values():
+                q.clear()
+        with self.send_locks[did]:
+            conn.mav.mission_count_send(did, 1, len(items), kind)
+        sent_max = 0
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            r = self._wait_mission_msg(
+                did, ("MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK"),
+                min(2.0, max(0.2, deadline - time.monotonic())),
+                lambda m: getattr(m, "mission_type", -1) == kind,
+            )
+            if r is None:
+                raise RuntimeError(f"Pixhawk stopped answering during {label} upload.")
+            if r.get_type() == "MISSION_ACK":
+                if r.type != M.MAV_MISSION_ACCEPTED:
+                    raise RuntimeError(f"Pixhawk refused {label} (code {r.type}).")
+                if progress_cb:
+                    progress_cb(int(base_pct + span_pct), f"{label} ACK OK")
+                return
+            frame, cmd, p, lat, lon, alt = items[r.seq]
+            with self.send_locks[did]:
+                conn.mav.mission_item_int_send(
+                    did, 1, r.seq, frame, cmd, 0, 1, *p,
+                    round(lat * 1e7), round(lon * 1e7), alt, kind,
+                )
+            sent_max = max(sent_max, r.seq + 1)
+            if progress_cb:
+                progress_cb(int(base_pct + span_pct * sent_max / max(1, len(items))),
+                            f"Sending {label} {r.seq + 1}/{len(items)}")
+        raise RuntimeError(f"{label} upload timed out.")
+
+    def _verify_kind(self, conn, did, items, kind, progress_cb, base_pct, span_pct, timeout):
+        label = "fence" if kind == 1 else "mission"
+        with self.send_locks[did]:
+            conn.mav.mission_request_list_send(did, 1, kind)
+        c = self._wait_mission_msg(
+            did, ("MISSION_COUNT",), 5.0,
+            lambda m: getattr(m, "mission_type", -1) == kind,
+        )
+        if c is None or c.count != len(items):
+            raise RuntimeError(f"Stored {label} count mismatch (got {c.count if c else 'none'}, expected {len(items)}).")
+        for n, (frame, cmd, p, lat, lon, alt) in enumerate(items):
+            got = None
+            for _ in range(4):
+                with self.send_locks[did]:
+                    conn.mav.mission_request_int_send(did, 1, n, kind)
+                got = self._wait_mission_msg(
+                    did, ("MISSION_ITEM_INT",), 1.0,
+                    lambda m, seq=n: m.mission_type == kind and m.seq == seq,
+                )
+                if got is not None:
+                    break
+            if n == 0 and kind == 0:
+                continue
+            if (got is None or got.command != cmd or abs(got.x - lat * 1e7) > 2
+                    or abs(got.y - lon * 1e7) > 2 or abs(got.z - alt) > 0.05):
+                raise RuntimeError(f"Stored {label} item {n} differs.")
+            if progress_cb:
+                progress_cb(int(base_pct + span_pct * (n + 1) / max(1, len(items))),
+                            f"Checking {label} {n + 1}/{len(items)}")
+        with self.send_locks[did]:
+            conn.mav.mission_ack_send(did, 1, 0, kind)
+
+    # ------------------------------------------------------------------ Abort (always works + cancels launch)
+    def trigger_abort_rtl(self):
+        if self._cancel_launch_cb is not None:
+            self._cancel_launch_cb()
+        with self._abort_lock:
+            if self._abort_active:
+                return
+            self._abort_active = True
+        for did in (1, 2):
+            with self.drones[did].lock:
+                self.drones[did].abort_triggered = True
+        self.event_cb("ABORT", "ABORT ALL / RETURN HOME confirmed — cancelling launch & sending RTL")
+        self.logger.log_command("ABORT_RTL", 0, "CONFIRMED", "Operator confirmed ABORT ALL")
+        for did in (1, 2):
+            threading.Thread(target=self._abort_drone_worker, args=(did,), daemon=True,
+                             name=f"AbortD{did}").start()
+
+    def _abort_drone_worker(self, did: int):
+        drone = self.drones[did]
+        accepted = False
+        try:
+            for attempt in range(1, cc.ABORT_MAX_RETRIES + 1):
+                if not self.running:
+                    break
+                if did not in self.conns:
+                    with drone.lock:
+                        drone.abort_status = "NO LINK"
+                        drone.abort_detail = f"no connection ({attempt}/{cc.ABORT_MAX_RETRIES})"
+                    self.logger.log_command("ABORT_RTL", did, "NO_CONN",
+                                            f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}")
+                    time.sleep(cc.ABORT_RETRY_INTERVAL_S)
+                    continue
+
+                self.clear_acks(did, cc.MAV_CMD_RTL)
+                with drone.lock:
+                    drone.abort_status = "SENDING" if attempt == 1 else f"RETRY {attempt}/{cc.ABORT_MAX_RETRIES}"
+                    drone.abort_detail = f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}"
+                self.send_command_long(did, cc.MAV_CMD_RTL, confirmation=attempt - 1)
+                self.logger.log_command("ABORT_RTL", did, "SENT",
+                                        f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}")
+
+                res = self.wait_ack(did, cc.MAV_CMD_RTL, cc.ABORT_RETRY_INTERVAL_S)
+                with drone.lock:
+                    in_rtl = (drone.mode == "RTL")
+                if res == 0 or in_rtl:
+                    detail = "ACK ACCEPTED" if res == 0 else "MODE RTL"
+                    with drone.lock:
+                        drone.abort_status = "ACCEPTED"
+                        drone.abort_detail = detail
+                        if drone.had_flight and drone.finished_at is None:
+                            drone.finished_at = time.monotonic()
+                    self.event_cb(f"D{did} ABORT", f"RTL ACCEPTED ({detail})")
+                    self.logger.log_command("ABORT_RTL", did, "ACCEPTED", detail)
+                    accepted = True
+                    break
+                reason = cc.MAV_RESULT_NAMES.get(res, "NO ACK") if isinstance(res, int) else "NO ACK"
+                self.event_cb(f"D{did} ABORT", f"RTL not accepted ({reason}), retrying...")
+                self.logger.log_command("ABORT_RTL", did, "NOT_ACCEPTED",
+                                        f"attempt {attempt}/{cc.ABORT_MAX_RETRIES}: {reason}")
+
+            if not accepted:
+                with drone.lock:
+                    if drone.mode == "RTL":
+                        drone.abort_status, drone.abort_detail = "ACCEPTED", "MODE RTL"
+                    else:
+                        drone.abort_status, drone.abort_detail = "FAILED", f"no ACK after {cc.ABORT_MAX_RETRIES} tries"
+                if drone.abort_status == "FAILED":
+                    self.event_cb(f"D{did}_ERR", f"ABORT FAILED after {cc.ABORT_MAX_RETRIES} attempts")
+                    self.logger.log_command("ABORT_RTL", did, "FAILED",
+                                            f"no ACK after {cc.ABORT_MAX_RETRIES} attempts")
+        finally:
+            if did == 2:
+                with self._abort_lock:
+                    self._abort_active = False

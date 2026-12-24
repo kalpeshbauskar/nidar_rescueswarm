@@ -93,9 +93,11 @@ class DroneCheckCard(QFrame):
 class CheckPage(QWidget):
     """Read-only pre-flight Check page showing READY only when ALL items are green."""
 
-    def __init__(self, port1="udpin:127.0.0.1:14600", port2="udpin:127.0.0.1:14610", parent=None):
+    def __init__(self, port1="udpin:127.0.0.1:14600", port2="udpin:127.0.0.1:14610",
+                 hub=None, parent=None):
         super().__init__(parent)
-        self.states = {
+        self.hub = hub
+        self.states = hub.check_states if hub is not None else {
             1: logic.DroneCheckState(1, 1),
             2: logic.DroneCheckState(2, 2),
         }
@@ -105,6 +107,18 @@ class CheckPage(QWidget):
         self.last_ready = False
 
         self._build_ui(port1, port2)
+
+        if self.hub is not None:
+            for did in (1, 2):
+                self.ed_port[did].setText(self.hub.ports[did])
+                self.ed_port[did].setReadOnly(True)
+            self.btn_connect.setText("SHARED LINK ACTIVE")
+            self.btn_connect.setEnabled(False)
+            self.btn_connect.setStyleSheet(
+                "QPushButton { background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; "
+                "border-radius: 5px; padding: 6px 14px; font-weight: bold; font-size: 11px; }"
+            )
+            self.btn_refresh.setEnabled(True)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_ui)
@@ -188,13 +202,20 @@ class CheckPage(QWidget):
         )
         self.refresh_ui()
 
+    def is_ready(self) -> bool:
+        return bool(self.last_ready)
+
     def _toggle_connect(self):
+        if self.hub is not None:
+            return
         if self.monitor is not None:
             self.disconnect_monitor()
         else:
             self.connect_monitor()
 
     def connect_monitor(self):
+        if self.hub is not None:
+            return
         self.disconnect_monitor()
         ports = {1: self.ed_port[1].text().strip(), 2: self.ed_port[2].text().strip()}
         self.monitor = logic.CheckMonitor(self.states, ports)
@@ -218,7 +239,9 @@ class CheckPage(QWidget):
         self.btn_refresh.setEnabled(False)
 
     def _on_refresh_params(self):
-        if self.monitor is not None:
+        if self.hub is not None:
+            self.hub.refresh_params()
+        elif self.monitor is not None:
             self.monitor.refresh_params()
 
     def refresh_ui(self):

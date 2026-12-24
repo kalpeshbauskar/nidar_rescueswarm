@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Standalone launcher for the NIDAR GCS Plan and Check pages (no ROS needed).
+"""Unified NIDAR Ground Station: PLAN, CHECK, FLY, REPORT over ONE shared connection per drone.
 
-  python3 gcs/main.py
+  python3 gcs/main.py --simulator
+
+Reuses control_centre.py for FLY and REPORT without editing control_centre.py or nidar_ardupilot/.
 """
 import argparse
 import os
 import sys
+import threading
+import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -19,60 +23,318 @@ if os.path.isdir(_QT_PLUGIN_DIR):
 os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 os.environ.setdefault("LIBGL_DRI3_DISABLE", "1")
 
-from PyQt5.QtWidgets import QApplication, QMainWindow, QTabWidget
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
+import control_centre as cc
 from gcs.check_page import CheckPage
+from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
+from gcs.fly_page import FlyPage
+from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
 from gcs.plan_page import PlanPage
+from gcs.report_page import ReportPage
+
+SETUP_TIMER_S = 5 * 60
 
 
 class GcsMainWindow(QMainWindow):
-    def __init__(self, out_dir: str, port1: str, port2: str):
+    def __init__(self, args, d2_delay_s: float = LAUNCH_DELAY_D2_S, auto_start_hub: bool = True):
         super().__init__()
-        self.setWindowTitle("NIDAR Ground Station // Plan & Check")
-        self.resize(1380, 860)
-        self.setMinimumSize(1024, 680)
+        self.args = args
+        self.setWindowTitle("NIDAR Ground Station // Plan · Check · Fly · Report")
+        self.resize(1460, 900)
+        self.setMinimumSize(1100, 720)
         self.setStyleSheet("""
             QMainWindow { background-color: #0b101b; }
             QLabel { color: #e2e8f0; font-family: 'DejaVu Sans', 'Ubuntu', sans-serif; }
             QTabWidget::pane { border: 1px solid #1f2937; background-color: #0b101b; }
             QTabBar::tab {
                 background-color: #111827; color: #94a3b8;
-                padding: 9px 26px; font-weight: bold; font-size: 12px;
+                padding: 8px 28px; font-weight: bold; font-size: 12px;
                 border: 1px solid #1f2937; border-bottom: none; margin-right: 3px;
             }
             QTabBar::tab:selected { background-color: #0284c7; color: #ffffff; }
         """)
 
-        self.tabs = QTabWidget()
-        self.plan_page = PlanPage(out_dir=out_dir, port1=port1, port2=port2)
-        self.check_page = CheckPage(port1=port1, port2=port2)
+        self._event_lock = threading.Lock()
+        self._event_queue = []
+        self.first_takeoff_monotonic = None
+        self.setup_started_monotonic = None
+        self._mission_locked = False
 
-        # Keep Check page planned reference in sync with Plan page settings
-        self.plan_page.plans_updated.connect(
-            lambda _plans, _infos, s: self.check_page.set_plan_targets(s.alt1, s.alt2, s.speed)
+        ports = {1: args.drone1, 2: args.drone2}
+        self.logger = cc.SessionLogger(
+            os.path.expanduser(args.log_dir),
+            meta={
+                "app": "nidar_gcs",
+                "simulator": bool(args.simulator),
+                "drone1": args.drone1,
+                "drone2": args.drone2,
+            },
         )
-        # Keep Plan page and Check page ports consistent when user switches tabs?
-        # Do not auto-connect to drones until operator clicks CONNECT.
+        self.hub = SharedDroneHub(
+            ports, self.logger,
+            event_cb=self._post_event,
+            on_first_takeoff=self._on_first_takeoff,
+        )
+        self.launcher = MissionLauncher(
+            self.hub, simulator_flag=bool(args.simulator), d2_delay_s=d2_delay_s
+        )
+        self.hub.set_cancel_launch_callback(self.launcher.cancel)
+
+        self._build_ui(args, ports)
+
+        if auto_start_hub:
+            self.hub.start()
+            self.fly_page.start_video()
+
+        self.ui_timer = QTimer(self)
+        self.ui_timer.timeout.connect(self._refresh_all)
+        self.ui_timer.start(200)
+
+    def _build_ui(self, args, ports: dict):
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+
+        # ── Always-visible top bar (every page): mode, 5-min setup timer, ABORT ──
+        hdr = QFrame()
+        hdr.setObjectName("GlobalHeader")
+        hdr.setStyleSheet(
+            "QFrame#GlobalHeader { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
+        )
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(12, 6, 12, 6)
+        hl.setSpacing(12)
+
+        title = QLabel("NIDAR RESCUESWARM GCS")
+        title.setStyleSheet("color: #f8fafc; font-weight: bold; font-size: 14px; letter-spacing: 0.5px;")
+        hl.addWidget(title)
+
+        sim_ok = bool(args.simulator) and is_local_127_endpoint(ports[1]) and is_local_127_endpoint(ports[2])
+        mode_txt = "SIMULATOR (127.0.0.1)" if sim_ok else "PILOT LAUNCH ONLY"
+        mode_col = "#f59e0b" if sim_ok else "#94a3b8"
+        mode_badge = QLabel(mode_txt)
+        mode_badge.setStyleSheet(
+            f"background-color: #090d16; color: {mode_col}; border: 1px solid {mode_col}; "
+            "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 10px; font-weight: bold;"
+        )
+        hl.addWidget(mode_badge)
+
+        # 5-minute Setup Timer (starts when area file is loaded)
+        self.lbl_setup_timer = QLabel("SETUP: 05:00  (load area to start)")
+        self.lbl_setup_timer.setStyleSheet(
+            "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+            "font-size: 12px; font-weight: bold;"
+        )
+        hl.addWidget(self.lbl_setup_timer)
+
+        hl.addStretch(1)
+
+        self.lbl_abort_state = QLabel("ABORT: READY")
+        self.lbl_abort_state.setStyleSheet(
+            "color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
+        )
+        hl.addWidget(self.lbl_abort_state)
+
+        self.btn_abort = QPushButton("ABORT ALL / RETURN HOME")
+        self.btn_abort.setMinimumHeight(34)
+        self.btn_abort.setStyleSheet(
+            "QPushButton { background-color: #b91c1c; color: #ffffff; border: 2px solid #ef4444; "
+            "border-radius: 6px; padding: 5px 16px; font-weight: bold; font-size: 12px; }"
+            "QPushButton:hover { background-color: #dc2626; }"
+        )
+        self.btn_abort.clicked.connect(self._on_abort_clicked)
+        hl.addWidget(self.btn_abort)
+        root.addWidget(hdr)
+
+        # ── 4 Pages sharing ONE hub ──
+        self.tabs = QTabWidget()
+        self.plan_page = PlanPage(
+            out_dir=os.path.expanduser(args.out),
+            port1=args.drone1, port2=args.drone2,
+            hub=self.hub,
+        )
+        self.check_page = CheckPage(port1=args.drone1, port2=args.drone2, hub=self.hub)
+        self.fly_page = FlyPage(
+            self.hub, self.launcher,
+            video_ports={1: args.video1, 2: args.video2},
+        )
+        self.report_page = ReportPage(self.logger, event_cb=self._post_event)
+
+        # Wire PLAN -> Setup Timer + CHECK + FLY (zero file paths to type!)
+        self.plan_page.area_loaded.connect(self._on_area_loaded)
+        self.plan_page.plans_updated.connect(self._on_plans_updated)
+
+        # Wire START -> Lock PLAN & uploads until both drones land
+        self.fly_page.mission_started.connect(self._on_mission_started)
+        self.fly_page.launch_finished.connect(self._on_launch_finished)
 
         self.tabs.addTab(self.plan_page, "PLAN")
         self.tabs.addTab(self.check_page, "CHECK")
-        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(self.fly_page, "FLY")
+        self.tabs.addTab(self.report_page, "REPORT")
+        root.addWidget(self.tabs, stretch=1)
+
+        self.setCentralWidget(central)
+
+    def _post_event(self, source: str, message: str):
+        ts = time.strftime("%H:%M:%S")
+        with self._event_lock:
+            self._event_queue.append((ts, source, message))
+
+    def _on_first_takeoff(self, mono_t: float, drone_id: int):
+        if self.first_takeoff_monotonic is None:
+            self.first_takeoff_monotonic = mono_t
+            self._post_event("TIMER", f"Mission timer started on D{drone_id} take-off")
+
+    def _on_area_loaded(self, path: str):
+        self.setup_started_monotonic = time.monotonic()
+        self._post_event("SETUP", f"5-minute setup timer started ({os.path.basename(path)})")
+
+    def _on_plans_updated(self, plans: dict, _infos: dict, settings):
+        self.check_page.set_plan_targets(settings.alt1, settings.alt2, settings.speed)
+        self.fly_page.set_plans(plans)
+
+    def _on_mission_started(self):
+        self._mission_locked = True
+        self.plan_page.set_locked(True)
+        self._post_event("LOCK", "PLAN and uploads LOCKED until both drones land")
+
+    def _on_launch_finished(self, ok: bool, summary: str):
+        # If launch failed/aborted BEFORE either drone ever took off, unlock so operator can retry
+        s1 = self.hub.drones[1].snapshot()
+        s2 = self.hub.drones[2].snapshot()
+        if (not ok) and (not s1["had_flight"]) and (not s2["had_flight"]) and (not s1["armed"]) and (not s2["armed"]):
+            self._mission_locked = False
+            self.plan_page.set_locked(False)
+            self._post_event("LOCK", "PLAN unlocked (launch ended before take-off)")
+
+    def _on_abort_clicked(self):
+        ans = QMessageBox.critical(
+            self,
+            "Confirm ABORT ALL / RETURN HOME",
+            "Cancel any launch in progress and command BOTH drones to RTL now?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            self.hub.trigger_abort_rtl()
+
+    def _refresh_all(self):
+        with self._event_lock:
+            pending = list(self._event_queue)
+            self._event_queue.clear()
+        for ts, src, msg in pending:
+            self.fly_page.append_event(src, msg, ts)
+
+        # 5-minute setup countdown
+        if self.setup_started_monotonic is not None:
+            rem = SETUP_TIMER_S - (time.monotonic() - self.setup_started_monotonic)
+            if rem > 60:
+                mm, ss = int(rem) // 60, int(rem) % 60
+                self.lbl_setup_timer.setText(f"SETUP: {mm:02d}:{ss:02d}")
+                self.lbl_setup_timer.setStyleSheet(
+                    "background-color: #090d16; color: #34d399; border: 1px solid #10b981; "
+                    "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+                    "font-size: 12px; font-weight: bold;"
+                )
+            elif rem > 0:
+                mm, ss = int(rem) // 60, int(rem) % 60
+                self.lbl_setup_timer.setText(f"SETUP: {mm:02d}:{ss:02d}  (< 1m)")
+                self.lbl_setup_timer.setStyleSheet(
+                    "background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; "
+                    "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+                    "font-size: 12px; font-weight: bold;"
+                )
+            else:
+                over = abs(int(rem))
+                mm, ss = over // 60, over % 60
+                self.lbl_setup_timer.setText(f"SETUP: OVER +{mm:02d}:{ss:02d}")
+                self.lbl_setup_timer.setStyleSheet(
+                    "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
+                    "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
+                    "font-size: 12px; font-weight: bold;"
+                )
+
+        # Shared telemetry snapshots -> ALL pages stay updated even while hidden
+        s1 = self.hub.drones[1].snapshot()
+        s2 = self.hub.drones[2].snapshot()
+        surv_rows = self.hub.survivors.snapshot()
+        kit_events = self.hub.survivors.kits_snapshot()
+
+        if s1["abort_triggered"] or s2["abort_triggered"]:
+            self.lbl_abort_state.setText(
+                f"ABORT: D1 {s1['abort_status']} | D2 {s2['abort_status']}"
+            )
+            self.lbl_abort_state.setStyleSheet(
+                "color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
+            )
+
+        self.fly_page.set_check_ready(self.check_page.is_ready())
+        self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_monotonic)
+        self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_monotonic)
+
+        # Unlock PLAN once all flown drones have landed (and launcher is not running)
+        if self._mission_locked and (not self.launcher.running):
+            d1_done = (not s1["armed"]) and (
+                (not s1["had_flight"]) or s1["mission_status"] == "LANDED" or s1["finished_at"] is not None
+            )
+            d2_done = (not s2["armed"]) and (
+                (not s2["had_flight"]) or s2["mission_status"] == "LANDED" or s2["finished_at"] is not None
+            )
+            any_flew = s1["had_flight"] or s2["had_flight"]
+            if any_flew and d1_done and d2_done:
+                self._mission_locked = False
+                self.plan_page.set_locked(False)
+                self._post_event("LOCK", "Both drones landed — PLAN and uploads UNLOCKED")
 
     def closeEvent(self, event):
+        self.ui_timer.stop()
+        self.launcher.cancel()
         self.check_page.shutdown()
+        self.fly_page.stop_video()
+        self.hub.stop()
+        self.logger.close()
         event.accept()
 
 
-def main():
-    ap = argparse.ArgumentParser(description="NIDAR Ground Station — Plan & Check")
-    ap.add_argument("--out", default="~/sim_test", help="directory to save generated plans")
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="NIDAR Ground Station — Plan, Check, Fly, Report")
+    ap.add_argument("--simulator", action="store_true",
+                    help="Enable START MISSION (ONLY allowed when both ports are 127.0.0.1)")
     ap.add_argument("--drone1", default="udpin:127.0.0.1:14600")
     ap.add_argument("--drone2", default="udpin:127.0.0.1:14610")
-    a = ap.parse_args()
+    ap.add_argument("--video1", type=int, default=5600, help="UDP H.264 video port for D1 (0 to disable)")
+    ap.add_argument("--video2", type=int, default=5601, help="UDP H.264 video port for D2 (0 to disable)")
+    ap.add_argument("--out", default="~/sim_test", help="directory to save generated plans")
+    ap.add_argument("--log-dir", default="logs", help="directory for session logs and reports")
+    ap.add_argument("--fullscreen", action="store_true")
+    return ap.parse_args(argv)
 
+
+def main():
+    args = parse_args()
     app = QApplication(sys.argv)
-    win = GcsMainWindow(os.path.expanduser(a.out), a.drone1, a.drone2)
-    win.show()
+    win = GcsMainWindow(args)
+    if args.fullscreen:
+        win.showFullScreen()
+    else:
+        win.show()
     sys.exit(app.exec_())
 
 

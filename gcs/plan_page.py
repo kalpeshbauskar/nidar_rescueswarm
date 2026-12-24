@@ -221,14 +221,16 @@ class PlanPage(QWidget):
     """Complete Plan page (no arm, start, or drop buttons)."""
 
     plans_updated = pyqtSignal(dict, dict, object)
+    area_loaded = pyqtSignal(str)
     routes_done = pyqtSignal(object, str)            # result_dict or None, err_msg
     upload_progress = pyqtSignal(int, int, str)
     upload_done = pyqtSignal(int, bool, str)
 
     def __init__(self, out_dir=None, port1="udpin:127.0.0.1:14600",
-                 port2="udpin:127.0.0.1:14610", parent=None):
+                 port2="udpin:127.0.0.1:14610", hub=None, parent=None):
         super().__init__(parent)
         self.out_dir = out_dir or os.path.expanduser("~/sim_test")
+        self.hub = hub
         self.area = None
         self.home1 = None
         self.home2 = None
@@ -241,6 +243,7 @@ class PlanPage(QWidget):
         self.any_bad = False
         self.last_result = None
         self._making = False
+        self._locked = False
         self._uploading = {1: False, 2: False}
 
         self.routes_done.connect(self._on_routes_done)
@@ -280,6 +283,16 @@ class PlanPage(QWidget):
         r_lay.setContentsMargins(0, 0, 0, 0)
         r_lay.setSpacing(6)
 
+        # Lock banner (shown after START until both drones land)
+        self.lbl_lock = QLabel("LOCKED: Mission in progress — editing and uploads disabled until both drones land.")
+        self.lbl_lock.setVisible(False)
+        self.lbl_lock.setWordWrap(True)
+        self.lbl_lock.setStyleSheet(
+            "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
+            "border-radius: 5px; padding: 6px 8px; font-weight: bold; font-size: 10px;"
+        )
+        r_lay.addWidget(self.lbl_lock)
+
         # 1. Load Area
         c1, l1 = self._card("1. LOAD AREA (KML / KMZ / TXT)")
         self.btn_load = QPushButton("LOAD AREA")
@@ -304,12 +317,12 @@ class PlanPage(QWidget):
                 "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
                 "border-radius: 4px; padding: 3px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
             )
-        btn_set = QPushButton("SET")
-        btn_set.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-weight: bold;")
-        btn_set.clicked.connect(self._on_set_typed_home)
+        self.btn_set_home = QPushButton("SET")
+        self.btn_set_home.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-weight: bold;")
+        self.btn_set_home.clicked.connect(self._on_set_typed_home)
         h_home.addWidget(self.ed_lat)
         h_home.addWidget(self.ed_lon)
-        h_home.addWidget(btn_set)
+        h_home.addWidget(self.btn_set_home)
         l2.addLayout(h_home)
         self.lbl_home = QLabel("Launch points: --")
         self.lbl_home.setWordWrap(True)
@@ -327,12 +340,12 @@ class PlanPage(QWidget):
         self.btn_finish_nfz = QPushButton("FINISH NFZ")
         self.btn_finish_nfz.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px; font-weight: bold;")
         self.btn_finish_nfz.clicked.connect(self._on_finish_nfz)
-        btn_clear_nfz = QPushButton("CLEAR NFZ")
-        btn_clear_nfz.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px;")
-        btn_clear_nfz.clicked.connect(self._on_clear_nfz)
+        self.btn_clear_nfz = QPushButton("CLEAR NFZ")
+        self.btn_clear_nfz.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px;")
+        self.btn_clear_nfz.clicked.connect(self._on_clear_nfz)
         nfz_row.addWidget(self.btn_draw_nfz)
         nfz_row.addWidget(self.btn_finish_nfz)
-        nfz_row.addWidget(btn_clear_nfz)
+        nfz_row.addWidget(self.btn_clear_nfz)
         l2.addLayout(nfz_row)
         self.lbl_nfz = QLabel("No-fly zones: 0")
         self.lbl_nfz.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
@@ -380,13 +393,15 @@ class PlanPage(QWidget):
         r_lay.addWidget(c4)
 
         # 5. Upload Plans
-        c5, l5 = self._card("5. UPLOAD PLANS (upload_plan.py)")
+        c5, l5 = self._card("5. UPLOAD PLANS (shared link)" if self.hub is not None else "5. UPLOAD PLANS (upload_plan.py)")
         self.ed_port, self.btn_upload, self.prog_upload, self.lbl_upload = {}, {}, {}, {}
         for did, default_port in ((1, port1), (2, port2)):
             row = QHBoxLayout()
             tag = QLabel(f"D{did}:")
             tag.setStyleSheet(f"color: {'#38bdf8' if did == 1 else '#34d399'}; font-weight: bold;")
-            ed = QLineEdit(default_port)
+            ed = QLineEdit(self.hub.ports[did] if self.hub is not None else default_port)
+            if self.hub is not None:
+                ed.setReadOnly(True)
             ed.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
             btn = QPushButton(f"UPLOAD D{did}")
             btn.setEnabled(False)
@@ -477,6 +492,8 @@ class PlanPage(QWidget):
         self.map_widget.update()
 
     def _on_map_click(self, lat: float, lon: float):
+        if self._locked:
+            return
         if self.draw_nfz_mode:
             self.nfz_draft.append((lat, lon))
             self.map_widget.nfz_draft = list(self.nfz_draft)
@@ -514,6 +531,7 @@ class PlanPage(QWidget):
         if self.home1 is not None:
             self.set_launch_point(self.home1[0], self.home1[1])
         self._update_upload_buttons()
+        self.area_loaded.emit(self.area["path"])
         return True
 
     def _on_set_typed_home(self):
@@ -651,16 +669,32 @@ class PlanPage(QWidget):
         self._update_upload_buttons()
         self.plans_updated.emit(self.plans, self.infos, self.current_settings())
 
+    def set_locked(self, locked: bool):
+        self._locked = bool(locked)
+        self.lbl_lock.setVisible(self._locked)
+        for w in (
+            self.btn_load, self.ed_lat, self.ed_lon, self.btn_set_home,
+            self.btn_draw_nfz, self.btn_finish_nfz, self.btn_clear_nfz,
+            self.spin_alt1, self.spin_alt2, self.spin_speed,
+            self.spin_overlap, self.spin_hfov, self.spin_margin, self.chk_rtk,
+            self.btn_make,
+        ):
+            w.setEnabled(not self._locked)
+        self._update_upload_buttons()
+
+    def is_locked(self) -> bool:
+        return self._locked
+
     def _update_upload_buttons(self):
-        can = bool(self.plans) and (not self.any_bad)
+        can = bool(self.plans) and (not self.any_bad) and (not self._locked)
         for did in (1, 2):
             self.btn_upload[did].setEnabled(can and not self._uploading[did])
 
     def _on_upload_clicked(self, did: int):
         self.start_upload(did, self.ed_port[did].text().strip())
 
-    def start_upload(self, did: int, port: str):
-        if not self.plans.get(did) or self.any_bad or self._uploading[did]:
+    def start_upload(self, did: int, port: str = None):
+        if self._locked or not self.plans.get(did) or self.any_bad or self._uploading[did]:
             return
         self._uploading[did] = True
         self._update_upload_buttons()
@@ -669,10 +703,13 @@ class PlanPage(QWidget):
         plan = self.plans[did]
 
         def worker():
-            ok, msg = logic.upload_plan_to_drone(
-                plan, port, expected_sysid=did,
-                progress_cb=lambda pct, txt: self.upload_progress.emit(did, pct, txt),
-            )
+            cb = lambda pct, txt: self.upload_progress.emit(did, pct, txt)
+            if self.hub is not None:
+                ok, msg = self.hub.upload_plan(did, plan, progress_cb=cb)
+            else:
+                ok, msg = logic.upload_plan_to_drone(
+                    plan, port, expected_sysid=did, progress_cb=cb
+                )
             self.upload_done.emit(did, ok, msg)
 
         threading.Thread(target=worker, daemon=True, name=f"UploadD{did}").start()
