@@ -9,15 +9,19 @@ from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -76,11 +80,15 @@ class ServicePage(QWidget):
             2: sl.load_latest_backup(2, self.backup_dir),
         }
         self._change_times = {1: {}, 2: {}}
+        self._prop_tick_checked = {1: False, 2: False}
         self._prop_tick_ts = {1: None, 2: None}
         self._arm_deadline = {1: None, 2: None}
+        self._conn_epochs = {1: 0, 2: 0}
         self._rc_cal_active = False
         self._rc_cal_minmax = {}
-        self._accel_step = 0
+        self._rc_cal_trims = {}
+        self._accel_step = {1: 0, 2: 0}
+        self._rc_fs_started_mono = {1: None, 2: None}
         self._test_records = {1: {}, 2: {}}
         self._log_entries = {1: [], 2: []}
         self._last_lock_state = {"connected": False, "writes_enabled": False}
@@ -193,7 +201,20 @@ class ServicePage(QWidget):
         self.btn_disarm.setText(f"DISARM DRONE {self.selected_did}")
 
     def select_drone(self, did: int):
-        self.selected_did = 1 if did == 1 else 2
+        new_did = 1 if did == 1 else 2
+        if new_did != self.selected_did:
+            # Item 1 & 3: Clear prop-off ticks and RC cal capture when switching drone
+            self._prop_tick_checked = {1: False, 2: False}
+            self._prop_tick_ts = {1: None, 2: None}
+            self.chk_props_off.blockSignals(True)
+            self.chk_props_off.setChecked(False)
+            self.chk_props_off.blockSignals(False)
+            self._rc_cal_active = False
+            self._rc_cal_minmax = {}
+            self._rc_cal_trims = {}
+            self.btn_rc_start.setText("1. START RC CAL (MOVE STICKS)")
+            self.lbl_rc_cal.setText("RC calibration: idle (cleared on drone switch)")
+        self.selected_did = new_did
         self._update_selector_styles()
         self.refresh_ui()
 
@@ -408,12 +429,14 @@ class ServicePage(QWidget):
         l_batt.addLayout(bg)
 
         rc_row = QHBoxLayout()
-        self.btn_rc_start = QPushButton("START RC CAL (MOVE STICKS)")
-        self.btn_rc_save = QPushButton("SAVE RC MIN/MAX/TRIM")
+        self.btn_rc_start = QPushButton("1. START RC CAL (MOVE STICKS)")
+        self.btn_rc_trim = QPushButton("2. CAPTURE CENTRED TRIM")
+        self.btn_rc_save = QPushButton("3. SAVE RC CAL")
         self.btn_rc_start.clicked.connect(self._on_rc_cal_toggle)
+        self.btn_rc_trim.clicked.connect(self._on_rc_cal_capture_trim)
         self.btn_rc_save.clicked.connect(self._on_rc_cal_save)
-        for b in (self.btn_rc_start, self.btn_rc_save):
-            b.setStyleSheet("background-color: #0369a1; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        for b in (self.btn_rc_start, self.btn_rc_trim, self.btn_rc_save):
+            b.setStyleSheet("background-color: #0369a1; color: #ffffff; border-radius: 4px; padding: 5px 8px; font-weight: bold;")
             rc_row.addWidget(b)
         l_batt.addLayout(rc_row)
         self.lbl_rc_cal = QLabel("RC calibration: idle")
@@ -541,48 +564,83 @@ class ServicePage(QWidget):
         return w
 
     # ---------------------------------------------------------- Write Guards & Async Helpers
-    def _ensure_write_allowed(self) -> bool:
-        did = self.selected_did
+    def _confirm_long_preview(self, title: str, header: str, body: str) -> bool:
+        """Item 7: Scrollable confirmation dialog showing ALL changes (never truncated)."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(560, 420)
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel(header)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText(body)
+        lay.addWidget(txt, stretch=1)
+        btns = QDialogButtonBox(QDialogButtonBox.Yes | QDialogButtonBox.No)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+        return dlg.exec_() == QDialog.Accepted
+
+    def _ensure_write_allowed(self, did: int = None) -> bool:
+        did = did or self.selected_did
         s1, s2 = self.hub.service_snapshot(1), self.hub.service_snapshot(2)
         lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
         if not lk["connected"]:
-            QMessageBox.warning(self, "Disconnected", f"{self._drone_name()} is DISCONNECTED — writes blocked.")
+            QMessageBox.warning(self, "Disconnected", f"{self._drone_name(did)} is DISCONNECTED — writes blocked.")
             return False
         if lk["page_locked"]:
             QMessageBox.warning(self, "Locked", f"SERVICE page is LOCKED ({lk['lock_reason']}).")
             return False
-        # Addition 1: BACKUP FIRST before first write to this drone
+        # Item 2: BACKUP FIRST requires ALL parameters (received == param_total_count, fresh)
         if not self._session_backup_done[did]:
-            params = s1["params"] if did == 1 else s2["params"]
-            ok, path_or_err, rec = sl.save_param_backup(did, params, self.backup_dir)
+            snap = s1 if did == 1 else s2
+            params = snap["params"]
+            expected_cnt = snap["param_total_count"]
+            ok, path_or_err, rec = sl.save_param_backup(
+                did, params, self.backup_dir, expected_count=expected_cnt
+            )
             if not ok:
+                self.hub.request_all_params(did)
                 QMessageBox.critical(
                     self, "Backup Required",
-                    f"Cannot write to {self._drone_name()} because automatic parameter backup failed:\n{path_or_err}",
+                    f"Cannot write to {self._drone_name(did)} because full parameter backup failed:\n"
+                    f"{path_or_err}\n\nRequested fresh parameters from drone — wait for all params and retry.",
                 )
                 return False
             self._session_backup_done[did] = True
             self._session_backup[did] = rec
-            self._set_reply(f"{self._drone_name()}: Auto-backup saved to {os.path.basename(path_or_err)}", "#34d399")
+            self._set_reply(f"{self._drone_name(did)}: Auto-backup saved ({rec['param_count']} params) to {os.path.basename(path_or_err)}", "#34d399")
         return True
 
     def _run_bg(self, tag: str, fn):
         threading.Thread(target=fn, daemon=True, name=f"Svc_{tag}").start()
 
     def _on_async_result(self, tag: str, ok: bool, msg: str, payload):
-        self._set_reply(f"[{self._drone_name()}] {msg}", "#34d399" if ok else "#f87171")
-        if tag == "cal":
-            self.lbl_cal_reply.setText(f"{self._drone_name()}: {msg}")
+        # Item 4: Always route using the drone ID carried with the result, NOT selected_did NOW!
+        did = payload.get("did", self.selected_did) if isinstance(payload, dict) else self.selected_did
+        self._set_reply(f"[{self._drone_name(did)}] {msg}", "#34d399" if ok else "#f87171")
+        if tag in ("cal", "arm", "motor", "bay"):
+            self.lbl_cal_reply.setText(f"{self._drone_name(did)}: {msg}")
+        if tag == "arm" and not ok:
+            # Item 6: Clear 30 s auto-disarm deadline if ARM was refused
+            self._arm_deadline[did] = None
+        elif tag == "motor" and ok and isinstance(payload, dict):
+            self._prompt_motor_observation(did, payload["motor"])
+        elif tag == "bay" and ok and isinstance(payload, dict) and payload.get("opened"):
+            self._prompt_bay_observation(did, payload["bay"])
         elif tag == "param_write" and ok and isinstance(payload, dict):
-            did = payload["did"]
             self._change_times[did][payload["name"]] = time.strftime("%H:%M:%S")
-        elif tag == "list_logs" and ok and isinstance(payload, list):
-            self._log_entries[self.selected_did] = payload
-            self.tbl_logs.setRowCount(len(payload))
-            for r, it in enumerate(payload):
-                self.tbl_logs.setItem(r, 0, QTableWidgetItem(str(it["id"])))
-                self.tbl_logs.setItem(r, 1, QTableWidgetItem(str(it["size"])))
-                self.tbl_logs.setItem(r, 2, QTableWidgetItem(str(it["time_utc"])))
+        elif tag == "list_logs" and ok and isinstance(payload, dict):
+            entries = payload.get("entries", [])
+            self._log_entries[did] = entries
+            if did == self.selected_did:
+                self.tbl_logs.setRowCount(len(entries))
+                for r, it in enumerate(entries):
+                    self.tbl_logs.setItem(r, 0, QTableWidgetItem(str(it["id"])))
+                    self.tbl_logs.setItem(r, 1, QTableWidgetItem(str(it["size"])))
+                    self.tbl_logs.setItem(r, 2, QTableWidgetItem(str(it["time_utc"])))
         self._refresh_param_tables()
 
     # ---------------------------------------------------------- Button Actions
@@ -604,9 +662,12 @@ class ServicePage(QWidget):
             return
         self._run_bg("disarm", lambda: self._do_cmd(did, "DISARM", sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=0, p2=p2))
 
-    def _do_cmd(self, did: int, label: str, cmd_id: int, **kw):
+    def _do_cmd(self, did: int, label: str, cmd_id: int, tag: str = "cal", extra: dict = None, **kw):
         ok, _res, msg = self.hub.send_command_long_ack(did, cmd_id, **kw)
-        self._async_result.emit("cal", ok, f"{label}: {msg}", None)
+        payload = {"did": did}
+        if extra:
+            payload.update(extra)
+        self._async_result.emit(tag, ok, f"{label}: {msg}", payload)
 
     def _on_read_all_params(self):
         did = self.selected_did
@@ -642,6 +703,8 @@ class ServicePage(QWidget):
         if ans != QMessageBox.Yes:
             return
 
+        if not self._ensure_write_allowed(did):
+            return
         def worker():
             w_ok, _rb, msg = self.hub.set_param_verified(did, name, val)
             self._async_result.emit("param_write", w_ok, f"{name}: {msg}", {"did": did, "name": name})
@@ -676,13 +739,15 @@ class ServicePage(QWidget):
         diffs = sl.compare_profile(safe, cur)
         if not diffs:
             return self._set_reply(f"{self._drone_name()}: File matches current params ({skipped} protected skipped).", "#34d399")
-        preview = "\n".join(f"  {d['name']}: {d['current_fmt']} -> {d['target_fmt']}" for d in diffs[:15])
-        ans = QMessageBox.question(
-            self, f"Confirm Load — {self._drone_name()}",
-            f"Write {len(diffs)} changed parameter(s) to {self._drone_name()}?\n"
-            f"(Skipped {skipped} protected calibration/SYSID/SERIAL params)\n\n{preview}",
-        )
-        if ans != QMessageBox.Yes:
+        preview = sl.format_profile_preview(diffs)
+        if not self._confirm_long_preview(
+            f"Confirm Load — {self._drone_name(did)}",
+            f"Write {len(diffs)} changed parameter(s) to {self._drone_name(did)}? "
+            f"(Skipped {skipped} protected calibration/SYSID/SERIAL params)",
+            preview,
+        ):
+            return
+        if not self._ensure_write_allowed(did):
             return
         self._write_param_batch(did, {d["name"]: d["target"] for d in diffs}, "Load File")
 
@@ -692,17 +757,19 @@ class ServicePage(QWidget):
         did = self.selected_did
         bk = self._session_backup.get(did)
         if not bk:
-            return QMessageBox.warning(self, "No Backup", f"No backup found for {self._drone_name()}.")
+            return QMessageBox.warning(self, "No Backup", f"No backup found for {self._drone_name(did)}.")
         cur = self.hub.service_snapshot(did)["params"]
         changes = sl.compute_param_changes(bk["params"], cur, self._change_times[did])
         if not changes:
-            return self._set_reply(f"{self._drone_name()}: Already matches backup ({bk['timestamp_human']}).", "#34d399")
-        preview = "\n".join(f"  {c['name']}: {c['new_fmt']} -> {c['old_fmt']}" for c in changes[:15])
-        ans = QMessageBox.question(
-            self, f"Preview Restore Backup — {self._drone_name()}",
-            f"Restore {len(changes)} parameter(s) on {self._drone_name()} from backup ({bk['timestamp_human']})?\n\n{preview}",
-        )
-        if ans != QMessageBox.Yes:
+            return self._set_reply(f"{self._drone_name(did)}: Already matches backup ({bk['timestamp_human']}).", "#34d399")
+        preview = sl.format_changes_preview(changes)
+        if not self._confirm_long_preview(
+            f"Preview Restore Backup — {self._drone_name(did)}",
+            f"Restore ALL {len(changes)} parameter(s) on {self._drone_name(did)} from backup ({bk['timestamp_human']})?",
+            preview,
+        ):
+            return
+        if not self._ensure_write_allowed(did):
             return
         self._write_param_batch(did, {c["name"]: c["old"] for c in changes}, "Restore Backup")
 
@@ -717,9 +784,9 @@ class ServicePage(QWidget):
                 else:
                     fails.append(f"{k} ({msg})")
             if fails:
-                self._async_result.emit("batch", False, f"{label}: {ok_cnt} OK, FAILED: {', '.join(fails[:4])}", None)
+                self._async_result.emit("batch", False, f"{label}: {ok_cnt} OK, FAILED: {', '.join(fails)}", {"did": did})
             else:
-                self._async_result.emit("batch", True, f"{label}: {ok_cnt}/{len(updates)} verified OK", None)
+                self._async_result.emit("batch", True, f"{label}: {ok_cnt}/{len(updates)} verified OK", {"did": did})
 
         self._run_bg("batch", worker)
 
@@ -727,9 +794,9 @@ class ServicePage(QWidget):
         if not self._ensure_write_allowed():
             return
         did = self.selected_did
-        ans = QMessageBox.question(self, f"Confirm {label} — {self._drone_name()}",
-                                   f"Run {label} on {self._drone_name()} (must be disarmed)?")
-        if ans != QMessageBox.Yes:
+        ans = QMessageBox.question(self, f"Confirm {label} — {self._drone_name(did)}",
+                                   f"Run {label} on {self._drone_name(did)} (must be disarmed)?")
+        if ans != QMessageBox.Yes or not self._ensure_write_allowed(did):
             return
         self._run_bg("cal", lambda: self._do_cmd(did, label, cmd_id, **kw))
 
@@ -737,15 +804,15 @@ class ServicePage(QWidget):
         if not self._ensure_write_allowed():
             return
         did = self.selected_did
-        self._accel_step = 0
+        self._accel_step[did] = 0
         self._run_bg("cal", lambda: self._do_cmd(did, "6-Pos Accel Start", sl.MAV_CMD_PREFLIGHT_CALIBRATION, p5=1))
 
     def _on_next_accel_pos(self):
         if not self._ensure_write_allowed():
             return
         did = self.selected_did
-        self._accel_step = (self._accel_step % 6) + 1
-        pos = self._accel_step
+        self._accel_step[did] = (self._accel_step[did] % 6) + 1
+        pos = self._accel_step[did]
         self._run_bg("cal", lambda: self._do_cmd(did, f"Accel Pos {pos}/6", sl.MAV_CMD_ACCELCAL_VEHICLE_POS, p1=pos))
 
     def _on_batt_cal(self):
@@ -770,115 +837,191 @@ class ServicePage(QWidget):
         if not sug:
             return self._set_reply("Need live drone battery reading (> 0.5 V) to suggest cal.", "#f87171")
         preview = "\n".join(f"  {k}: {snap['params'].get(k, '--')} -> {v}" for k, v in sug.items())
-        ans = QMessageBox.question(self, f"Confirm Battery Cal — {self._drone_name()}",
-                                   f"Write suggested battery calibration to {self._drone_name()}?\n\n{preview}")
-        if ans == QMessageBox.Yes:
+        ans = QMessageBox.question(self, f"Confirm Battery Cal — {self._drone_name(did)}",
+                                   f"Write suggested battery calibration to {self._drone_name(did)}?\n\n{preview}")
+        if ans == QMessageBox.Yes and self._ensure_write_allowed(did):
             self._write_param_batch(did, sug, "Battery Cal")
 
     def _on_rc_cal_toggle(self):
         if not self._rc_cal_active:
             self._rc_cal_active = True
             self._rc_cal_minmax = {}
-            self.btn_rc_start.setText("STOP RC CAL CAPTURE")
-            self.lbl_rc_cal.setText("RC calibration: move all sticks & switches to full extremes...")
+            self._rc_cal_trims = {}
+            self.btn_rc_start.setText("1. STOP RC MOVE CAPTURE")
+            self.lbl_rc_cal.setText("Step 1: move all sticks & switches to full extremes...")
         else:
             self._rc_cal_active = False
-            self.btn_rc_start.setText("START RC CAL (MOVE STICKS)")
+            self.btn_rc_start.setText("1. START RC CAL (MOVE STICKS)")
+
+    def _on_rc_cal_capture_trim(self):
+        did = self.selected_did
+        rc = self.hub.service_snapshot(did)["rc_channels"]
+        if not rc:
+            return self._set_reply(f"{self._drone_name(did)}: No RC channels received.", "#f87171")
+        self._rc_cal_active = False
+        self.btn_rc_start.setText("1. START RC CAL (MOVE STICKS)")
+        self._rc_cal_trims = {i + 1: rc[i] for i in range(min(8, len(rc))) if 800 <= rc[i] <= 2200}
+        self.lbl_rc_cal.setText(
+            "Step 2 TRIM captured: " + ", ".join(f"CH{k}={v}" for k, v in sorted(self._rc_cal_trims.items()))
+        )
 
     def _on_rc_cal_save(self):
         if not self._ensure_write_allowed():
             return
-        if not self._rc_cal_minmax:
-            return self._set_reply("Start RC cal and move sticks first.", "#fbbf24")
         did = self.selected_did
-        updates = {}
-        for ch, (lo, hi) in self._rc_cal_minmax.items():
-            updates[f"RC{ch}_MIN"] = float(lo)
-            updates[f"RC{ch}_MAX"] = float(hi)
-            updates[f"RC{ch}_TRIM"] = float((lo + hi) // 2 if ch != 3 else lo)
-        ans = QMessageBox.question(self, f"Save RC Cal — {self._drone_name()}",
-                                   f"Save {len(updates)} RC min/max/trim values to {self._drone_name()}?")
-        if ans == QMessageBox.Yes:
+        ok, updates, msg = sl.validate_rc_calibration(self._rc_cal_minmax, self._rc_cal_trims)
+        if not ok:
+            return QMessageBox.warning(self, f"RC Calibration Refused — {self._drone_name(did)}", msg)
+        ans = QMessageBox.question(self, f"Save RC Cal — {self._drone_name(did)}",
+                                   f"Save {len(updates)} RC min/max/trim values to {self._drone_name(did)}?")
+        if ans == QMessageBox.Yes and self._ensure_write_allowed(did):
             self._rc_cal_active = False
-            self.btn_rc_start.setText("START RC CAL (MOVE STICKS)")
+            self.btn_rc_start.setText("1. START RC CAL (MOVE STICKS)")
             self._write_param_batch(did, updates, "RC Cal")
 
     def _on_props_toggled(self, checked: bool):
-        self._prop_tick_ts[self.selected_did] = time.monotonic() if checked else None
+        did = self.selected_did
+        self._prop_tick_checked[did] = bool(checked)
+        self._prop_tick_ts[did] = time.monotonic() if checked else None
 
     def _on_arm_clicked(self):
         did = self.selected_did
         peer = 2 if did == 1 else 1
         ok, msg = sl.check_arm_allowed(
             did, self.hub.service_snapshot(did), self.hub.service_snapshot(peer),
-            self.chk_props_off.isChecked(),
+            self._prop_tick_checked[did], prop_tick_ts=self._prop_tick_ts[did],
+            mission_locked=self._mission_locked,
         )
         if not ok:
-            QMessageBox.warning(self, f"ARM Refused — {self._drone_name()}", msg)
+            QMessageBox.warning(self, f"ARM Refused — {self._drone_name(did)}", msg)
             return
         ans = QMessageBox.warning(
-            self, f"Confirm Bench ARM — {self._drone_name()}",
-            f"PROPELLERS ARE REMOVED.\nSend bench ARM to {self._drone_name()}?\n"
+            self, f"Confirm Bench ARM — {self._drone_name(did)}",
+            f"PROPELLERS ARE REMOVED.\nSend bench ARM to {self._drone_name(did)}?\n"
             f"(Will auto-disarm after 30 s. No takeoff.)",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if ans != QMessageBox.Yes:
+            return
+        # Item 1 & 8: Re-read tick & safety checks AFTER confirmation box closes
+        ok2, msg2 = sl.check_arm_allowed(
+            did, self.hub.service_snapshot(did), self.hub.service_snapshot(peer),
+            self._prop_tick_checked[did], prop_tick_ts=self._prop_tick_ts[did],
+            mission_locked=self._mission_locked,
+        )
+        if not ok2:
+            QMessageBox.warning(self, f"ARM Refused — {self._drone_name(did)}", msg2)
             return
         self._arm_deadline[did] = time.monotonic() + sl.AUTO_DISARM_TIMEOUT_S
 
         def worker():
             a_ok, _r, a_msg = self.hub.send_command_long_ack(did, sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=0)
             self._test_records[did]["arm_disarm"] = "PASS" if a_ok else f"FAIL ({a_msg})"
-            self._async_result.emit("cal", a_ok, f"ARM: {a_msg}", None)
+            self._async_result.emit("arm", a_ok, f"ARM: {a_msg}", {"did": did})
 
         self._run_bg("arm", worker)
 
     def _on_motor_test(self):
         did = self.selected_did
+        peer = 2 if did == 1 else 1
         thr = self.sp_motor_thr.value()
         dur = self.sp_motor_dur.value()
         ok, msg = sl.check_motor_test_allowed(
-            self.hub.service_snapshot(did), self.chk_props_off.isChecked(),
+            self.hub.service_snapshot(did), self._prop_tick_checked[did],
             self._prop_tick_ts[did], thr, dur,
+            peer_snap=self.hub.service_snapshot(peer), mission_locked=self._mission_locked,
         )
         if not ok:
-            QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name()}", msg)
+            QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", msg)
             return
         m_idx = self.sp_motor_idx.value()
-        ans = QMessageBox.question(self, f"Confirm Motor Test — {self._drone_name()}",
-                                   f"Spin Motor {m_idx} on {self._drone_name()} at {thr:.0f}% for {dur:.1f} s?")
+        ans = QMessageBox.question(self, f"Confirm Motor Test — {self._drone_name(did)}",
+                                   f"Spin Motor {m_idx} on {self._drone_name(did)} at {thr:.0f}% for {dur:.1f} s?")
         if ans != QMessageBox.Yes:
+            return
+        # Item 1 & 8: Re-read tick & safety checks AFTER confirmation box closes
+        ok2, msg2 = sl.check_motor_test_allowed(
+            self.hub.service_snapshot(did), self._prop_tick_checked[did],
+            self._prop_tick_ts[did], thr, dur,
+            peer_snap=self.hub.service_snapshot(peer), mission_locked=self._mission_locked,
+        )
+        if not ok2:
+            QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", msg2)
             return
 
         def worker():
             m_ok, _r, m_msg = self.hub.send_command_long_ack(
                 did, sl.MAV_CMD_DO_MOTOR_TEST, p1=m_idx, p2=0, p3=thr, p4=dur, p5=1,
             )
-            self._test_records[did]["motor_test"] = "PASS" if m_ok else f"FAIL ({m_msg})"
-            self._async_result.emit("cal", m_ok, f"Motor {m_idx}: {m_msg}", None)
+            if not m_ok:
+                self._test_records[did]["motor_test"] = f"FAIL ({m_msg})"
+            self._async_result.emit("motor", m_ok, f"Motor {m_idx}: {m_msg}", {"did": did, "motor": m_idx})
 
         self._run_bg("motor", worker)
 
+    def _prompt_motor_observation(self, did: int, expected_motor: int):
+        obs_m, ok1 = QInputDialog.getInt(
+            self, f"Motor Test Observation — {self._drone_name(did)}",
+            f"Which motor number actually turned? (expected M{expected_motor})", expected_motor, 1, 8,
+        )
+        if not ok1:
+            self._test_records[did]["motor_test"] = "NOT DONE"
+            return
+        dir_ok = QMessageBox.question(
+            self, f"Motor Direction — {self._drone_name(did)}",
+            f"Did Motor {obs_m} turn in the RIGHT direction?",
+        ) == QMessageBox.Yes
+        smooth_ok = QMessageBox.question(
+            self, f"Motor Smoothness — {self._drone_name(did)}",
+            f"Did Motor {obs_m} spin SMOOTHLY without grinding/stuttering?",
+        ) == QMessageBox.Yes
+        passed, verdict = sl.confirm_motor_test_observation(expected_motor, obs_m, dir_ok, smooth_ok)
+        self._test_records[did]["motor_test"] = verdict
+        self._set_reply(f"[{self._drone_name(did)}] Motor test: {verdict}", "#34d399" if passed else "#f87171")
+
     def _on_motor_stop(self):
-        did = self.selected_did
-        self._run_bg("mstop", lambda: self._do_cmd(did, "MOTOR STOP", sl.MAV_CMD_DO_MOTOR_TEST, p1=1, p2=0, p3=0, p4=0, p5=0))
+        for did in (1, 2):
+            if self.hub.drones[did].is_link_ok():
+                self._run_bg(f"mstop{did}", lambda d=did: self._do_cmd(d, "MOTOR STOP", sl.MAV_CMD_DO_MOTOR_TEST, p1=1, p2=0, p3=0, p4=0, p5=0))
 
     def _on_bay_test(self, open_door: bool):
         if not self._ensure_write_allowed():
             return
         did = self.selected_did
         bay = self.sp_bay.value()
+        if open_door:
+            ans = QMessageBox.warning(
+                self, f"Safety Check — {self._drone_name(did)}",
+                f"Is it safe for a kit to drop on {self._drone_name(did)} (Bay {bay})?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes or not self._ensure_write_allowed(did):
+                return
         servo_num = 8 + bay
         pwm = 2000 if open_door else 1000
-        self._run_bg("bay", lambda: self._do_cmd(did, f"Bay {bay} {'OPEN' if open_door else 'CLOSE'}",
-                                                 sl.MAV_CMD_DO_SET_SERVO, p1=servo_num, p2=pwm))
-        self._test_records[did]["kit_bays"] = "PASS"
+        self._run_bg("bay", lambda: self._do_cmd(
+            did, f"Bay {bay} {'OPEN' if open_door else 'CLOSE'}",
+            sl.MAV_CMD_DO_SET_SERVO, tag="bay", extra={"bay": bay, "opened": open_door},
+            p1=servo_num, p2=pwm,
+        ))
+
+    def _prompt_bay_observation(self, did: int, expected_bay: int):
+        moved, ok = QInputDialog.getInt(
+            self, f"Kit Bay Observation — {self._drone_name(did)}",
+            f"Which bay actually moved? (expected Bay {expected_bay})", expected_bay, 1, 5,
+        )
+        if not ok:
+            self._test_records[did]["kit_bays"] = "NOT DONE"
+            return
+        passed, verdict = sl.confirm_kit_bay_observation(expected_bay, moved)
+        self._test_records[did]["kit_bays"] = verdict
+        self._set_reply(f"[{self._drone_name(did)}] Kit bay: {verdict}", "#34d399" if passed else "#f87171")
 
     def _on_lidar_compare(self):
         did = self.selected_did
         rf = self.hub.service_snapshot(did).get("rangefinder_m")
         if rf is None:
-            return self._set_reply(f"{self._drone_name()}: No rangefinder data.", "#fbbf24")
+            return self._set_reply(f"{self._drone_name(did)}: No rangefinder data.", "#fbbf24")
         try:
             ref = float(self.ed_lidar_ref.text().strip())
         except ValueError:
@@ -886,27 +1029,33 @@ class ServicePage(QWidget):
         err = abs(rf - ref)
         ok = err <= 0.25
         self._test_records[did]["lidar"] = "PASS" if ok else f"FAIL (diff {err:.2f}m)"
-        self._set_reply(f"{self._drone_name()} Lidar: {rf:.2f} m vs {ref:.2f} m (diff {err:.2f} m)", "#34d399" if ok else "#f87171")
+        self._set_reply(f"{self._drone_name(did)} Lidar: {rf:.2f} m vs {ref:.2f} m (diff {err:.2f} m)", "#34d399" if ok else "#f87171")
 
     def _on_rc_failsafe_check(self):
         did = self.selected_did
         snap = self.hub.service_snapshot(did)
         if snap["telemetry"].get("armed"):
             return QMessageBox.warning(self, "Disarm First", "Drone MUST be disarmed for RC failsafe check.")
-        texts = " | ".join(t for _, t in snap["statustexts"][-10:])
-        fs_seen = ("failsafe" in texts.lower()) or (snap["telemetry"].get("mode") in ("RTL", "LAND"))
-        self._test_records[did]["rc_failsafe"] = "PASS" if fs_seen else "NOT DONE"
-        QMessageBox.information(
-            self, f"RC Failsafe Check — {self._drone_name()}",
-            f"1. Confirm {self._drone_name()} is DISARMED.\n"
-            f"2. Switch OFF the RC transmitter.\n"
-            f"3. Status observed: {'FAILSAFE REPORTED (PASS)' if fs_seen else 'waiting for TX off / failsafe message'}",
+        if self._rc_fs_started_mono[did] is None:
+            self._rc_fs_started_mono[did] = time.monotonic()
+            QMessageBox.information(
+                self, f"RC Failsafe Started — {self._drone_name(did)}",
+                f"1. Confirm {self._drone_name(did)} is DISARMED.\n"
+                f"2. Switch OFF the RC transmitter now.\n"
+                f"3. Click 'CHECK RC FAILSAFE' again after turning TX off.",
+            )
+            return
+        passed, verdict = sl.evaluate_rc_failsafe(
+            snap["telemetry"].get("armed"), self._rc_fs_started_mono[did],
+            snap["statustexts_mono"], snap["rc_channels"], snap["telemetry"].get("mode"),
         )
+        self._test_records[did]["rc_failsafe"] = "PASS" if passed else verdict
+        QMessageBox.information(self, f"RC Failsafe Result — {self._drone_name(did)}", verdict)
 
     def _on_export_test_record(self):
         did = self.selected_did
         txt = sl.format_test_record(did, self._test_records[did])
-        path, _ = QFileDialog.getSaveFileName(self, f"Save Test Record — {self._drone_name()}",
+        path, _ = QFileDialog.getSaveFileName(self, f"Save Test Record — {self._drone_name(did)}",
                                               f"drone{did}_service_record.txt", "Text (*.txt)")
         if path:
             with open(path, "w", encoding="utf-8") as fh:
@@ -916,12 +1065,12 @@ class ServicePage(QWidget):
     def _on_list_logs(self):
         did = self.selected_did
         if not self.hub.drones[did].is_link_ok():
-            return self._set_reply(f"{self._drone_name()}: DISCONNECTED", "#f87171")
+            return self._set_reply(f"{self._drone_name(did)}: DISCONNECTED", "#f87171")
         self._run_bg("logs", lambda: self._do_list_logs(did))
 
     def _do_list_logs(self, did: int):
         ok, entries, msg = self.hub.request_log_list(did)
-        self._async_result.emit("list_logs", ok, f"Logs: {msg}", entries)
+        self._async_result.emit("list_logs", ok, f"Logs: {msg}", {"did": did, "entries": entries})
 
     def _on_download_log(self):
         did = self.selected_did
@@ -937,7 +1086,7 @@ class ServicePage(QWidget):
 
     def _do_dl_log(self, did: int, lid: int, sz: int, path: str):
         ok, msg = self.hub.download_log_file(did, lid, sz, path, progress_cb=lambda p: self._log_dl_progress.emit(p))
-        self._async_result.emit("dl_log", ok, msg, None)
+        self._async_result.emit("dl_log", ok, msg, {"did": did})
 
     # ---------------------------------------------------------- Periodic UI Refresh
     def _refresh_param_tables(self):
@@ -1002,19 +1151,44 @@ class ServicePage(QWidget):
         lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
         self._last_lock_state = lk
 
-        # Auto-disarm after 30 s bench arm
+        # Detect disconnect / reconnect via conn_epoch -> clear prop ticks, RC cal, accel & backup flag
+        for d_chk in (1, 2):
+            ds = s1 if d_chk == 1 else s2
+            ep = ds.get("conn_epoch", 0)
+            if ep != self._conn_epochs[d_chk] or (not ds["telemetry"].get("link_ok") and self._prop_tick_checked[d_chk]):
+                self._conn_epochs[d_chk] = ep
+                self._prop_tick_checked[d_chk] = False
+                self._prop_tick_ts[d_chk] = None
+                self._accel_step[d_chk] = 0
+                self._session_backup_done[d_chk] = False
+                if d_chk == did:
+                    self.chk_props_off.blockSignals(True)
+                    self.chk_props_off.setChecked(False)
+                    self.chk_props_off.blockSignals(False)
+                    self._rc_cal_active = False
+                    self._rc_cal_minmax = {}
+                    self._rc_cal_trims = {}
+
+        # Auto-disarm after 30 s bench arm (Item 6: NEVER above 0.5 m or in flight!)
         for d_chk in (1, 2):
             dl = self._arm_deadline.get(d_chk)
             if dl is not None and time.monotonic() >= dl:
                 self._arm_deadline[d_chk] = None
-                if (s1 if d_chk == 1 else s2)["telemetry"].get("armed"):
+                tel_chk = (s1 if d_chk == 1 else s2)["telemetry"]
+                if sl.should_auto_disarm(
+                    bool(tel_chk.get("armed")), tel_chk.get("rel_alt_m"),
+                    tel_chk.get("mode"), bool(tel_chk.get("had_flight")),
+                ):
                     self._run_bg(f"autodis{d_chk}", lambda x=d_chk: self._do_cmd(x, "Auto-Disarm 30s", sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=0))
 
         # Expire prop-off tick after 5 min
         if self._prop_tick_ts.get(did) and (time.monotonic() - self._prop_tick_ts[did]) > sl.PROP_TICK_EXPIRY_S:
             self._prop_tick_ts[did] = None
+            self._prop_tick_checked[did] = False
             if self.chk_props_off.isChecked():
+                self.chk_props_off.blockSignals(True)
                 self.chk_props_off.setChecked(False)
+                self.chk_props_off.blockSignals(False)
 
         if not lk["connected"]:
             self.lbl_conn_state.setText("DISCONNECTED (old values greyed)")
@@ -1043,7 +1217,7 @@ class ServicePage(QWidget):
             self.btn_cal_gyro, self.btn_cal_level, self.btn_cal_baro,
             self.btn_cal_accel, self.btn_cal_accel_pos,
             self.btn_mag_start, self.btn_mag_acc, self.btn_mag_can,
-            self.btn_batt_suggest, self.btn_rc_save,
+            self.btn_batt_suggest, self.btn_rc_trim, self.btn_rc_save,
             self.btn_arm, self.btn_motor_test, self.btn_bay_open, self.btn_bay_close,
         ):
             w.setEnabled(lk["writes_enabled"])

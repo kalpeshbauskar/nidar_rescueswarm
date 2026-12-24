@@ -123,11 +123,14 @@ class SharedDroneHub:
                 "rc_channels": [],        # list of ch1..ch16 PWM
                 "servo_outputs": [],      # list of servo1..servo8 PWM
                 "param_types": {},        # name -> int param_type
+                "param_rx_seq": {},       # name -> monotonic rx counter
                 "param_total_count": 0,
                 "statustexts": collections.deque(maxlen=60),
+                "statustexts_mono": collections.deque(maxlen=60),
                 "prearm_messages": collections.deque(maxlen=15),
                 "last_cal_text": None,
                 "reboot_needed": False,
+                "conn_epoch": 0,
             }
             for did in (1, 2)
         }
@@ -288,6 +291,8 @@ class SharedDroneHub:
             cst.wrong_sysid = None
             cst.identity_error = None
             cst.connected_requested = False
+        with self._service_lock[did]:
+            self.service_data[did]["conn_epoch"] += 1
         if not quiet:
             self.event_cb(f"D{did}_LINK", "Disconnected")
             self.logger.log_message(f"D{did}_LINK", "Disconnected by operator", drone_id=did)
@@ -588,6 +593,7 @@ class SharedDroneHub:
                             with self._service_lock[did]:
                                 sd = self.service_data[did]
                                 sd["statustexts"].append((time.strftime("%H:%M:%S"), txt))
+                                sd["statustexts_mono"].append((time.monotonic(), txt))
                                 tl = txt.lower()
                                 if "prearm" in tl or "arm:" in tl or "check" in tl:
                                     sd["prearm_messages"].append(txt)
@@ -817,6 +823,9 @@ class SharedDroneHub:
                         cst.params[pid] = pval
                     with self._service_lock[did]:
                         self.service_data[did]["param_types"][pid] = ptype
+                        self.service_data[did]["param_rx_seq"][pid] = (
+                            self.service_data[did]["param_rx_seq"].get(pid, 0) + 1
+                        )
                         if pcnt > self.service_data[did]["param_total_count"]:
                             self.service_data[did]["param_total_count"] = pcnt
                     with self._param_cond[did]:
@@ -963,16 +972,15 @@ class SharedDroneHub:
         """Write ONE parameter via PARAM_SET, read back PARAM_VALUE, and compare.
 
         Returns (ok: bool, readback_or_None, message: str).
-        No reply -> 'NO REPLY', NEVER 'OK'.
+        No reply -> 'NO REPLY', NEVER 'OK'. Never wipes existing cached value!
         """
         conn = self.conns.get(did)
         if conn is None or not self.drones[did].is_link_ok():
             return False, None, "NO LINK"
         with self._service_lock[did]:
             ptype = self.service_data[did]["param_types"].get(name, 9)
+            start_seq = self.service_data[did]["param_rx_seq"].get(name, 0)
         cst = self.check_states[did]
-        with cst.lock:
-            cst.params.pop(name, None)
         try:
             with self.send_locks[did]:
                 conn.mav.param_set_send(did, 1, name.encode("ascii"), float(value), ptype)
@@ -983,10 +991,12 @@ class SharedDroneHub:
         got = None
         with self._param_cond[did]:
             while time.monotonic() < deadline:
-                with cst.lock:
-                    if name in cst.params:
-                        got = cst.params[name]
-                        break
+                with self._service_lock[did]:
+                    cur_seq = self.service_data[did]["param_rx_seq"].get(name, 0)
+                if cur_seq > start_seq:
+                    with cst.lock:
+                        got = cst.params.get(name)
+                    break
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
@@ -995,13 +1005,15 @@ class SharedDroneHub:
         if got is None:
             # Explicit read-back retry once
             self._send_param_read(conn, did, did, name)
-            deadline2 = time.monotonic() + 1.0
+            deadline2 = time.monotonic() + min(1.0, max(0.05, timeout))
             with self._param_cond[did]:
                 while time.monotonic() < deadline2:
-                    with cst.lock:
-                        if name in cst.params:
-                            got = cst.params[name]
-                            break
+                    with self._service_lock[did]:
+                        cur_seq = self.service_data[did]["param_rx_seq"].get(name, 0)
+                    if cur_seq > start_seq:
+                        with cst.lock:
+                            got = cst.params.get(name)
+                        break
                     rem = deadline2 - time.monotonic()
                     if rem <= 0:
                         break
@@ -1151,9 +1163,11 @@ class SharedDroneHub:
                 "rc_channels": list(sd["rc_channels"]),
                 "servo_outputs": list(sd["servo_outputs"]),
                 "statustexts": list(sd["statustexts"]),
+                "statustexts_mono": list(sd["statustexts_mono"]),
                 "prearm_messages": list(sd["prearm_messages"]),
                 "last_cal_text": sd["last_cal_text"],
                 "reboot_needed": sd["reboot_needed"],
+                "conn_epoch": sd["conn_epoch"],
             }
         return snap
 

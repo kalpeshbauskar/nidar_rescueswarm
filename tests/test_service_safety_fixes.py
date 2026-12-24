@@ -95,11 +95,11 @@ def test_2_full_backup_required_and_no_param_wipe(app):
 def test_3_rc_cal_validation_and_separate_trim(app):
     print("[3/8] RC cal rejects unmoved (<300 range), out-of-800..2200, MIN==MAX; separate TRIM...", flush=True)
     # Unmoved channel (1500..1500) or <300 range or out of 800..2200 must be rejected
-    ok_bad1, _ = sl.validate_rc_calibration({1: (1500, 1500)}, {1: 1500})
+    ok_bad1, _, _ = sl.validate_rc_calibration({1: (1500, 1500)}, {1: 1500})
     assert not ok_bad1, "FAIL(3): accepted MIN == MAX"
-    ok_bad2, _ = sl.validate_rc_calibration({1: (1400, 1600)}, {1: 1500})
+    ok_bad2, _, _ = sl.validate_rc_calibration({1: (1400, 1600)}, {1: 1500})
     assert not ok_bad2, "FAIL(3): accepted range < 300"
-    ok_bad3, _ = sl.validate_rc_calibration({1: (500, 2000)}, {1: 1500})
+    ok_bad3, _, _ = sl.validate_rc_calibration({1: (500, 2000)}, {1: 1500})
     assert not ok_bad3, "FAIL(3): accepted PWM outside 800..2200"
 
     # TRIM must be the real centred stick position, NOT (lo + hi) // 2

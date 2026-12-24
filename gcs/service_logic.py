@@ -202,12 +202,20 @@ def compute_service_lock_state(snap1: dict, snap2: dict, mission_locked: bool,
 # Addition 1, 2, 3: Parameter Backup, Changes, Restore & Two Profiles
 # ---------------------------------------------------------------------------
 def save_param_backup(did: int, params: dict, backup_dir: str = DEFAULT_BACKUP_DIR,
-                      now_wall: float = None) -> tuple:
-    """Save all parameters of drone `did` with date, time, and drone ID.
+                      now_wall: float = None, expected_count: int = None) -> tuple:
+    """Save ALL parameters of drone `did` with date, time, and drone ID.
+    Requires full parameter table (received == expected_count, no gaps).
     Returns (ok: bool, path_or_err: str, record_dict_or_None).
     """
     if not params:
         return False, "No parameters loaded from drone yet — cannot create backup.", None
+    if expected_count is not None:
+        if expected_count <= 0 or len(params) < int(expected_count):
+            return (
+                False,
+                f"Incomplete parameters ({len(params)}/{expected_count}) — click READ ALL PARAMS first.",
+                None,
+            )
     t = now_wall if now_wall is not None else time.time()
     lt = time.localtime(t)
     stamp_file = time.strftime("%Y%m%d_%H%M%S", lt)
@@ -344,16 +352,36 @@ def format_param_file_lines(params: dict) -> str:
     return "\n".join(f"{k},{v:g}" for k, v in sorted(params.items())) + "\n"
 
 
+def format_changes_preview(changes: list) -> str:
+    """Item 7: Show ALL changes in previews, never truncated."""
+    return "\n".join(
+        f"  {c['name']}: {c['new_fmt']} -> {c['old_fmt']} ({c.get('time', '--')})"
+        for c in changes
+    )
+
+
+def format_profile_preview(diffs: list) -> str:
+    """Item 7: Show ALL differences in load/profile previews, never truncated."""
+    return "\n".join(
+        f"  {d['name']}: {d['current_fmt']} -> {d['target_fmt']}"
+        for d in diffs
+    )
 # ---------------------------------------------------------------------------
-# Arm, Motor Test, Multimeter Battery Calibration & Failsafe View
+# Arm, Motor Test, RC Cal, Failsafe & Multimeter Helpers
 # ---------------------------------------------------------------------------
 def check_arm_allowed(did: int, self_snap: dict, peer_snap: dict,
-                      prop_removed_checked: bool) -> tuple:
-    """Bench ARM checks: prop-off tick required, peer must be disarmed, link active."""
+                      prop_removed_checked: bool, prop_tick_ts: float = None,
+                      now_mono: float = None, mission_locked: bool = False) -> tuple:
+    """Bench ARM checks: prop-off tick (<= 5 min), peer disarmed, not mission_locked, link active."""
+    now = now_mono if now_mono is not None else time.monotonic()
+    if mission_locked:
+        return False, "BLOCKED: Mission is locked."
     if not self_snap or not self_snap["telemetry"].get("link_ok"):
         return False, "DISCONNECTED — cannot arm."
-    if not prop_removed_checked:
-        return False, "Tick 'PROPELLERS ARE REMOVED' before arming."
+    if not prop_removed_checked or prop_tick_ts is None:
+        return False, "Tick 'PROPELLERS ARE REMOVED' for this drone first."
+    if (now - prop_tick_ts) > PROP_TICK_EXPIRY_S:
+        return False, "Propeller-removed confirmation expired (> 5 min). Tick again."
     if self_snap["telemetry"].get("armed"):
         return False, f"Drone {did} is already armed."
     if peer_snap and peer_snap["telemetry"].get("armed"):
@@ -364,13 +392,18 @@ def check_arm_allowed(did: int, self_snap: dict, peer_snap: dict,
 
 def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
                              prop_tick_ts: float, throttle_pct: float,
-                             duration_s: float, now_mono: float = None) -> tuple:
-    """Enforce <= 10% throttle, <= 2 s, disarmed, and prop-off tick within 5 min."""
+                             duration_s: float, now_mono: float = None,
+                             peer_snap: dict = None, mission_locked: bool = False) -> tuple:
+    """Enforce <= 10% throttle, <= 2 s, disarmed, peer disarmed, not mission_locked, prop tick <= 5 min."""
     now = now_mono if now_mono is not None else time.monotonic()
+    if mission_locked:
+        return False, "BLOCKED: Mission is locked."
     if not self_snap or not self_snap["telemetry"].get("link_ok"):
         return False, "DISCONNECTED — motor test blocked."
     if self_snap["telemetry"].get("armed"):
         return False, "BLOCKED: Disarm drone before motor test."
+    if peer_snap and peer_snap["telemetry"].get("armed"):
+        return False, "BLOCKED: Other drone is currently ARMED."
     if not prop_removed_checked or prop_tick_ts is None:
         return False, "Tick 'PROPELLERS ARE REMOVED' for this drone first."
     if (now - prop_tick_ts) > PROP_TICK_EXPIRY_S:
@@ -380,6 +413,74 @@ def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
     if duration_s <= 0 or duration_s > MOTOR_TEST_MAX_DURATION_S:
         return False, f"Duration {duration_s:.1f} s exceeds 2 s safety limit."
     return True, "OK"
+
+
+def should_auto_disarm(armed: bool, rel_alt_m, mode: str, had_flight: bool) -> bool:
+    """Item 6: Auto-disarm must NEVER be sent above 0.5 m or in flight."""
+    if not armed or had_flight:
+        return False
+    if rel_alt_m is not None and rel_alt_m > 0.5:
+        return False
+    if (mode or "").upper() in ("AUTO", "RTL", "LAND", "LOITER", "GUIDED"):
+        if rel_alt_m is not None and rel_alt_m > 0.2:
+            return False
+    return True
+
+
+def validate_rc_calibration(minmax_by_ch: dict, trim_by_ch: dict) -> tuple:
+    """Item 3: Refuse unmoved (< 300 range), out-of-800..2200, MIN == MAX; use real centred TRIM."""
+    if not minmax_by_ch:
+        return False, {}, "No RC stick extremes captured."
+    if not trim_by_ch:
+        return False, {}, "Capture centred stick TRIM in step 2 before saving."
+    updates = {}
+    for ch, (lo, hi) in sorted(minmax_by_ch.items()):
+        if not (800 <= lo <= 2200 and 800 <= hi <= 2200):
+            return False, {}, f"CH{ch} PWM ({lo}..{hi}) outside 800–2200 range."
+        if lo == hi or (hi - lo) < 300:
+            return False, {}, f"CH{ch} did not move enough ({lo}..{hi}, need >= 300 range)."
+        if ch not in trim_by_ch:
+            return False, {}, f"CH{ch} centred TRIM not captured."
+        tr = int(trim_by_ch[ch])
+        if not (800 <= tr <= 2200) or not (lo <= tr <= hi):
+            return False, {}, f"CH{ch} TRIM ({tr}) outside valid range [{lo}, {hi}]."
+        updates[f"RC{ch}_MIN"] = float(lo)
+        updates[f"RC{ch}_MAX"] = float(hi)
+        updates[f"RC{ch}_TRIM"] = float(tr)
+    return True, updates, f"Validated {len(minmax_by_ch)} RC channel(s)"
+
+
+def confirm_motor_test_observation(expected_motor: int, observed_motor: int,
+                                   direction_ok: bool, smooth_ok: bool) -> tuple:
+    if int(observed_motor) == int(expected_motor) and direction_ok and smooth_ok:
+        return True, "PASS"
+    return False, f"FAIL (expected M{expected_motor}, saw M{observed_motor}, dir_ok={direction_ok}, smooth={smooth_ok})"
+
+
+def confirm_kit_bay_observation(expected_bay: int, moved_bay: int) -> tuple:
+    if int(moved_bay) == int(expected_bay):
+        return True, "PASS"
+    return False, f"FAIL (expected Bay {expected_bay}, saw Bay {moved_bay})"
+
+
+def evaluate_rc_failsafe(armed: bool, test_started_mono: float,
+                         statustexts_with_mono: list, rc_channels: list,
+                         mode: str) -> tuple:
+    """Item 5: PASS only for a NEW failsafe message after test start AND TX seen off."""
+    if armed:
+        return False, "FAIL (drone must be disarmed)"
+    if test_started_mono is None:
+        return False, "NOT DONE (click CHECK RC FAILSAFE first)"
+    fresh_fs = [
+        txt for ts_m, txt in (statustexts_with_mono or [])
+        if ts_m >= test_started_mono and "failsafe" in txt.lower()
+    ]
+    tx_off = (not rc_channels) or (len(rc_channels) >= 3 and (rc_channels[2] == 0 or rc_channels[2] < 950))
+    if fresh_fs and (tx_off or (mode or "").upper() in ("RTL", "LAND")):
+        return True, f"PASS ({fresh_fs[-1]})"
+    if not tx_off:
+        return False, "WAITING (switch OFF transmitter — Ch3 still active)"
+    return False, "WAITING (no new failsafe message after test start)"
 
 
 def suggest_battery_cal(measured_v: float, drone_v: float, cur_volt_mult: float,
