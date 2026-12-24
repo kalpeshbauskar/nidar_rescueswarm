@@ -103,6 +103,29 @@ class SharedDroneHub:
         self._mission_cond = {1: threading.Condition(), 2: threading.Condition()}
         self._ack_boxes = {1: collections.deque(maxlen=64), 2: collections.deque(maxlen=64)}
         self._ack_cond = {1: threading.Condition(), 2: threading.Condition()}
+        self._param_cond = {1: threading.Condition(), 2: threading.Condition()}
+        self._log_boxes = {1: collections.deque(maxlen=256), 2: collections.deque(maxlen=256)}
+        self._log_data_boxes = {1: collections.deque(maxlen=512), 2: collections.deque(maxlen=512)}
+        self._log_cond = {1: threading.Condition(), 2: threading.Condition()}
+        self._service_lock = {1: threading.Lock(), 2: threading.Lock()}
+        self.service_data = {
+            did: {
+                "sensors_present": 0, "sensors_enabled": 0, "sensors_health": 0,
+                "vibration": None,        # (vx, vy, vz, clip0, clip1, clip2)
+                "imu": None,              # (xacc, yacc, zacc, xgyro, ygyro, zgyro, xmag, ymag, zmag)
+                "ekf_flags": None, "ekf_vel_var": None, "ekf_pos_var": None, "ekf_compass_var": None,
+                "rangefinder_m": None, "rangefinder_v": None,
+                "rc_channels": [],        # list of ch1..ch16 PWM
+                "servo_outputs": [],      # list of servo1..servo8 PWM
+                "param_types": {},        # name -> int param_type
+                "param_total_count": 0,
+                "statustexts": collections.deque(maxlen=60),
+                "prearm_messages": collections.deque(maxlen=15),
+                "last_cal_text": None,
+                "reboot_needed": False,
+            }
+            for did in (1, 2)
+        }
 
         # Track whether 'NIDAR search started' arrived for each drone
         self.search_started = {1: threading.Event(), 2: threading.Event()}
@@ -334,6 +357,10 @@ class SharedDroneHub:
                 self._mission_cond[did].notify_all()
             with self._ack_cond[did]:
                 self._ack_cond[did].notify_all()
+            with self._param_cond[did]:
+                self._param_cond[did].notify_all()
+            with self._log_cond[did]:
+                self._log_cond[did].notify_all()
         for conn in conns:
             try:
                 conn.close()
@@ -541,6 +568,17 @@ class SharedDroneHub:
                     if src_comp in (1, cc.MAV_COMP_ONBOARD_COMPUTER):
                         raw_text = msg.text if isinstance(msg.text, str) else msg.text.decode("utf-8", "replace")
                         txt = raw_text.strip("\x00 ").strip()
+                        if src_comp == 1 and not txt.startswith("NIDAR "):
+                            with self._service_lock[did]:
+                                sd = self.service_data[did]
+                                sd["statustexts"].append((time.strftime("%H:%M:%S"), txt))
+                                tl = txt.lower()
+                                if "prearm" in tl or "arm:" in tl or "check" in tl:
+                                    sd["prearm_messages"].append(txt)
+                                if any(k in tl for k in ("calibrat", "place vehicle", "compass", "accel", "gyro", "baro", "success", "failed")):
+                                    sd["last_cal_text"] = txt
+                                if "reboot" in tl or "restart" in tl:
+                                    sd["reboot_needed"] = True
                         if not cc.is_hidden_statustext(txt):
                             cc.handle_nidar_statustext(
                                 drone, self.survivors, self.logger, self.event_cb,
@@ -660,7 +698,64 @@ class SharedDroneHub:
                             cst.battery_pct = int(msg.battery_remaining)
                         if msg.voltage_battery != 65535:
                             cst.battery_v = msg.voltage_battery / 1000.0
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["sensors_present"] = int(getattr(msg, "onboard_control_sensors_present", 0))
+                        sd["sensors_enabled"] = int(getattr(msg, "onboard_control_sensors_enabled", 0))
+                        sd["sensors_health"] = int(getattr(msg, "onboard_control_sensors_health", 0))
                     changed = True
+
+                elif mtype == "VIBRATION":
+                    with self._service_lock[did]:
+                        self.service_data[did]["vibration"] = (
+                            float(msg.vibration_x), float(msg.vibration_y), float(msg.vibration_z),
+                            int(msg.clipping_0), int(msg.clipping_1), int(msg.clipping_2),
+                        )
+
+                elif mtype == "RAW_IMU":
+                    with self._service_lock[did]:
+                        self.service_data[did]["imu"] = (
+                            int(msg.xacc), int(msg.yacc), int(msg.zacc),
+                            int(msg.xgyro), int(msg.ygyro), int(msg.zgyro),
+                            int(msg.xmag), int(msg.ymag), int(msg.zmag),
+                        )
+
+                elif mtype == "EKF_STATUS_REPORT":
+                    with self._service_lock[did]:
+                        sd = self.service_data[did]
+                        sd["ekf_flags"] = int(msg.flags)
+                        sd["ekf_vel_var"] = float(msg.velocity_variance)
+                        sd["ekf_pos_var"] = float(msg.pos_horiz_variance)
+                        sd["ekf_compass_var"] = float(msg.compass_variance)
+
+                elif mtype == "RANGEFINDER":
+                    with self._service_lock[did]:
+                        self.service_data[did]["rangefinder_m"] = float(msg.distance)
+                        self.service_data[did]["rangefinder_v"] = float(msg.voltage)
+
+                elif mtype == "RC_CHANNELS":
+                    chans = [int(getattr(msg, f"chan{i}_raw", 0)) for i in range(1, 17)]
+                    with self._service_lock[did]:
+                        self.service_data[did]["rc_channels"] = chans
+
+                elif mtype == "SERVO_OUTPUT_RAW":
+                    servos = [int(getattr(msg, f"servo{i}_raw", 0)) for i in range(1, 9)]
+                    with self._service_lock[did]:
+                        self.service_data[did]["servo_outputs"] = servos
+
+                elif mtype == "LOG_ENTRY":
+                    with self._log_cond[did]:
+                        self._log_boxes[did].append((
+                            int(msg.id), int(msg.num_logs), int(msg.last_log_num),
+                            int(msg.time_utc), int(msg.size),
+                        ))
+                        self._log_cond[did].notify_all()
+
+                elif mtype == "LOG_DATA":
+                    data_bytes = bytes(msg.data[:int(msg.count)])
+                    with self._log_cond[did]:
+                        self._log_data_boxes[did].append((int(msg.id), int(msg.ofs), data_bytes))
+                        self._log_cond[did].notify_all()
 
                 elif mtype == "BATTERY_STATUS":
                     with drone.lock:
@@ -690,8 +785,17 @@ class SharedDroneHub:
                 elif mtype == "PARAM_VALUE":
                     pid = (msg.param_id if isinstance(msg.param_id, str)
                            else msg.param_id.decode("ascii", "ignore")).strip("\x00 ")
+                    pval = float(msg.param_value)
+                    ptype = int(getattr(msg, "param_type", 9))
+                    pcnt = int(getattr(msg, "param_count", 0))
                     with cst.lock:
-                        cst.params[pid] = float(msg.param_value)
+                        cst.params[pid] = pval
+                    with self._service_lock[did]:
+                        self.service_data[did]["param_types"][pid] = ptype
+                        if pcnt > self.service_data[did]["param_total_count"]:
+                            self.service_data[did]["param_total_count"] = pcnt
+                    with self._param_cond[did]:
+                        self._param_cond[did].notify_all()
 
                 elif mtype == "MISSION_CURRENT":
                     with drone.lock:
@@ -784,7 +888,8 @@ class SharedDroneHub:
                     self._on_drone_pad_wait(did)
 
     def _request_streams(self, conn, did: int, sysid: int, M):
-        for msg_id, hz in ((30, 5), (33, 5), (24, 2), (1, 1), (42, 2), (74, 2), (242, 0.5)):
+        for msg_id, hz in ((30, 5), (33, 5), (24, 2), (1, 1), (42, 2), (74, 2), (242, 0.5),
+                           (27, 2), (65, 2), (36, 2), (173, 2), (241, 2), (193, 2)):
             try:
                 with self.send_locks[did]:
                     conn.mav.command_long_send(
@@ -815,6 +920,217 @@ class SharedDroneHub:
                 continue
             for name in logic.PARAM_NAMES:
                 self._send_param_read(conn, did, did, name)
+
+    # ------------------------------------------------------------------ Stage 3 SERVICE Helpers
+    def request_all_params(self, did: int) -> bool:
+        """Send PARAM_REQUEST_LIST over the single shared connection."""
+        conn = self.conns.get(did)
+        if conn is None:
+            return False
+        try:
+            with self.send_locks[did]:
+                conn.mav.param_request_list_send(did, 1)
+            return True
+        except Exception:
+            return False
+
+    def set_param_verified(self, did: int, name: str, value: float, timeout: float = 2.0):
+        """Write ONE parameter via PARAM_SET, read back PARAM_VALUE, and compare.
+
+        Returns (ok: bool, readback_or_None, message: str).
+        No reply -> 'NO REPLY', NEVER 'OK'.
+        """
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok():
+            return False, None, "NO LINK"
+        with self._service_lock[did]:
+            ptype = self.service_data[did]["param_types"].get(name, 9)
+        cst = self.check_states[did]
+        with cst.lock:
+            cst.params.pop(name, None)
+        try:
+            with self.send_locks[did]:
+                conn.mav.param_set_send(did, 1, name.encode("ascii"), float(value), ptype)
+        except Exception as e:
+            return False, None, f"SEND ERR: {e}"
+
+        deadline = time.monotonic() + timeout
+        got = None
+        with self._param_cond[did]:
+            while time.monotonic() < deadline:
+                with cst.lock:
+                    if name in cst.params:
+                        got = cst.params[name]
+                        break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._param_cond[did].wait(timeout=min(0.15, rem))
+
+        if got is None:
+            # Explicit read-back retry once
+            self._send_param_read(conn, did, did, name)
+            deadline2 = time.monotonic() + 1.0
+            with self._param_cond[did]:
+                while time.monotonic() < deadline2:
+                    with cst.lock:
+                        if name in cst.params:
+                            got = cst.params[name]
+                            break
+                    rem = deadline2 - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._param_cond[did].wait(timeout=min(0.15, rem))
+
+        if got is None:
+            self.logger.log_command("PARAM_SET", did, "NO_REPLY", f"{name}={value}")
+            return False, None, "NO REPLY"
+
+        tol = max(1e-3, abs(float(value)) * 1e-4)
+        if abs(got - float(value)) <= tol:
+            self.logger.log_command("PARAM_SET", did, "OK", f"{name}={got}")
+            return True, got, f"OK ({name}={got:g})"
+        self.logger.log_command("PARAM_SET", did, "MISMATCH", f"{name}: wanted {value}, got {got}")
+        return False, got, f"MISMATCH: wrote {value:g}, read back {got:g}"
+
+    def send_command_long_ack(self, did: int, cmd_id: int, p1=0, p2=0, p3=0, p4=0,
+                              p5=0, p6=0, p7=0, timeout: float = 2.0, target_comp: int = 1):
+        """Send COMMAND_LONG and wait for COMMAND_ACK. Returns (ok, result_int_or_None, msg)."""
+        if did not in self.conns or not self.drones[did].is_link_ok():
+            return False, None, "NO LINK"
+        self.clear_acks(did, cmd_id)
+        if not self.send_command_long(did, cmd_id, p1, p2, p3, p4, p5, p6, p7, target_comp=target_comp):
+            return False, None, "SEND ERR"
+        res = self.wait_ack(did, cmd_id, timeout)
+        if res is None:
+            self.logger.log_command(f"SVC_CMD_{cmd_id}", did, "NO_REPLY", "")
+            return False, None, "NO REPLY"
+        rname = cc.MAV_RESULT_NAMES.get(res, f"CODE_{res}")
+        self.logger.log_command(f"SVC_CMD_{cmd_id}", did, rname, f"p1={p1}")
+        return (res == 0), res, rname
+
+    def request_log_list(self, did: int, timeout: float = 4.0):
+        """Fetch onboard DataFlash log list (LOG_REQUEST_LIST -> LOG_ENTRY)."""
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok():
+            return False, [], "NO LINK"
+        with self._log_cond[did]:
+            self._log_boxes[did].clear()
+        try:
+            with self.send_locks[did]:
+                conn.mav.log_request_list_send(did, 1, 0, 0xFFFF)
+        except Exception as e:
+            return False, [], f"SEND ERR: {e}"
+        entries = {}
+        expected_total = None
+        deadline = time.monotonic() + timeout
+        with self._log_cond[did]:
+            while time.monotonic() < deadline:
+                while self._log_boxes[did]:
+                    lid, num_logs, last_num, t_utc, size = self._log_boxes[did].popleft()
+                    expected_total = num_logs
+                    entries[lid] = {"id": lid, "num_logs": num_logs, "time_utc": t_utc, "size": size}
+                if expected_total is not None and (expected_total == 0 or len(entries) >= expected_total):
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._log_cond[did].wait(timeout=min(0.15, rem))
+        if not entries and expected_total is None:
+            return False, [], "NO REPLY"
+        return True, [entries[k] for k in sorted(entries)], f"{len(entries)} log(s)"
+
+    def download_log_file(self, did: int, log_id: int, size_bytes: int, dest_path: str,
+                          progress_cb=None, timeout: float = 12.0):
+        """Download one DataFlash log via LOG_REQUEST_DATA -> LOG_DATA."""
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok():
+            return False, "NO LINK"
+        with self._log_cond[did]:
+            self._log_data_boxes[did].clear()
+        buf = bytearray()
+        ofs = 0
+        total = max(1, int(size_bytes))
+        while ofs < size_bytes or size_bytes == 0:
+            chunk = min(4096, size_bytes - ofs) if size_bytes > 0 else 90
+            try:
+                with self.send_locks[did]:
+                    conn.mav.log_request_data_send(did, 1, int(log_id), ofs, chunk)
+            except Exception as e:
+                return False, f"SEND ERR: {e}"
+            got_any = False
+            deadline = time.monotonic() + min(3.0, timeout)
+            with self._log_cond[did]:
+                while time.monotonic() < deadline:
+                    while self._log_data_boxes[did]:
+                        lid, d_ofs, data_bytes = self._log_data_boxes[did].popleft()
+                        if lid != int(log_id):
+                            continue
+                        got_any = True
+                        if d_ofs == len(buf):
+                            buf.extend(data_bytes)
+                        elif d_ofs > len(buf):
+                            buf.extend(b"\x00" * (d_ofs - len(buf)) + data_bytes)
+                        else:
+                            end = d_ofs + len(data_bytes)
+                            if end > len(buf):
+                                buf.extend(b"\x00" * (end - len(buf)))
+                            buf[d_ofs:end] = data_bytes
+                        if len(data_bytes) < 90:
+                            # End of log reached
+                            size_bytes = len(buf)
+                    if size_bytes > 0 and len(buf) >= size_bytes:
+                        break
+                    if got_any and len(buf) >= ofs + chunk:
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._log_cond[did].wait(timeout=min(0.1, rem))
+            if not got_any:
+                return False, "NO REPLY"
+            ofs = len(buf)
+            if progress_cb:
+                progress_cb(min(100, int(100 * ofs / total)))
+            if size_bytes > 0 and ofs >= size_bytes:
+                break
+        with open(dest_path, "wb") as fh:
+            fh.write(buf)
+        self.logger.log_command("LOG_DOWNLOAD", did, "OK", f"id={log_id} bytes={len(buf)}")
+        return True, f"Saved {len(buf)} bytes to {dest_path}"
+
+    def service_snapshot(self, did: int) -> dict:
+        d = self.drones[did].snapshot()
+        cst = self.check_states[did].snapshot()
+        conn = self.get_conn_snapshot(did)
+        with self._service_lock[did]:
+            sd = self.service_data[did]
+            snap = {
+                "drone_id": did,
+                "telemetry": d,
+                "check": cst,
+                "conn": conn,
+                "params": cst["params"],
+                "param_total_count": sd["param_total_count"],
+                "sensors_present": sd["sensors_present"],
+                "sensors_enabled": sd["sensors_enabled"],
+                "sensors_health": sd["sensors_health"],
+                "vibration": sd["vibration"],
+                "imu": sd["imu"],
+                "ekf_flags": sd["ekf_flags"],
+                "ekf_vel_var": sd["ekf_vel_var"],
+                "ekf_pos_var": sd["ekf_pos_var"],
+                "ekf_compass_var": sd["ekf_compass_var"],
+                "rangefinder_m": sd["rangefinder_m"],
+                "rangefinder_v": sd["rangefinder_v"],
+                "rc_channels": list(sd["rc_channels"]),
+                "servo_outputs": list(sd["servo_outputs"]),
+                "statustexts": list(sd["statustexts"]),
+                "prearm_messages": list(sd["prearm_messages"]),
+                "last_cal_text": sd["last_cal_text"],
+                "reboot_needed": sd["reboot_needed"],
+            }
+        return snap
 
     # ------------------------------------------------------------------ Commands
     def send_command_long(self, did: int, cmd_id: int, p1=0, p2=0, p3=0, p4=0,

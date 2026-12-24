@@ -50,6 +50,7 @@ from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
 from gcs import logic
 from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
+from gcs.service_page import ServicePage
 
 SETUP_TIMER_S = 5 * 60
 
@@ -58,9 +59,9 @@ class GcsMainWindow(QMainWindow):
     def __init__(self, args, d2_delay_s: float = LAUNCH_DELAY_D2_S, auto_start_hub: bool = True):
         super().__init__()
         self.args = args
-        self.setWindowTitle("NIDAR Ground Station // Plan · Check · Fly · Report")
-        self.resize(1460, 900)
-        self.setMinimumSize(1100, 720)
+        self.setWindowTitle("NIDAR Ground Station // Connect · Plan · Check · Fly · Report · Service")
+        self.resize(1366, 768)
+        self.setMinimumSize(1024, 680)
         self.setStyleSheet("""
             QMainWindow { background-color: #0b101b; }
             QLabel { color: #e2e8f0; font-family: 'DejaVu Sans', 'Ubuntu', sans-serif; }
@@ -184,6 +185,7 @@ class GcsMainWindow(QMainWindow):
             video_ports={1: args.video1, 2: args.video2},
         )
         self.report_page = ReportPage(self.logger, event_cb=self._post_event)
+        self.service_page = ServicePage(self.hub, video_readers=self.fly_page.video_readers)
 
         # Wire PLAN -> Setup Timer + CHECK + FLY (zero file paths to type!)
         self.plan_page.area_loaded.connect(self._on_area_loaded)
@@ -199,6 +201,7 @@ class GcsMainWindow(QMainWindow):
         self.tabs.addTab(self.check_page, "CHECK")
         self.tabs.addTab(self.fly_page, "FLY")
         self.tabs.addTab(self.report_page, "REPORT")
+        self.tabs.addTab(self.service_page, "SERVICE")
         root.addWidget(self.tabs, stretch=1)
 
         self.setCentralWidget(central)
@@ -331,6 +334,7 @@ class GcsMainWindow(QMainWindow):
         usb_conn = self.hub.has_usb_connection()
         self.fly_page.set_check_ready(self.check_page.is_ready() and (not id_err) and (not usb_conn))
         self.fly_page.set_needs_kit_reload(self._needs_kit_reload)
+        self.service_page.set_mission_locked(self._mission_locked)
         self.fly_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
         self.report_page.refresh_ui(s1, s2, surv_rows, kit_events, self.first_takeoff_wall)
 
@@ -355,6 +359,7 @@ class GcsMainWindow(QMainWindow):
         self.ui_timer.stop()
         self.connect_page.timer.stop()
         self.plan_page.live_timer.stop()
+        self.service_page.timer.stop()
         self.launcher.cancel()
         self.check_page.shutdown()
         self.fly_page.stop_video()
