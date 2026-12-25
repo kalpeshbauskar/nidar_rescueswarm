@@ -25,11 +25,12 @@ os.environ.setdefault('MAVLINK20', '1')
 from pymavlink import mavutil
 from nidar_core import (LAND, item, LocalFrame, RTL, SERVO, WAYPOINT, SurvivorTracker,
                         delivery_items, delivery_seconds, inside, edge_dist, order_targets,
-                        pad_landing_items, path_inside, pixel_to_ground, plan_checksum, seg_dist)
+                        pad_landing_items, path_inside, pixel_to_ground, plan_checksum, seg_dist,
+                        share_checksum, share_key)
 
 M = mavutil.mavlink
 AUTO = 3                                  # ArduCopter flight mode numbers
-CMD_SHARED_ASSIGN = M.MAV_CMD_USER_1      # 31010: reserved for Stage 2
+CMD_SHARED_ASSIGN = M.MAV_CMD_USER_1      # 31010: drop left-over kits for the other drone (--share-kits)
 CMD_RELEASE_SURV = M.MAV_CMD_USER_2       # 31011: reserved for Stage 2
 CMD_PAD_CLEAR = M.MAV_CMD_USER_3          # 31012: grant normal-mission pad landing
 CMD_SET_PAD_WAIT = M.MAV_CMD_USER_4       # 31013: pre-planned pad wait point (Round 3)
@@ -39,6 +40,8 @@ PAD_WAIT_DIST_M = 28.0                    # >= 25 m from pads while waiting to l
 # Both drones hold 120 s (> D2's ~58 s full landing time from wait point incl. wind margin)
 # D2's timeout hits RTL -> its OWN ABORT rally point (never lands on pad without PAD_CLEAR)
 PAD_WAIT_DEFAULT_S = {1: 120, 2: 120}
+SHARE_SAME_M = 5.0                        # nobody this close to a served person gets a second kit
+SHARE_HOLD_MAX_S = 100.0                  # start helping only while the 120 s hold still has time
 _B36 = '0123456789abcdefghijklmnopqrstuvwxyz'
 
 
@@ -92,6 +95,21 @@ class Onboard:
         self.wait_started_at = None
         self.wait_extended_count = 0
         self.assigned_wait_ll = None              # Round 3: pre-planned wait point from GCS
+        self._reset_share()
+
+    def _reset_share(self):
+        self.base_used = 0            # kits dropped before the delivery list that is flown now
+        self.whole = None             # the mission on the Pixhawk, to add shared people behind it
+        self.wait_ll = None
+        self.last_sure = {}
+        self.share_parts = None       # assignment that is still arriving
+        self.share_results = {}       # assignment number -> answer to its "go"; a repeat gets the same answer
+        self.share_job = None         # checked people, started by step()
+        self.share_busy = False
+        self.share_note = None        # repeated: what became of the assignment
+        self.share_served = []        # repeated: 'SK 4 D2-S6 r7k-1'
+        self.last_sure_tx = self.last_share_tx = 0
+        self.sure_tx_idx = self.share_tx_idx = 0
 
     # ---------------------------------------------------------- messages
     def say(self, text, sev=M.MAV_SEVERITY_INFO):
@@ -130,7 +148,10 @@ class Onboard:
         cmd = int(msg.command)
         src_sys = msg.get_srcSystem()
         src_comp = msg.get_srcComponent()
-        if cmd == CMD_PAD_CLEAR:
+        if cmd in (CMD_PAD_CLEAR, CMD_EXTEND_PAD_WAIT) and getattr(self, 'share_busy', False):
+            # A shared delivery is being written to the Pixhawk: no jump in between
+            self._reply_gcs_ack(cmd, M.MAV_RESULT_TEMPORARILY_REJECTED, src_sys, src_comp)
+        elif cmd == CMD_PAD_CLEAR:
             if self.pad_land_seq is not None and self.state == 'PAD_WAIT' and self.mode == AUTO:
                 self.pad_cleared = True
                 ok = self.jump(self.pad_land_seq)
@@ -172,9 +193,120 @@ class Onboard:
                     self.say(f'pad wait extended #{self.wait_extended_count}')
             else:
                 self._reply_gcs_ack(cmd, M.MAV_RESULT_DENIED, src_sys, src_comp)
+        elif cmd == CMD_SHARED_ASSIGN and self.a.share_kits:
+            tag, result = self._shared_assign(msg)
+            with self.lock:
+                self.m.mav.command_ack_send(cmd, result, 0, tag, src_sys, src_comp)
         elif cmd in (CMD_SHARED_ASSIGN, CMD_RELEASE_SURV):
-            # Stage 1: protocol proven; full sharing logic enabled in Stage 2
             self._reply_gcs_ack(cmd, M.MAV_RESULT_UNSUPPORTED, src_sys, src_comp)
+
+    # ---------------------------------------------------------- sharing kits
+    def _shared_assign(self, msg):
+        """One part of an assignment. param1: 1..n = a person, 0 = go; param2: n; param3: assignment
+        number; param4: survivor number of the other drone; x, y: position (go: checksum in x);
+        z: session and flight. Returns (tag for the answer, result). Nothing moves in here."""
+        try:
+            part, total, aid, sid = (int(v) for v in (msg.param1, msg.param2, msg.param3, msg.param4))
+            key = int(msg.z)
+        except (ValueError, OverflowError):
+            return 0, M.MAV_RESULT_DENIED
+        tag = aid * 10 + part
+        if not self.sysid_known or key != share_key(self.session_code, self.flight_num) or not 0 <= part <= 9:
+            return tag, M.MAV_RESULT_DENIED
+        if aid in self.share_results:                 # heard before: same answer, no second drop
+            return tag, self.share_results[aid] if part == 0 else M.MAV_RESULT_ACCEPTED
+        if (self.state != 'PAD_WAIT' or self.mode != AUTO or self.seq != self.pad_wait_seq or self.pad_cleared
+                or self.share_busy or self.share_job or self.whole is None or not self.bays_ok
+                or not self.a.allow_delivery or not 1 <= total <= self.a.kits - self.used or part > total):
+            return tag, M.MAV_RESULT_DENIED
+        if part:
+            if self.share_parts is None or self.share_parts['id'] != aid or self.share_parts['n'] != total:
+                self.share_parts = dict(id=aid, n=total, people={})
+            self.share_parts['people'][part] = (sid, msg.x, msg.y)
+            return tag, M.MAV_RESULT_ACCEPTED
+        got = self.share_parts
+        if got is None or got['id'] != aid or got['n'] != total or len(got['people']) != total:
+            return tag, M.MAV_RESULT_TEMPORARILY_REJECTED                      # a part is missing
+        people = [got['people'][i] for i in range(1, total + 1)]
+        if share_checksum(people) != msg.x:
+            return tag, M.MAV_RESULT_TEMPORARILY_REJECTED
+        self.share_parts = None
+        route = self._choose_shared(people)
+        self.share_results[aid] = M.MAV_RESULT_ACCEPTED if route else M.MAV_RESULT_DENIED
+        if route:
+            self.share_job = (aid, route)
+        else:
+            self.share_note = f'SH {aid} NO'
+        return tag, self.share_results[aid]
+
+    def _choose_shared(self, people):
+        """This drone's own check of fence, battery, time and route. Unsafe people are left out one by one.
+        people come most certain first; the least certain one is dropped first."""
+        if self.battery < self.a.min_battery:
+            self.say(f'share: battery {self.battery}% too low')
+            return []
+        if not self.gps or self.home is None or time.time() - (self.wait_started_at or 0) > SHARE_HOLD_MAX_S:
+            self.say('share: hold is nearly over')
+            return []
+        frame, fence, other = self.plan['frame'], self.plan['fence'], 3 - self.m.target_system
+        here, home, wait = (frame.ne(*p) for p in (self.gps[-1][1:3], self.home, self.wait_ll))
+        ok = []
+        for sid, x, y in people:
+            p = frame.ne(x / 1e7, y / 1e7)
+            label = f'D{other}-S{sid}'
+            if not inside(p, fence) or edge_dist(p, fence) < self.a.fence_gap:
+                self.say(f'share skip {label}: too near the fence')
+            elif any(math.dist(p, (t['n'], t['e'])) < SHARE_SAME_M for t in self.targets + ok):
+                self.say(f'share skip {label}: already has a kit')
+            else:
+                ok.append(dict(n=p[0], e=p[1], label=label))
+        while ok:
+            route = order_targets(here, ok)
+            stops = [here] + [(q['n'], q['e']) for q in route] + [wait, home]
+            need = (delivery_seconds(here, wait, route, self.plan['alt'], self.a.drop_alt, self.a.speed)
+                    + math.dist(wait, home) / self.a.speed)
+            if need > self.a.max_minutes * 60 - (time.time() - self.took_off_at):
+                self.say(f"share skip {ok.pop()['label']}: not enough time")
+            elif not all(path_inside(p, q, fence, 1) for p, q in zip(stops, stops[1:])):
+                self.say(f"share skip {ok.pop()['label']}: route crosses fence")
+            else:
+                return route
+        return []
+
+    def _start_helping(self):
+        """Adds the shared people BEHIND the mission that is flown now, so a failure at any point
+        leaves the drone in its normal hold with its normal way to land."""
+        (aid, route), self.share_job = self.share_job, None
+        self.share_note = f'SH {aid} FAIL'
+        if self.state != 'PAD_WAIT' or self.mode != AUTO:
+            return
+        self.share_busy = True
+        try:
+            is_d2 = (self.m.target_system == 2)
+            tail = pad_landing_items(self.plan['frame'], self.wait_ll, self.home, self.plan['alt'],
+                                     PAD_WAIT_DEFAULT_S.get(self.m.target_system, 120), use_rtl_on_timeout=is_d2)
+            items = delivery_items(self.plan['frame'], route, self.plan['alt'], self.a.drop_alt, self.a.speed,
+                                   self.a.first_servo, self.a.open, start_bay=self.used, landing_tail=tail)
+            first, whole = len(self.whole), self.whole + items
+            good = self.upload(whole) and self.stored(whole)
+            if self.mode != AUTO:                    # ABORT, the pilot or a failsafe acted first
+                return
+            if not (good and self.seq == self.pad_wait_seq and (self.jump(first) or self.seq >= first)):
+                if self.mode == AUTO:
+                    self.say('shared plan not used', M.MAV_SEVERITY_WARNING)
+                    self.upload(self.whole)
+                return
+            self.whole, self.items, self.first, self.base_used = whole, items, first, self.used
+            self.targets = self.targets[:self.used] + route
+            self.pad_wait_seq = first + len(items) - len(tail)
+            self.pad_land_seq = self.pad_wait_seq + (2 if is_d2 else 1)
+            self.pad_cleared = False
+            self.state = 'DELIVER'
+            self.share_note = f'SH {aid} OK {len(route)}'
+            self.say(f'helping with {len(route)} kits')
+            self.last_share_tx = 0
+        finally:
+            self.share_busy = False
 
     def handle(self, msg):
         k, now = msg.get_type(), time.time()
@@ -568,6 +700,7 @@ class Onboard:
         self.pad_land_seq = tail_start + (2 if is_d2 else 1)
         self.pad_cleared = False
         whole += self.items
+        self.whole, self.wait_ll, self.base_used = whole, wait_ll, 0
         self.dirty = True
         good = self.upload(whole) and self.stored(whole)
         if self.mode != AUTO:                   # the pilot or a failsafe acted first
@@ -605,6 +738,7 @@ class Onboard:
                 rows = self.tracker.confirmed()
             assigned = {t.get('id') for t in self.targets}
             delivered = {t.get('id') for t in self.targets[:self.used]}
+            self.last_sure = {r['id']: r.get('sure', 0.0) for r in rows}
             snap = []
             for r in rows:
                 sid = r['id']
@@ -647,6 +781,20 @@ class Onboard:
             sid, lat, lon, st = snap[idx]
             # Keep <= 50 chars including 'NIDAR ' prefix (e.g. r7k-12)
             self._send_nidar_raw(f'SR {sid} r{self.session_code}-{self.flight_num} {lat:.6f} {lon:.6f} {st}')
+        if self.a.share_kits and self.flight_num > 0:
+            self._repeat_share_messages(now, snap)
+
+    def _repeat_share_messages(self, now, snap):
+        if snap and self.state != 'SEARCH' and now - self.last_sure_tx >= 1.0:
+            self.last_sure_tx = now
+            sid = snap[self.sure_tx_idx % len(snap)][0]
+            self.sure_tx_idx += 1
+            self._send_nidar_raw(f'SC {sid} r{self.session_code}-{self.flight_num} {self.last_sure.get(sid, 0):.2f}')
+        notes = ([self.share_note] if self.share_note else []) + self.share_served
+        if notes and now - self.last_share_tx >= 1.5:
+            self.last_share_tx = now
+            self._send_nidar_raw(notes[self.share_tx_idx % len(notes)])
+            self.share_tx_idx += 1
 
     def step(self):
         self.pump(0.05)
@@ -693,17 +841,22 @@ class Onboard:
             self.pad_cleared = False
             self.wait_started_at = None
             self.wait_extended_count = 0
+            self._reset_share()
             if self.plan is not None:
                 self.tracker = SurvivorTracker(self.a.merge, self.a.min_hits)
             self.state = 'SEARCH'
             self.say(f'search started r{self.session_code}-{self.flight_num}')
         if self.state == 'DELIVER':
-            done = sum(1 for i in self.items[:max(0, self.seq - self.first)] if i['cmd'] == SERVO)
+            done = self.base_used + sum(1 for i in self.items[:max(0, self.seq - self.first)] if i['cmd'] == SERVO)
             if done > self.used:
                 self.used = done
                 self.say(f'KIT {done} of {len(self.targets)} dropped')
-                sid = self.targets[done - 1].get('id', done) if done - 1 < len(self.targets) else done
-                self.say(f'KIT {done} S{sid}')
+                target = self.targets[done - 1] if done - 1 < len(self.targets) else {}
+                if 'label' in target:                 # a person of the other drone
+                    self.share_served.append(f"SK {done} {target['label']} r{self.session_code}-{self.flight_num}")
+                    self.say(self.share_served[-1])
+                else:
+                    self.say(f"KIT {done} S{target.get('id', done)}")
         if self.state == 'DELIVER' and self.mode == AUTO and self.used >= len(self.targets) \
                 and self.pad_wait_seq is not None and self.seq >= self.pad_wait_seq:
             if self.pad_cleared and self.pad_land_seq is not None:
@@ -718,6 +871,8 @@ class Onboard:
             if self.seq >= self.pad_land_seq:
                 self.state = 'LANDING'
                 self.say('pad wait ended, landing')
+        if self.share_job is not None:
+            self._start_helping()
         if self.state in ('SEARCH', 'DELIVER', 'PAD_WAIT', 'LANDING') and self.mode != AUTO:
             self.state = 'STOPPED'
             self.say('flight mode changed, standing down')
@@ -761,6 +916,8 @@ def options():
     ap.add_argument('--min-half-lane', type=float, default=5)
     ap.add_argument('--allow-delivery', action='store_true')
     ap.add_argument('--kits', type=int, default=5)
+    ap.add_argument('--share-kits', action='store_true',
+                    help='may drop left-over kits for the other drone when the ground station asks')
     ap.add_argument('--first-servo', type=int, default=9,
                     help='output of bay 1; 9 is AUX 1 on the Pixhawk 6C')
     ap.add_argument('--closed', type=int, default=1000, help='servo pulse, door closed')

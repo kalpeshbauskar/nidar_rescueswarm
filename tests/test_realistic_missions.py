@@ -14,6 +14,7 @@ Groups:
   -   500 lost link at random moment
   - 5,000 ABORT only in first 120 s after first take-off
   - 5,000 ABORT only from first drone's last kit until last landing
+  - 3 x 1,500 with KIT SHARING (--share-kits): normal, ABORT and lost link at a random moment while helping
 """
 import math
 import os
@@ -24,7 +25,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 sys.path.insert(0, os.path.join(REPO_ROOT, "nidar_ardupilot"))
 
-from gcs import logic
+from gcs import kit_share, logic
 import nidar_core as nc
 
 LAT0, LON0 = -35.3625433, 149.1652370
@@ -386,6 +387,125 @@ def run_group(label, pool, count, mode, seed, d2_loit_s=5.0):
     return cb
 
 
+def run_shared(field, rng, mode):
+    """One mission with kit sharing: 6-9 people on one side, 0-4 on the other. The people that may be served come
+    from gcs.kit_share itself. mode: normal, abort or link_loss at a random moment after "go"."""
+    helper = rng.choice([1, 2])
+    wps = {1: field["d1_wps"], 2: field["d2_wps"]}
+
+    def spot(d):
+        a, b = rng.choice(list(zip(wps[d], wps[d][1:])))
+        u = rng.random()
+        return (a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]))
+
+    finder, own = 3 - helper, rng.randint(0, 4)
+    home, wait = field[f"h{helper}"], field[f"w{helper}"]
+    extras = []
+    for p in [spot(finder) for _ in range(rng.randint(1, 4))][:5 - own]:
+        if kit_share.way_ok(wait, home, extras + [p], rally=field["r2"], d1_helps=helper == 1,
+                            waiting=field["w2"] if helper == 1 else None):
+            extras.append(p)
+    if not extras:
+        return None
+    drops = {helper: [spot(helper) for _ in range(own)], finder: [spot(finder) for _ in range(5)]}
+    pe = {d: (rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-1.5, 1.5)) for d in (1, 2)}
+    alt = {1: 25.0, 2: 32.0}
+    st = {d: {"n": field[f"h{d}"][0], "e": field[f"h{d}"][1], "z": 0.0, "mode": "AUTO", "leg_i": 0,
+              "legs": _build_drone_legs(0.0 if d == 1 else 45.0, field[f"h{d}"], wps[d], drops[d], field[f"w{d}"], alt[d], 120.0),
+              "wait_rem": 0.0 if d == 1 else 45.0, "done": False, "phase": "ground",
+              "rtl_dest": field["h1"] if d == 1 else field["r2"], "rtl_target_alt": 15.0 if d == 1 else 20.0,
+              "loit_rem": 35.0 if d == 1 else 5.0} for d in (1, 2)}
+    go = back = event_at = None
+    event_after = rng.uniform(0.0, 330.0)
+    lost = {1: False, 2: False}
+    hit_b = False
+    both_low = kits = 0
+    for i in range(int(2600 / DT)):
+        t = i * DT
+        a, b = st[1], st[2]
+        h = st[helper]
+        ready = {d: st[d]["phase"] == "pad_wait" and st[d]["mode"] == "AUTO" for d in (1, 2)}
+        link = not (lost[1] or lost[2])
+        if go is None and link and ready[helper] and (ready[2] if helper == 1 else a["done"]):
+            go, event_at = t, t + event_after
+            legs = []
+            for q in nc.order_targets((h["n"], h["e"]), [dict(n=p[0], e=p[1]) for p in extras]):
+                dp = (q["n"], q["e"])
+                legs += [("move", dp, alt[helper], 0.0, "to_drop"), ("desc", dp, 8.0, 5.0, "shared_drop"),
+                         ("climb", dp, alt[helper], 0.0, "climb_after_drop")]
+            legs += [("move", wait, alt[helper], 0.0, "to_wait"), ("hold", wait, alt[helper], 120.0, "pad_wait")]
+            h["legs"][h["leg_i"] + 1:h["leg_i"] + 1] = legs
+            h["leg_i"] += 1
+            h["wait_rem"], h["phase"] = h["legs"][h["leg_i"]][3], "to_drop"
+        elif go is not None and back is None and h["phase"] == "pad_wait":
+            back = t
+        if event_at is not None and t >= event_at:
+            event_at = None
+            if mode == "abort":
+                for d in (1, 2):
+                    if not st[d]["done"]:
+                        st[d]["mode"], st[d]["phase"] = "RTL", "rtl_climb"
+                        st[d]["rtl_target_alt"] = max(st[d]["z"], 15.0 if d == 1 else 20.0)
+            elif mode == "link_loss":
+                which = rng.choice([(1,), (2,), (1, 2)])
+                for d in which:
+                    lost[d] = True
+        for d in (1, 2):                                       # the GCS extends every hold in time
+            if st[d]["phase"] == "pad_wait" and not lost[d] and st[d]["wait_rem"] < 40.0 and t < 26 * 60:
+                st[d]["wait_rem"] = 120.0
+        clear1 = lambda: link and go_done(1) and (b["done"] or ready[2])
+        clear2 = lambda: link and a["done"] and go_done(2)
+
+        def go_done(d):
+            """Nobody lands before the sharing is over, except Drone 1 when Drone 2 will help."""
+            return back is not None or (helper == 2 and d == 1)
+        _advance(a, DT, 1.0, clear1, is_d2=False)
+        _advance(b, DT, 1.0, clear2, is_d2=True, timeout_to_rally=True, rally_pt=field["r2"], d2_loit_s=5.0)
+        low = [not st[d]["done"] and 0.5 < st[d]["z"] < alt[d] - 1.0 and st[d]["phase"] not in ("takeoff", "search", "ground")
+               for d in (1, 2)]
+        if all(low) and (go is not None or a["phase"] == "landing"):
+            both_low += 1
+        if all(st[d]["z"] > 0.5 and not st[d]["done"] for d in (1, 2)):
+            dh = math.hypot(a["n"] + pe[1][0] - b["n"] - pe[2][0], a["e"] + pe[1][1] - b["e"] - pe[2][1])
+            if dh < 5.0 and abs(a["z"] + pe[1][2] - b["z"] - pe[2][2]) < 2.5:
+                hit_b = True
+        if a["done"] and b["done"]:
+            break
+    return dict(helper=helper, extras=len(extras), go=go is not None, hit_b=hit_b, both_low=both_low,
+                landed=a["done"] and b["done"], t=t)
+
+
+def _shared_chunk(job):
+    pool, mode, seed, count = job
+    rng = random.Random(seed)
+    out = []
+    while len(out) < count:
+        r = run_shared(rng.choice(pool), rng, mode)
+        if r is not None:
+            out.append(r)
+    return out
+
+
+def run_shared_groups(pool, per_mode=1500, chunk=125):
+    from concurrent.futures import ProcessPoolExecutor
+    bad = 0
+    jobs = [(pool, mode, 3000 + 1000 * m + k, chunk) for m, mode in enumerate(("normal", "abort", "link_loss"))
+            for k in range(per_mode // chunk)]
+    with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        done = list(ex.map(_shared_chunk, jobs))
+    for mode in ("normal", "abort", "link_loss"):
+        rows = [r for j, rs in zip(jobs, done) if j[1] == mode for r in rs]
+        hits, low = sum(r["hit_b"] for r in rows), sum(r["both_low"] > 0 for r in rows)
+        stuck, no_go = sum(not r["landed"] for r in rows), sum(not r["go"] for r in rows)
+        # Rule 2 (one drone low at a time) can hold only while there is a link and no ABORT
+        fail = hits + stuck + (low + no_go if mode == "normal" else 0)
+        bad += fail
+        print(f"\n=== KIT SHARING, {mode} ({len(rows)} missions, Drone 1 helps in {sum(r['helper'] == 1 for r in rows)}) ===\n"
+              f"  (b) <5mH & <2.5mV = {hits} | both low after the first landing or shared kit = {low} | never landed = {stuck}"
+              f" | not shared = {no_go} | longest {max(r['t'] for r in rows) / 60:.1f} min -> {'PASS' if not fail else 'FAIL'}", flush=True)
+    return bad
+
+
 def main():
     pool = build_mission_pool(num_fields=12, seed=101, d2_alt=32.0)
     print(f"Built {len(pool)} real-planner fields (D1=25m/RTL 15m/loit 35s, D2=32m/RTL 20m, "
@@ -394,6 +514,7 @@ def main():
     run_group("CHECK D2 loit=5s vs 60s (5s)", pool, 2000, "abort_all", 2026, d2_loit_s=5.0)
     run_group("CHECK D2 loit=5s vs 60s (60s)", pool, 2000, "abort_all", 2026, d2_loit_s=60.0)
 
+    shared_bad = run_shared_groups(pool)
     total_b = 0
     total_b += run_group("GROUP 1: ABORT ANY MOMENT", pool, 2000, "abort_all", 2026, d2_loit_s=5.0)
     total_b += run_group("GROUP 2: NORMAL (NO ABORT)", pool, 2000, "normal", 2027, d2_loit_s=5.0)
@@ -401,7 +522,8 @@ def main():
     total_b += run_group("GROUP 4: ABORT FIRST 120s", pool, 5000, "abort_first120", 2029, d2_loit_s=5.0)
     total_b += run_group("GROUP 5: ABORT LAST KIT->LANDING", pool, 5000, "abort_endgame", 2030, d2_loit_s=5.0)
     print("\nOVERALL (b) VIOLATIONS ACROSS ALL 14,500 MISSIONS:", total_b, "->", "PASS" if total_b == 0 else "FAIL")
-    sys.exit(0 if total_b == 0 else 1)
+    print("KIT SHARING VIOLATIONS ACROSS 4,500 MISSIONS:", shared_bad, "->", "PASS" if shared_bad == 0 else "FAIL")
+    sys.exit(0 if total_b == 0 and shared_bad == 0 else 1)
 
 
 if __name__ == "__main__":

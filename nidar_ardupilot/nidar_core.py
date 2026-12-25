@@ -140,6 +140,19 @@ def plan_checksum(wps_ll, alt_m):
     return f"{zlib.crc32(payload.encode('ascii')) & 0xFFFFFFFF:08x}"
 
 
+def share_key(session_code, flight_num):
+    """Session and flight as one whole number that a MAVLink float carries exactly."""
+    try:
+        return int(session_code or '0', 36) % 1296 * 1000 + int(flight_num) % 1000
+    except ValueError:
+        return -1
+
+
+def share_checksum(people):
+    """One number over ALL shared people [(survivor id, lat * 1e7, lon * 1e7), ...] in the order sent."""
+    return zlib.crc32(';'.join('%d,%d,%d' % tuple(p) for p in people).encode()) & 0x7FFFFFFF
+
+
 def item(cmd, lat=0, lon=0, alt=0, p1=0, p2=0, p3=0, p4=0):
     frame = FRAME_REL if cmd in (WAYPOINT, TAKEOFF, LAND) else FRAME_MISSION
     return dict(cmd=cmd, frame=frame, p=[p1, p2, p3, p4], lat=lat, lon=lon, alt=alt)

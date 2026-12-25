@@ -9,6 +9,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITES = [
     ("nidar_ardupilot/test_core.py", [sys.executable, os.path.join(REPO_ROOT, "nidar_ardupilot/test_core.py")]),
     ("tests/test_survivor_count.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_survivor_count.py")]),
+    ("tests/test_kit_share.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_kit_share.py")]),
     ("tests/test_stage1_unit.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_stage1_unit.py")]),
     ("tests/test_stage1_app.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_stage1_app.py")]),
     ("tests/test_round4.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_round4.py")]),

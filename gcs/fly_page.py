@@ -546,7 +546,7 @@ class FlyPage(QWidget):
                 col = QColor(cc.SURV_COLORS.get(r["status"], theme.TEXT))
                 vals = [
                     r["label"],
-                    r["drone"],
+                    cc.served_text(r),
                     r["status"],
                     f"{r['lat']:.5f}, {r['lon']:.5f}",
                     ", ".join(r["dup_with"]) if r["dup_with"] else "",

@@ -104,7 +104,7 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
     lines += ["", f"--- SURVIVORS: {cc.people_text(surv_rows)} ---"]
     for r in surv_rows:
         dup = f"  [DUP? {', '.join(r['dup_with'])}]" if r["dup_with"] else ""
-        lines.append(f"  {r['label']:6s}  {r['lat']:.6f}, {r['lon']:.6f}  {r['drone']}  {r['status']}{dup}")
+        lines.append(f"  {r['label']:6s}  {r['lat']:.6f}, {r['lon']:.6f}  {cc.served_text(r)}  {r['status']}{dup}")
     lines += ["", f"--- KITS DELIVERED ({len(all_kits)}) ---"]
     for k in all_kits:
         ktag = f"D{k['drone_id']} kit #{k['kit_num']}" if k.get("kit_num") is not None else f"D{k['drone_id']} kit"
@@ -291,7 +291,7 @@ class ReportPage(QWidget):
             col = QColor(cc.SURV_COLORS.get(r["status"], theme.TEXT))
             vals = [
                 r["label"],
-                r["drone"],
+                cc.served_text(r),
                 r["status"],
                 f"{r['lat']:.6f}, {r['lon']:.6f}",
                 ", ".join(r["dup_with"]) if r["dup_with"] else "",

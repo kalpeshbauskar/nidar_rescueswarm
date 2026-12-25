@@ -49,6 +49,7 @@ from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
 from gcs import flight_logic as fl
 from gcs import motor_test as mt
 from gcs.fly_page import FlyPage
+from gcs.kit_share import KitShare
 from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
 from gcs.plan_page import PlanPage
 from gcs.report_page import ReportPage
@@ -100,6 +101,8 @@ class GcsMainWindow(QMainWindow):
             event_cb=self._post_event,
             on_first_takeoff=self._on_first_takeoff,
         )
+        if getattr(args, "share_kits", False):
+            self.hub.kit_share = KitShare(self.hub)
         self.launcher = MissionLauncher(
             self.hub, simulator_flag=bool(args.simulator), d2_delay_s=d2_delay_s
         )
@@ -109,6 +112,8 @@ class GcsMainWindow(QMainWindow):
 
         self._build_ui(args, ports)
 
+        if self.hub.kit_share is not None:
+            self._post_event("SHARE", "Kit sharing is ON (works only with two simulators)")
         if auto_start_hub:
             self.hub.start()
             self.fly_page.start_video()
@@ -326,6 +331,9 @@ class GcsMainWindow(QMainWindow):
             self.hub.pads = {1: self.plan_page.home1, 2: self.plan_page.home2}
         if self.plan_page.wait_points:
             self.hub.pad_wait_points = dict(self.plan_page.wait_points)
+        if self.hub.kit_share is not None:
+            self.hub.kit_share.nfz = [list(z) for z in self.plan_page.nfz_list]
+            self.hub.kit_share.alts = {1: float(settings.alt1), 2: float(settings.alt2)}
 
     def _save_timer(self):
         fl.save_mission_timer_state({
@@ -716,6 +724,8 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="NIDAR Ground Station — Plan, Check, Fly, Report")
     ap.add_argument("--simulator", action="store_true",
                     help="Enable START MISSION (ONLY allowed when both ports are 127.0.0.1)")
+    ap.add_argument("--share-kits", action="store_true",
+                    help="a drone with left-over kits serves people of the other drone (simulators only)")
     ap.add_argument("--drone1", default="udpin:127.0.0.1:14600")
     ap.add_argument("--drone2", default="udpin:127.0.0.1:14610")
     ap.add_argument("--video1", type=int, default=5600, help="UDP H.264 video port for D1 (0 to disable)")

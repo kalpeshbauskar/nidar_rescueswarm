@@ -659,6 +659,25 @@ class SurvivorRegistry:
                 target["updated_utc"] = utc_iso()
             return (dict(target) if target else None), [dict(x) for x in self.items]
 
+    def set_sure(self, drone_id: int, remote_id: int, sure: float):
+        with self.lock:
+            for it in self.items:
+                if it["drone_id"] == drone_id and it["remote_id"] == remote_id:
+                    it["sure"] = sure
+
+    def mark_shared_kit(self, helper: int, kit_num: int, finder: int, remote_id: int):
+        """Drone `helper` dropped a kit for a person that drone `finder` found. Repeats change nothing."""
+        with self.lock:
+            label = f"D{finder}-S{remote_id}"
+            new = not any(ev.get("shared") and ev["drone_id"] == helper and ev["label"] == label for ev in self.kit_events)
+            if new:
+                self.kit_events.append({"ts_utc": utc_iso(), "drone_id": helper, "kit_num": kit_num,
+                                        "remote_id": remote_id, "label": label, "shared": True})
+            for it in self.items:
+                if it["drone_id"] == finder and it["remote_id"] == remote_id and it["status"] != "DELIVERED":
+                    it.update(status="DELIVERED", kit_num=kit_num, served_by=helper, updated_utc=utc_iso())
+            return new, [dict(x) for x in self.items]
+
     def snapshot(self):
         with self.lock:
             return [dict(x) for x in self.items]
@@ -682,6 +701,11 @@ def count_people(rows, radius_m: float = DUP_RADIUS_M) -> int:
             ua.add(i)
             ub.add(j)
     return len(rows) - len(ua)
+
+
+def served_text(row) -> str:
+    """'D2', or 'D2, kit from D1' when the other drone served the person."""
+    return f"{row['drone']}, kit from D{row['served_by']}" if row.get("served_by") else row["drone"]
 
 
 def people_text(rows) -> str:
@@ -880,6 +904,9 @@ _RE_STATUS = re.compile(
 _RE_SR = re.compile(
     r"^SR\s+(\d+)(?:\s+(?:r([0-9a-zA-Z]+)-(\d+)|f=?(\d+)))?\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(FOUND|ASSIGNED|DELIVERED)$"
 )
+_RE_SC = re.compile(r"^SC\s+(\d+)\s+r([0-9a-zA-Z]+)-(\d+)\s+(\d(?:\.\d+)?)$")     # certainty of a person, 0 to 1
+_RE_SK = re.compile(r"^SK\s+(\d+)\s+D([12])-S(\d+)\s+r([0-9a-zA-Z]+)-(\d+)$")                               # kit for a person of the other drone
+RE_SHARE_NOTE = re.compile(r"^SH\s+(\d+)\s+(OK|FAIL|NO)(?:\s+(\d+))?$")
 _RE_SEARCH_STARTED = re.compile(r"^search started(?:\s+(?:r([0-9a-zA-Z]+)-(\d+)|f=?(\d+)))?$")
 _RE_SURVIVOR = re.compile(r"^SURVIVOR\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$")
 _RE_KIT_DROP = re.compile(r"^KIT\s+(\d+)\s+of\s+(\d+)\s+dropped$")
@@ -1015,6 +1042,30 @@ def handle_nidar_statustext(drone: DroneTelemetry, survivors: SurvivorRegistry,
         logger.log_message(f"D{drone.drone_id}_NIDAR", body, drone_id=drone.drone_id,
                            severity=severity, raw_type="NIDAR_KIT_SID")
         event_cb(f"D{drone.drone_id} KIT", f"Kit #{kit_num} DELIVERED to D{drone.drone_id}-S{sid}")
+        return
+
+    # Kit sharing: repeated, so only the first one of each is news
+    m_sc = _RE_SC.match(body)
+    if m_sc:
+        with drone.lock:
+            if not _accept_session_flight_locked(drone, m_sc.group(2), int(m_sc.group(3))):
+                return
+        survivors.set_sure(drone.drone_id, int(m_sc.group(1)), float(m_sc.group(4)))
+        return
+    m_sk = _RE_SK.match(body)
+    if m_sk:
+        kit_num, finder, sid = (int(v) for v in m_sk.groups()[:3])
+        with drone.lock:
+            if not _accept_session_flight_locked(drone, m_sk.group(4), int(m_sk.group(5))):
+                return
+        new, all_rows = survivors.mark_shared_kit(drone.drone_id, kit_num, finder, sid)
+        if new:
+            logger.save_survivors(all_rows)
+            logger.log_message(f"D{drone.drone_id}_NIDAR", body, drone_id=drone.drone_id,
+                               severity=severity, raw_type="NIDAR_KIT_SID")
+            event_cb(f"D{drone.drone_id} KIT", f"Shared kit #{kit_num} DELIVERED to D{finder}-S{sid}")
+        return
+    if RE_SHARE_NOTE.match(body):
         return
 
     # Existing NIDAR event messages (keep all)
@@ -1944,14 +1995,14 @@ def reconcile_kits(drone_id: int, snap: dict, surv_rows: list, kit_events: list)
     """
     delivered_rows = [
         r for r in surv_rows
-        if r.get("drone_id") == drone_id and r.get("status") == "DELIVERED"
+        if r.get("drone_id") == drone_id and r.get("status") == "DELIVERED" and not r.get("served_by")
     ]
     delivered_rows.sort(key=lambda r: (r.get("remote_id") is None, r.get("remote_id") or 0, r.get("uid") or 0))
 
     live_by_rid = {}
     extra_live = []
     for ev in kit_events:
-        if ev.get("drone_id") != drone_id:
+        if ev.get("drone_id") != drone_id or ev.get("shared"):
             continue
         rid = ev.get("remote_id")
         if rid is not None:
@@ -2004,6 +2055,17 @@ def reconcile_kits(drone_id: int, snap: dict, surv_rows: list, kit_events: list)
             "ts_utc": ev.get("ts_utc"),
             "time_text": ev.get("ts_utc") or "time not received",
         })
+
+    for ev in kit_events:                 # kits for people that the other drone found
+        if ev.get("shared") and ev.get("drone_id") == drone_id:
+            entries.append({
+                "drone_id": drone_id,
+                "label": ev["label"],
+                "remote_id": ev["remote_id"],
+                "kit_num": ev.get("kit_num"),
+                "ts_utc": ev.get("ts_utc"),
+                "time_text": ev.get("ts_utc") or "time not received",
+            })
 
     status_k = snap.get("kits_dropped")
     if status_k is None and not entries:

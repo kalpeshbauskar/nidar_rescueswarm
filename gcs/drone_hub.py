@@ -82,6 +82,8 @@ def is_local_127_endpoint(port: str) -> bool:
 
 class SharedDroneHub:
     """Owns ONE pymavlink connection per drone and fans data out to all 4 pages."""
+    CMD_SHARE, CMD_EXTEND = CMD_SHARED_ASSIGN, CMD_EXTEND_PAD_WAIT
+    kit_share = None                 # KitShare, only with --share-kits
 
     def __init__(self, ports: dict, logger: cc.SessionLogger, event_cb, on_first_takeoff,
                  bauds: dict = None, auto_connect: bool = True):
@@ -267,6 +269,8 @@ class SharedDroneHub:
             self._pad_timer_pending = False
             self._d2_hold_started = None
             self._d2_last_extend = 0.0
+        if self.kit_share is not None:
+            self.kit_share.reset()
         self.proximity_alert = None
         for did in (1, 2):
             self.search_started[did].clear()
@@ -873,6 +877,8 @@ class SharedDroneHub:
                     rname = cc.MAV_RESULT_NAMES.get(result, f"CODE_{result}")
                     self.logger.log_message(f"D{did}_ACK191", f"cmd={cmd_id} result={rname}",
                                             drone_id=did, raw_type="COMMAND_ACK")
+                    if self.kit_share is not None and cmd_id == CMD_SHARED_ASSIGN:
+                        self.kit_share.note_ack(did, getattr(msg, "result_param2", 0), result)
                     with self._ack_cond[did]:
                         self._ack_boxes[did].append((time.monotonic(), cmd_id, result))
                         self._ack_cond[did].notify_all()
@@ -1332,6 +1338,9 @@ class SharedDroneHub:
         body = txt[6:].strip()
         if body == "search started" or body.startswith("search started "):
             self.search_started[did].set()
+        m_sh = cc.RE_SHARE_NOTE.match(body)
+        if m_sh and self.kit_share is not None:
+            self.kit_share.note_status(did, int(m_sh.group(1)), m_sh.group(2), int(m_sh.group(3) or 0))
         if body.startswith("pad wait") or body == "all kits dropped, waiting for pad":
             self._on_drone_pad_wait(did)
         with cst.lock:
@@ -2167,16 +2176,28 @@ class SharedDroneHub:
         self.logger.log_command("PAD_WAIT_EXTEND", 2, status, f"held {held_s:.0f}s")
         return res == 0
 
+    def share_started(self, did: int):
+        """The helper left its wait point: it asks again for the pad when it is back, with a new hold timer."""
+        with self._pad_lock:
+            self._pad_waiters.discard(did)
+            if did == 2:
+                self._d2_hold_started, self._d2_last_extend = None, 0.0
+
     def _grant_pending_pad(self):
+        try:
+            hold = self.kit_share.tick() if self.kit_share is not None else ()
+        except Exception as e:                       # sharing must never stop a landing
+            self.kit_share.cancel(f"error {e!r}")
+            hold = ()
         with self._pad_lock:
             self._pad_timer_pending = False
             if self.pad_owner is not None or not self._pad_waiters:
                 return
             # Decision 1: D1 ALWAYS goes first; D2 ONLY after D1 is DISARMED.
             chosen = None
-            if 1 in self._pad_waiters and self._d2_safe_for_d1_pad():
+            if 1 in self._pad_waiters and 1 not in hold and self._d2_safe_for_d1_pad():
                 chosen = 1
-            elif 2 in self._pad_waiters and self._d1_safe_for_d2_pad():
+            elif 2 in self._pad_waiters and 2 not in hold and self._d1_safe_for_d2_pad():
                 chosen = 2
             if chosen is None:
                 need_extend_check = (2 in self._pad_waiters)
