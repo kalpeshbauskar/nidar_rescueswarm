@@ -73,13 +73,15 @@ def test_link_gap_and_restart():
         d, log = r.d, r.hub.flight_log
         d.armed, d.landed, d.alt = True, False, 5.0
         assert pump(5, lambda: log.recent() and log.recent()[0]["took_off"])
+        assert pump(5, lambda: r.hub.air_state(1) == "AIR")              # the drone's own "in the air" comes a little later
+        pump(0.6)
         n = len(log.recent())
         d.link_up = False
         pump(3.5)
         d.link_up = True
         assert pump(5, lambda: r.hub.drones[1].is_link_ok())
         assert len(log.recent()) == n, "a radio gap must not make a second flight"
-        assert "NO DATA" in str(log.recent()[0]["warnings"])
+        assert "DATA LOST IN FLIGHT" in str(log.recent()[0]["warnings"])
     finally:
         r.close()                                                        # the GCS closes in the air
     assert flog.FlightLog().recent()[0]["ended"].startswith("GCS CLOSED")

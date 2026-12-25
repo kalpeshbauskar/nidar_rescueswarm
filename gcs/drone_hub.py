@@ -19,6 +19,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import control_centre as cc
+from gcs.air_alarm import STICK_CENTRED_US, AirAlarm
 from gcs.flight_log import FlightLog
 from gcs.gps_choice import GpsChoice
 from gcs import error_help
@@ -211,6 +212,9 @@ class SharedDroneHub:
         self._d2_last_extend = 0.0
         self.pad_wait_points = {1: None, 2: None}
         self.flight_log = FlightLog(is_sim=self.is_proven_sim)
+        self.air_alarm = {1: AirAlarm(), 2: AirAlarm()}
+        self._danger = {1: [], 2: []}                          # alarms that the operator has not confirmed yet
+        self._in_air = {1: False, 2: False}                    # by the last data that arrived
         self._flew = {1: False, 2: False}                      # in the air since the last ARM
         self.before_flight = {1: set(), 2: set()}               # ticks of the CHECK page, see before_flight.py
         self.gps_choice = {1: GpsChoice(), 2: GpsChoice()}      # used by the receiver thread of each drone
@@ -388,6 +392,30 @@ class SharedDroneHub:
             self.event_cb(f"D{did}_LINK", "Disconnected")
             self.logger.log_message(f"D{did}_LINK", "Disconnected by operator", drone_id=did)
 
+    def _air_alarm(self, did: int, text: str, now: float):
+        if text:
+            with self._service_lock[did]:
+                self._danger[did].append(text)
+            self.flight_log.warning(did, text, now)
+            self.event_cb(f"D{did}_ALERT", text)
+
+    def dangers(self, did: int) -> list:
+        """Alarms of the air until the operator confirms them."""
+        with self._service_lock[did]:
+            return list(self._danger[did])
+
+    def confirm_dangers(self, did: int):
+        with self._service_lock[did]:
+            self._danger[did].clear()
+
+    def data_lost(self, did: int):
+        """None, or the last values of a drone that went silent in the air: lat, lon, alt_m, v, age_s."""
+        d = self.drones[did]
+        if not self._flew[did] or not self._in_air[did] or d.is_link_ok():
+            return None
+        last = self.flight_log.last_values(did)
+        return None if last is None else {**last, "age_s": d.link_age()}
+
     def _landed(self, did: int):
         self._flew[did] = False
         self.before_flight[did].clear()
@@ -428,6 +456,7 @@ class SharedDroneHub:
         d, cst = self.drones[did], self.check_states[did]
         self.pilot_tests[did].reset()
         self.flight_log.interrupted(did, "CONNECTION CHANGED OR DRONE REBOOTED WHILE ARMED")
+        self.air_alarm[did].reset()
         if self._flew[did]:
             self._landed(did)                       # a reboot after a crash: nobody saw it disarm
         self.gps_choice[did].reset()
@@ -674,7 +703,8 @@ class SharedDroneHub:
                     self.record.link(did, False, now)
                     self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s). Check drone power, HM30 units and antennas")
                     self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)", drone_id=did)
-                    self.flight_log.warning(did, "NO DATA from the drone", time.monotonic())
+                    self.flight_log.warning(did, "DATA LOST IN FLIGHT" if self.data_lost(did) else "NO DATA from the drone",
+                                            time.monotonic())
                 # Auto-reconnect on serial/TCP if nothing at all arrives for > 8 s
                 if (not port.lower().startswith("udp")) and (now - max(last_rx_any, opened_at)) > 8.0:
                     self.event_cb(f"D{did}_LINK", "Nothing received for 8 s: reopening the port")
@@ -1013,6 +1043,9 @@ class SharedDroneHub:
                     if took_off_now:
                         self.on_first_takeoff(now_wall, did)
                     self.flight_log.position(did, lat, lon, rel_alt)
+                    where = self.air_state(did)
+                    if where != "UNKNOWN":
+                        self._in_air[did] = where == "AIR"
                     self._check_proximity()
                     changed = True
 
@@ -1035,7 +1068,11 @@ class SharedDroneHub:
                     with self._service_lock[did]:
                         sd = self.service_data[did]
                         sd["msg_ts"]["attitude"] = now
-                        sd["yaw_rate_dps"] = math.degrees(float(getattr(msg, "yawspeed", 0.0)))
+                        sd["yaw_rate_dps"] = rate = math.degrees(float(getattr(msg, "yawspeed", 0.0)))
+                        rc4 = sd["rc_channels"][3] if len(sd["rc_channels"]) > 3 else 0
+                    centre = cst.params.get("RC4_TRIM") or 1500.0
+                    centred = not 800 <= rc4 <= 2200 or abs(rc4 - centre) <= STICK_CENTRED_US
+                    self._air_alarm(did, self.air_alarm[did].turning(rate, centred, self.air_state(did) == "AIR", now), now)
                     changed = True
 
                 elif mtype == "SYS_STATUS":
@@ -1053,6 +1090,8 @@ class SharedDroneHub:
                         batt_v_now = drone.battery_v
                         batt_a_now = drone.battery_a
                     self.flight_log.power(did, batt_v_now, batt_a_now)
+                    if batt_a_now is not None:
+                        self._air_alarm(did, self.air_alarm[did].current(batt_a_now, self.air_state(did) == "AIR", now), now)
                     with cst.lock:
                         if msg.battery_remaining >= 0:
                             cst.battery_pct = int(msg.battery_remaining)

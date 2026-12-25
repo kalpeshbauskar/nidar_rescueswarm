@@ -168,6 +168,22 @@ class GcsMainWindow(QMainWindow):
         root.addWidget(self.lbl_abort_state)
 
         # ── Global FAILSAFE BANNER on every page (stays until operator confirms) ──
+        self.danger_frame = QFrame()
+        self.danger_frame.setVisible(False)
+        theme.style(self.danger_frame, "alarm")
+        dl = QHBoxLayout(self.danger_frame)
+        self.lbl_danger = QLabel("")
+        self.lbl_danger.setWordWrap(True)
+        self.lbl_danger.setTextInteractionFlags(Qt.TextSelectableByMouse)      # to copy the position
+        theme.style(self.lbl_danger, tone="text", size="value")
+        self.btn_danger_confirm = QPushButton("CONFIRM")
+        theme.style(self.btn_danger_confirm, "button", "text")
+        self.btn_danger_confirm.clicked.connect(self._on_confirm_danger)
+        dl.addWidget(self.lbl_danger, 1)
+        dl.addWidget(self.btn_danger_confirm)
+        root.addWidget(self.danger_frame)
+        self._lost_seen, self._lost_hidden, self._danger_count = set(), set(), 0
+
         self.failsafe_frame = QFrame()
         self.failsafe_frame.setVisible(False)
         theme.style(self.failsafe_frame, "alarm")
@@ -360,6 +376,33 @@ class GcsMainWindow(QMainWindow):
             + "\n".join(lines)
         )
 
+    def _on_confirm_danger(self):
+        self._lost_hidden |= self._lost_seen
+        for did in (1, 2):
+            self.hub.confirm_dangers(did)
+        self._refresh_danger()
+
+    def _refresh_danger(self):
+        """The large red bar: data lost in the air, uncontrolled spinning, sudden high current."""
+        lines, lost_now, count = [], set(), 0
+        for did in (1, 2):
+            lost = self.hub.data_lost(did)
+            if lost:
+                lost_now.add(did)
+                if did not in self._lost_hidden:
+                    v = f"{lost['v']:.1f} V" if lost.get("v") else "voltage unknown"
+                    lines.append(f"DATA LOST IN FLIGHT: DRONE {did}, {lost['age_s']:.0f} s ago. Last position "
+                                 f"{lost['lat']:.6f}, {lost['lon']:.6f}, height {lost['alt_m']:.1f} m, {v}")
+            texts = self.hub.dangers(did)
+            count += len(texts)
+            lines += [f"DRONE {did}: {t}. PILOT: be ready to take over" for t in dict.fromkeys(t for t in texts[-2:])]
+        if lost_now - self._lost_seen or count > self._danger_count:
+            sfl.play_alarm_sound_async()
+        self._lost_seen, self._danger_count = lost_now, count
+        self._lost_hidden &= lost_now
+        self.lbl_danger.setText("\n".join(lines))
+        self.danger_frame.setVisible(bool(lines))
+
     def _on_confirm_failsafe(self):
         if self._active_failsafe is not None:
             self._ack_failsafe_keys.add(self._active_failsafe["key"])
@@ -432,6 +475,7 @@ class GcsMainWindow(QMainWindow):
         else:
             self.lbl_rtk_hdr.setText("RTK: NO BASE")
             theme.style(self.lbl_rtk_hdr, "badge", "muted")
+        self._refresh_danger()
         # Part B: Global FAILSAFE BANNER check (real mode, stays until confirmed)
         prox = getattr(self.hub, "proximity_alert", None)
         fs_by_drone = {}

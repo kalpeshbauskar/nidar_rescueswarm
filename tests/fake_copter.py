@@ -84,6 +84,7 @@ class FakeCopter:
         self.ignore_mode_change = False  # ACK the mode command but never change mode
         self.on_cmd = None               # hook(cmd, msg) before handling
         self.cmds = []                   # (mono, cmd, p1, p2, p7)
+        self.yaw_dps, self.amps = 0.0, 0.5
         self.param_sets = []             # (name, value) of every PARAM_SET
         self.param_locked = set()        # names that keep their old value
         self.motor = None                # (test order, throttle, end time) while a motor test runs
@@ -180,13 +181,13 @@ class FakeCopter:
         if self._due(74, now):
             self._send(mv.vfr_hud_encode(0, 0, 0, 30, 584 + self.alt, -vz / 100.0))
         if self._due(30, now):
-            self._send(mv.attitude_encode(self._ms(), 0, 0, 0, 0, 0, 0))
+            self._send(mv.attitude_encode(self._ms(), 0, 0, 0, 0, 0, self.yaw_dps / 57.29578))
         if self._due(24, now):
             self._send(mv.gps_raw_int_encode(0, self.fix, la, lo, 584000, self.eph, 100, 0, 0, self.sats))
         if self.sats2 is not None and self._due(124, now):
             self._send(mv.gps2_raw_encode(0, self.fix, la, lo, 584000, 80, 100, 0, 0, self.sats2, 0, 0))
         if self._due(1, now):
-            amps = 0.5 + (self.motor_amps.get(self.motor[0], 0.6) if self.motor else 0.0)
+            amps = self.amps + (self.motor_amps.get(self.motor[0], 0.6) if self.motor else 0.0)
             self._send(mv.sys_status_encode(GOOD_BITS, self.bits_enabled, self.bits_health, 100,
                                             int(self.volts * 1000), int(amps * 100), self.pct, 0, 0, 0, 0, 0, 0))
         if self._due(245, now):

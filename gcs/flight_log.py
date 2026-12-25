@@ -118,6 +118,10 @@ class FlightLog:
         self._close(did, why, time.monotonic())
 
     # ---- for the pages
+    def last_values(self, did: int):
+        with self.lock:
+            return dict(self.now[did]["last"]) if did in self.now else None
+
     def recent(self) -> list:
         """Newest first; a running flight has ended = ''."""
         with self.lock:
@@ -132,6 +136,9 @@ def table_rows(flights: list) -> list:
         m, s = divmod(int(f["seconds"]), 60)
         who = f"D{f['drone']}" + (" SIMULATOR" if f["simulator"] else "")
         end = (f["ended"] or "STILL ARMED") + ("" if f["took_off"] else ", did not take off")
+        p = f["last"]
+        if f["ended"] != "DISARMED" and p.get("lat") is not None:       # where to look for the drone
+            end += f", last seen at {p['lat']:.6f}, {p['lon']:.6f}, height {p['alt_m']:.1f} m, {_num(p.get('v'), 'V')}"
         out.append((who, f["start"], f"{m}:{s:02d}", _num(f["max_alt_m"], "m"), _num(f["min_v"], "V"), _num(f["max_a"], "A"),
                     " > ".join(x["mode"] for x in f["modes"]),
                     "; ".join([end] + [f"{w['t']:.0f} s: {w['text']}" for w in f["warnings"]])))
