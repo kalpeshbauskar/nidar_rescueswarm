@@ -580,15 +580,17 @@ class SurvivorRegistry:
                     if it["drone_id"] == drone_id and it["remote_id"] == remote_id:
                         target = it
                         break
-                if target is None and session_code is None:
-                    # G7: Merge close reports from the SAME drone. Only for old messages without
-                    # a session code: since session codes, the Jetson's IDs are permanent, so a
-                    # new ID is a new person even when standing close to another one.
-                    for it in self.items:
-                        if (it["drone_id"] == drone_id
-                                and geo_dist_m((it["lat"], it["lon"]), (lat, lon)) <= self.dup_radius_m):
-                            target = it
-                            break
+                if target is None:
+                    # The Jetson first says "SURVIVOR lat lon" (no number), then repeats
+                    # "SR <number> ...". The numbered message takes over that row.
+                    # Messages with a session code have permanent numbers, so they may only
+                    # take a row that has no number yet. Old messages may join any close row.
+                    near = [(geo_dist_m((it["lat"], it["lon"]), (lat, lon)), i)
+                            for i, it in enumerate(self.items)
+                            if it["drone_id"] == drone_id
+                            and (it["remote_id"] is None or session_code is None)]
+                    if near and min(near)[0] <= self.dup_radius_m:
+                        target = self.items[min(near)[1]]
             else:
                 # G7: Merge any report within 3 m on the SAME drone (one row, one kit)
                 for it in self.items:

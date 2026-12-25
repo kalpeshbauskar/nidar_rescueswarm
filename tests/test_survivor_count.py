@@ -118,6 +118,41 @@ def test_most_certain_people_get_the_kits():
     assert all(len("NIDAR " + s) <= 50 for s in said), said
 
 
+def _gcs(lines):
+    """Feed radio texts through the GCS's own message handler, like in a flight."""
+    import tempfile
+    reg, lg = cc.SurvivorRegistry(), cc.SessionLogger(tempfile.mkdtemp(), {})
+    drones = {d: cc.DroneTelemetry(d) for d in (1, 2)}
+    for d, text in lines:
+        cc.handle_nidar_statustext(drones[d], reg, lg, lambda *a: None, lambda *a: None, text)
+    lg.close()
+    return reg.snapshot()
+
+
+def test_both_messages_of_one_survivor_make_one_row():
+    """The Jetson first says SURVIVOR (no number), then repeats SR (with number)."""
+    lines = []
+    for i in range(1, 7):
+        for d, lon in ((1, LON), (2, LON + .002)):
+            lat = north(40 * i)
+            lines.append((d, "NIDAR SURVIVOR %.6f %.6f" % (lat, lon)))
+            for k in range(3):                             # position settles by 1.5 m
+                lines.append((d, "NIDAR SR %d rab-1 %.6f %.6f FOUND" % (i, lat + k * .75 / 111320, lon)))
+    rows = _gcs(lines)
+    assert len(rows) == 12, len(rows)
+    assert all(r["remote_id"] is not None for r in rows)
+
+
+def test_two_close_people_with_both_messages_stay_two():
+    a, b = north(0), north(3)
+    first = [(1, "NIDAR SURVIVOR %.6f %.6f" % (x, LON)) for x in (a, b)]
+    sr = [(1, "NIDAR SR %d rab-1 %.6f %.6f FOUND" % (i, x, LON)) for i, x in ((1, a), (2, b))]
+    for order in (first + sr, [first[0], sr[0], first[1], sr[1]], sr + first, first + sr[::-1]):
+        rows = {r["label"]: r for r in _gcs(order * 2)}
+        assert sorted(rows) == ["D1-S1", "D1-S2"], sorted(rows)
+        assert abs(rows["D1-S1"]["lat"] - a) < 2e-6 and abs(rows["D1-S2"]["lat"] - b) < 2e-6
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
