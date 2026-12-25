@@ -19,8 +19,7 @@ import wave
 
 from gcs import service_logic as sl
 
-UNLOCK_EXPIRY_S = 300.0          # 5 minutes
-LINK_GOOD_MIN_S = 60.0           # 60 s continuous radio link required
+LINK_GOOD_MIN_S = 60.0           # shorter than this: warning
 LINK_ALARM_AGE_S = 2.0           # > 2.0 s without data triggers alarm
 MIN_BATTERY_PCT = 80.0           # strictly > 80%
 MIN_SATELLITES = 10
@@ -40,6 +39,19 @@ def check_takeoff_height_warning(alt_m: float) -> str:
         "What could happen: below 3 m risks ground effect/obstacles; above 10 m increases wind drift, "
         "battery drain, and FENCE_ALT_MAX risk."
     )
+
+FENCE_HIT_TEXT = "the drone will hit its own fence and trigger its fence action"
+
+
+def fence_height_warning(alt_m: float, params: dict) -> str:
+    """'' or a warning when alt_m is above, at or less than 2 m below FENCE_ALT_MAX."""
+    f_max = float((params or {}).get("FENCE_ALT_MAX") or 0.0)
+    if f_max <= 0 or float(alt_m) <= f_max - 2.0:
+        return ""
+    if float(alt_m) >= f_max:
+        return f"Height {alt_m:.1f} m, FENCE_ALT_MAX {f_max:.1f} m: {FENCE_HIT_TEXT}"
+    return f"Height {alt_m:.1f} m is less than 2 m below FENCE_ALT_MAX ({f_max:.1f} m): a small climb may trigger the fence action"
+
 
 GOOD_GPS_FIXES = ("3D FIX", "3D DGPS", "DGPS", "RTK FLOAT", "RTK FIXED")
 GCS_SYSID = 254                # must equal SYSID_MYGCS on the drone, or its GCS failsafe watches somebody else
@@ -194,8 +206,6 @@ def is_timestamp_today(ts_str: str, today_str: str = None) -> bool:
 class DroneConfirmationState:
     sticks_ts: str = None
     loiter_ts: str = None
-    unlock_ts: str = None
-    unlock_mono: float = None
     conn_epoch: int = 0
     had_flight_seen: bool = False
     was_armed: bool = False
@@ -203,8 +213,6 @@ class DroneConfirmationState:
     def reset(self):
         self.sticks_ts = None
         self.loiter_ts = None
-        self.unlock_ts = None
-        self.unlock_mono = None
 
 
 def check_and_expire_confirmations(
@@ -214,15 +222,13 @@ def check_and_expire_confirmations(
     armed: bool,
     had_flight: bool,
     param_changed: bool = False,
-    now_mono: float = None,
 ) -> str:
-    """Reset confirmations on reconnect, param change, landing/disarm, or 5-min expiry.
+    """Reset the stick and Loiter confirmations on reconnect or parameter change.
     Returns reason string if reset occurred, else ''."""
-    now_m = time.monotonic() if now_mono is None else now_mono
     reason = ""
     if conn_epoch != state.conn_epoch:
         state.conn_epoch = conn_epoch
-        if state.sticks_ts or state.loiter_ts or state.unlock_ts:
+        if state.sticks_ts or state.loiter_ts:
             reason = "reconnected"
         state.reset()
         state.had_flight_seen = False
@@ -230,29 +236,14 @@ def check_and_expire_confirmations(
         return reason
 
     if param_changed:
-        if state.sticks_ts or state.loiter_ts or state.unlock_ts:
+        if state.sticks_ts or state.loiter_ts:
             reason = "parameter changed"
         state.reset()
         return reason
 
-    # Landing / disarm after flight ends unlock & confirmations
-    if (state.was_armed and not armed and (had_flight or state.had_flight_seen)):
-        state.had_flight_seen = False
-        state.was_armed = False
-        if state.unlock_ts is not None:
-            state.unlock_ts = None
-            state.unlock_mono = None
-            return "landed/disarmed"
-
     state.was_armed = bool(armed)
     if had_flight:
         state.had_flight_seen = True
-
-    if state.unlock_mono is not None and (now_m - state.unlock_mono) > UNLOCK_EXPIRY_S:
-        state.unlock_ts = None
-        state.unlock_mono = None
-        return "5-minute unlock expired"
-
     return ""
 
 
@@ -274,7 +265,13 @@ def resting_battery_problem(battery_v, cells) -> str:
     return ""
 
 
-def evaluate_single_flight_lock(
+def evaluate_single_flight_lock(did: int, **kw) -> tuple:
+    """(unlocked, blockers). Warnings never lock: see evaluate_single_flight()."""
+    blocks, _warns = evaluate_single_flight(did, **kw)
+    return (len(blocks) == 0), blocks
+
+
+def evaluate_single_flight(
     did: int,
     *,
     is_simulator: bool,
@@ -305,43 +302,52 @@ def evaluate_single_flight_lock(
     prearm_ok: bool = None,
     airborne: str = "GROUND",
     backup_params_unread: int = 0,
+    hm30_network: bool = False,
+    serial_unknown: bool = False,
+    hdop: float = 0.0,
 ) -> tuple:
-    """Evaluate all Section B lock rules for ARM & TAKE OFF.
+    """Everything that is checked before ARM, TAKE OFF and START MISSION.
     stale: names of live values that are missing or too old.
     prearm_ok: the drone's own pre-arm result (None = pre-arm checks switched off or not reported).
     airborne: 'GROUND', 'AIR' or 'UNKNOWN'.
-    Returns (unlocked: bool, missing: list[str])."""
-    missing = []
-    now_m = time.monotonic() if now_mono is None else now_mono
+    hm30_network: the port is a fixed address on the HM30 network (logic.is_hm30_network_port).
+    serial_unknown: a serial port with an unknown device on it, so it can be the flight controller itself.
+    Returns (blockers, warnings). Blockers can never be overridden. Warnings never block (EXPERT MODE)."""
+    blocks, warns = [], []
 
     if identity_error:
-        missing.append(f"Identity error: {identity_error}")
+        blocks.append(f"Identity error: {identity_error}")
     if not link_ok:
-        missing.append(f"Drone {did} link not active")
+        blocks.append(f"Drone {did} link not active")
 
     if airborne == "AIR":
-        missing.append(f"Drone {did} is already IN THE AIR (use HOLD, LAND or RETURN HOME)")
+        blocks.append(f"Drone {did} is already IN THE AIR (use HOLD, LAND or RETURN HOME)")
     elif airborne != "GROUND":
-        missing.append("Drone has not confirmed that it is on the ground")
+        blocks.append("Drone has not confirmed that it is on the ground")
     if stale:
-        missing.append(f"OLD or missing live data: {', '.join(stale)}")
+        blocks.append(f"OLD or missing live data: {', '.join(stale)}")
 
     if other_armed:      # also when its link is lost: it may still be flying
         other_id = 2 if did == 1 else 1
-        missing.append(f"Drone {other_id} must be disconnected or disarmed")
+        blocks.append(f"Drone {other_id} must be disconnected or disarmed")
 
     if is_simulator:
         if battery_pct is not None and battery_pct <= MIN_BATTERY_PCT:
-            missing.append(f"Battery {battery_pct:.0f}% (must be > {MIN_BATTERY_PCT:.0f}%)")
+            warns.append(f"Battery {battery_pct:.0f}% (should be > {MIN_BATTERY_PCT:.0f}%)")
         if prearm_ok is False or (prearm_ok is None and prearm_messages):
-            missing.append(f"Pre-arm message: {prearm_messages[-1] if prearm_messages else 'check failing'}")
-        return (len(missing) == 0), missing
+            blocks.append(f"Pre-arm message: {prearm_messages[-1] if prearm_messages else 'check failing'}")
+        return blocks, warns
 
-    # --- REAL DRONE STRICT GATES (Section B) ---
-    if usb_looks_like_fc or medium == "USB" or not hm30_confirmed or medium != "radio":
-        missing.append("Connected by HM30 radio (not flight-controller/bench USB)")
+    # --- REAL DRONE: connection ---
+    over_hm30 = medium == "radio" or (medium == "network" and hm30_network)
+    if usb_looks_like_fc:
+        blocks.append("Laptop is connected directly to the flight controller by USB")
+    elif serial_unknown and not hm30_confirmed:
+        blocks.append("USB device is not known: it may be the flight controller itself")
+    elif not hm30_confirmed or not over_hm30:
+        warns.append("HM30 radio not confirmed for this connection")
     if continuous_link_s < LINK_GOOD_MIN_S:
-        missing.append(f"Radio link stable for {continuous_link_s:.0f}s / {LINK_GOOD_MIN_S:.0f}s")
+        warns.append(f"Radio link stable for only {continuous_link_s:.0f}s / {LINK_GOOD_MIN_S:.0f}s")
 
     # Radio controller
     rc_valid = (
@@ -350,66 +356,63 @@ def evaluate_single_flight_lock(
         and all(800 <= int(ch or 0) <= 2200 for ch in rc_channels[:4])
     )
     if not rc_valid:
-        missing.append("Live RC channels (ch1-ch4 in 800-2200) not seen")
+        blocks.append("Live RC channels (ch1-ch4 in 800-2200) not seen")
     if rc_failsafe_active:
-        missing.append("Radio failsafe is active")
+        blocks.append("Radio failsafe is active")
     if not is_timestamp_today(conf_state.sticks_ts, today_str):
-        missing.append("Confirm pilot moved each stick today")
+        warns.append("Pilot stick test not confirmed today")
     if not is_timestamp_today(conf_state.loiter_ts, today_str):
-        missing.append("Confirm pilot tested Loiter switch today")
+        warns.append("Loiter switch test not confirmed today")
 
-    # GPS / prearm / battery / failsafes
+    # GPS / prearm / battery
     if (gps_fix or "").upper() not in GOOD_GPS_FIXES:
-        missing.append(f"GPS fix is {gps_fix or 'NONE'} (need 3D FIX or better)")
+        blocks.append(f"GPS fix is {gps_fix or 'NONE'} (need 3D FIX or better)")
     if satellites is None or int(satellites) < MIN_SATELLITES:
-        missing.append(f"Satellites {satellites if satellites is not None else 0} < {MIN_SATELLITES}")
+        warns.append(f"Satellites {satellites if satellites is not None else 0} < {MIN_SATELLITES}")
+    prm = params or {}
+    hdop_max = float(prm.get("GPS_HDOP_GOOD") or 140.0) / 100.0
+    if hdop is None:
+        warns.append("HDOP (GPS accuracy) not reported")
+    elif float(hdop) > hdop_max:
+        warns.append(f"HDOP {float(hdop):.2f} > {hdop_max:.2f} (GPS position is less accurate)")
     if prearm_ok is False or (prearm_ok is None and prearm_messages):
         why = prearm_messages[-1] if prearm_messages else "drone reports a failed check"
-        missing.append(f"Pre-arm active: {why}")
+        blocks.append(f"Pre-arm active: {why}")
     elif prearm_ok is None:
-        missing.append("Pre-arm result not reported by the drone")
+        blocks.append("Pre-arm result not reported by the drone")
     if battery_pct is None or float(battery_pct) <= MIN_BATTERY_PCT:
         pct_s = f"{battery_pct:.0f}%" if battery_pct is not None else "--"
-        missing.append(f"Battery {pct_s} (must be > {MIN_BATTERY_PCT:.0f}%)")
+        warns.append(f"Battery {pct_s} (should be > {MIN_BATTERY_PCT:.0f}%)")
     b_msg = resting_battery_problem(battery_v, battery_cells)
     if b_msg:
-        missing.append(b_msg)
+        warns.append(b_msg)
 
-    if not params or params.get("FENCE_ENABLE") != 1.0:
-        missing.append("Fence is not enabled (FENCE_ENABLE != 1)")
-    if not params or (params.get("FS_THR_ENABLE") or 0) <= 0:
-        missing.append("Radio failsafe is OFF (FS_THR_ENABLE <= 0)")
-    if not params or (params.get("BATT_FS_LOW_ACT") or 0) <= 0:
-        missing.append("Low battery failsafe is OFF (BATT_FS_LOW_ACT <= 0)")
-    prm = params or {}
+    # Failsafe settings
+    if prm.get("FENCE_ENABLE") != 1.0:
+        blocks.append("Fence is not enabled (FENCE_ENABLE != 1)")
+    if (prm.get("FS_THR_ENABLE") or 0) <= 0:
+        blocks.append("Radio failsafe is OFF (FS_THR_ENABLE <= 0)")
+    if (prm.get("BATT_FS_LOW_ACT") or 0) <= 0:
+        blocks.append("Low battery failsafe is OFF (BATT_FS_LOW_ACT <= 0)")
     if prm.get("ARMING_CHECK") != 1.0:
-        missing.append(f"All arming checks must be on (ARMING_CHECK = {_pv(prm, 'ARMING_CHECK')}, need 1)")
+        blocks.append(f"All arming checks must be on (ARMING_CHECK = {_pv(prm, 'ARMING_CHECK')}, need 1)")
     if not 1 <= (prm.get("FS_GCS_ENABLE") or 0) <= 6:
-        missing.append(f"Ground station failsafe is OFF (FS_GCS_ENABLE = {_pv(prm, 'FS_GCS_ENABLE')})")
+        blocks.append(f"Ground station failsafe is OFF (FS_GCS_ENABLE = {_pv(prm, 'FS_GCS_ENABLE')})")
     if prm.get("SYSID_MYGCS") != float(GCS_SYSID):
-        missing.append(f"SYSID_MYGCS = {_pv(prm, 'SYSID_MYGCS')}, must be {GCS_SYSID} (this GCS)")
+        blocks.append(f"SYSID_MYGCS = {_pv(prm, 'SYSID_MYGCS')}, must be {GCS_SYSID} (this GCS)")
 
     # Backup today & no unexplained changes
     if not backup_full or not is_timestamp_today(backup_ts_str, today_str):
-        missing.append("Full parameter backup made today required")
+        warns.append("No full parameter backup made today")
     elif backup_params:
-        changes = [c for c in sl.compute_param_changes(backup_params, params or {})
+        changes = [c for c in sl.compute_param_changes(backup_params, prm)
                    if not is_self_changing_param(c["name"])]
         if backup_params_unread > 0:
-            missing.append(f"Reading parameters to compare with the backup ({backup_params_unread} left)")
+            warns.append(f"Parameters not compared with the backup yet ({backup_params_unread} left)")
         if changes:
-            names = ", ".join(c["name"] for c in changes[:4])
-            missing.append(f"Unexplained parameter change(s): {names}")
-
-    # Typed drone name unlock (valid 5 min)
-    if (
-        not is_timestamp_today(conf_state.unlock_ts, today_str)
-        or conf_state.unlock_mono is None
-        or (now_m - conf_state.unlock_mono) > UNLOCK_EXPIRY_S
-    ):
-        missing.append(f"Type 'DRONE {did}' to unlock (5-min window)")
-
-    return (len(missing) == 0), missing
+            names = ", ".join(c["name"] for c in changes[:4]) + (f" and {len(changes) - 4} more" if len(changes) > 4 else "")
+            warns.append(f"Parameters changed since the backup: {names}")
+    return blocks, warns
 
 
 def decide_takeoff_failure_action(landed_state, rel_alt_m, had_flight: bool) -> str:
@@ -539,8 +542,8 @@ def validate_small_mission(
     fence_poly: list = None,
     require_fence_param: bool = True,
 ) -> tuple:
-    """Validate small autonomous mission (1-6 waypoints).
-    Returns (blocks: list[str], warnings: list[str])."""
+    """Validate small autonomous mission (normally 1-6 waypoints).
+    Returns (blocks, warnings). Blocks are only values that make no flyable mission, or a fence that is off."""
     blocks = []
     warnings = []
     params = params or {}
@@ -550,7 +553,7 @@ def validate_small_mission(
     if not waypoints or len(waypoints) < SMALL_MISSION_MIN_WPS:
         blocks.append(f"Click at least {SMALL_MISSION_MIN_WPS} waypoint on the map")
     elif len(waypoints) > SMALL_MISSION_MAX_WPS:
-        blocks.append(f"At most {SMALL_MISSION_MAX_WPS} waypoints allowed (got {len(waypoints)})")
+        warnings.append(f"{len(waypoints)} waypoints (normal: at most {SMALL_MISSION_MAX_WPS}): longer flight, more battery used")
 
     if alt_m <= 0:
         blocks.append("Mission height must be > 0 m")
@@ -560,12 +563,9 @@ def validate_small_mission(
     if require_fence_param and params.get("FENCE_ENABLE") != 1.0:
         blocks.append("Fence is not enabled (FENCE_ENABLE != 1)")
 
-    fence_alt = params.get("FENCE_ALT_MAX")
-    if fence_alt is not None and float(fence_alt) > 0:
-        if float(alt_m) > float(fence_alt) - 2.0:
-            blocks.append(
-                f"Height {alt_m:.1f} m must be at least 2 m below FENCE_ALT_MAX ({float(fence_alt):.1f} m)"
-            )
+    f_warn = fence_height_warning(alt_m, params)
+    if f_warn:
+        warnings.append(f_warn)
 
     # Check circle fence if enabled (bit 1 = 2)
     ftype = int(params.get("FENCE_TYPE") or 0)
@@ -574,17 +574,17 @@ def validate_small_mission(
         for i, wp in enumerate(waypoints or (), 1):
             d = geo_dist_m((home_lat, home_lon), wp)
             if d > frad:
-                blocks.append(f"Waypoint {i} ({d:.1f} m) is outside FENCE_RADIUS ({frad:.0f} m)")
+                warnings.append(f"Waypoint {i} ({d:.1f} m) is outside FENCE_RADIUS ({frad:.0f} m): {FENCE_HIT_TEXT}")
 
     # Check polygon fence if stored on drone (bit 2 = 4)
     if fence_poly and len(fence_poly) >= 3:
         if home_lat is not None and home_lon is not None and not point_in_polygon(float(home_lat), float(home_lon), fence_poly):
-            blocks.append("Launch position is outside the drone's polygon fence")
+            warnings.append(f"Launch position is outside the drone's polygon fence: {FENCE_HIT_TEXT}")
         for i, wp in enumerate(waypoints or (), 1):
             if not point_in_polygon(float(wp[0]), float(wp[1]), fence_poly):
-                blocks.append(f"Waypoint {i} is outside the drone's polygon fence")
+                warnings.append(f"Waypoint {i} is outside the drone's polygon fence: {FENCE_HIT_TEXT}")
     elif (ftype & 4) and require_fence_param:
-        blocks.append("Polygon fence enabled (FENCE_TYPE bit 2) but no fence vertices loaded from drone")
+        warnings.append("Polygon fence is on (FENCE_TYPE bit 2), but its corners were not read: waypoints not compared with it")
 
     # Part A2: soft warnings (outside normal range -> confirm, do not hard-block)
     if alt_m < 3.0 or alt_m > 10.0:

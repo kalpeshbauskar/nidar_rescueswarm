@@ -6,6 +6,7 @@ without modifying them. Keeps the QGroundControl .plan JSON format unchanged.
 import collections
 from dataclasses import dataclass
 import heapq
+import ipaddress
 import json
 import math
 import os
@@ -2504,6 +2505,24 @@ def is_local_sim_port(port: str) -> bool:
         p.startswith(("udpin:127.0.0.1:", "udpout:127.0.0.1:", "udp:127.0.0.1:", "tcp:127.0.0.1:"))
         or p.startswith(("udpin:localhost:", "udpout:localhost:", "udp:localhost:", "tcp:localhost:"))
     )
+
+
+HM30_NETWORK = ipaddress.ip_network("192.168.144.0/24")      # SIYI's fixed network (ground unit .12, air unit .11)
+
+
+def is_hm30_network_port(port: str) -> bool:
+    """True only if this GCS itself calls a fixed address on the HM30 network: udpout:IP:PORT or tcp:IP:PORT.
+    Listening ports (udpin:, udp:) and host names are refused, because the sender behind them is not known."""
+    parts = (port or "").strip().lower().split(":")
+    if len(parts) != 3 or parts[0] not in ("udpout", "tcp"):
+        return False
+    if not (parts[2].isdecimal() and 0 < int(parts[2]) < 65536):
+        return False
+    try:
+        ip = ipaddress.ip_address(parts[1])
+    except ValueError:
+        return False
+    return ip in HM30_NETWORK and ip not in (HM30_NETWORK.network_address, HM30_NETWORK.broadcast_address)
 
 
 FC_USB_VIDS = {0x2DAE, 0x1209, 0x0483, 0x26AC, 0x3162}

@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import error_help
 from gcs import flight_logic as fl
 from gcs import logic
 
@@ -218,7 +219,7 @@ class DroneConnectCard(QFrame):
                 "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
                 "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
             )
-            self.lbl_note.setText(id_err)
+            self.lbl_note.setText(error_help.explain_link(snap))
             self.lbl_note.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
         elif not req:
             self.lbl_badge.setText("NOT CONNECTED")
@@ -249,8 +250,7 @@ class DroneConnectCard(QFrame):
                 "background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; "
                 "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
             )
-            err = snap.get("last_open_error")
-            self.lbl_note.setText(err if err else "Waiting for heartbeat (auto-reconnecting)...")
+            self.lbl_note.setText(error_help.explain_link(snap) + " (Trying again by itself.)")
             self.lbl_note.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
 
         sysid = snap.get("sysid") or snap.get("seen_sysid")

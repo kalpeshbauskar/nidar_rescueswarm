@@ -33,7 +33,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import error_help
 from gcs import service_logic as sl
+from gcs import single_flight_logic as sfl
 
 
 def _scrollable(widget: QWidget) -> QScrollArea:
@@ -79,6 +81,7 @@ class ServicePage(QWidget):
             1: sl.load_latest_backup(1, self.backup_dir),
             2: sl.load_latest_backup(2, self.backup_dir),
         }
+        self._backup_busy = {1: False, 2: False}
         self._change_times = {1: {}, 2: {}}
         self._prop_tick_checked = {1: False, 2: False}
         self._prop_tick_ts = {1: None, 2: None}
@@ -347,6 +350,11 @@ class ServicePage(QWidget):
         self.lbl_backup_info = QLabel("No backup yet (auto-saved before 1st write).")
         self.lbl_backup_info.setStyleSheet("color: #94a3b8; font-size: 10px;")
         ch_bar.addWidget(self.lbl_backup_info, stretch=1)
+        self.btn_backup_now = QPushButton("BACKUP NOW")
+        self.btn_backup_now.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 4px 10px; font-weight: bold;")
+        self.btn_backup_now.setToolTip("Reads every parameter again and saves them. Changes nothing on the drone.")
+        self.btn_backup_now.clicked.connect(self._on_backup_now)
+        ch_bar.addWidget(self.btn_backup_now)
         self.btn_restore_backup = QPushButton("RESTORE BACKUP")
         self.btn_restore_backup.setStyleSheet("background-color: #b45309; color: #ffffff; border-radius: 4px; padding: 4px 10px; font-weight: bold;")
         self.btn_restore_backup.clicked.connect(self._on_restore_backup)
@@ -455,7 +463,7 @@ class ServicePage(QWidget):
 
         # Arm & Motor Test
         c_arm, l_arm = _card("BENCH ARM & MOTOR TEST (NO TAKEOFF BUTTON)")
-        self.chk_props_off = QCheckBox("PROPELLERS ARE REMOVED (expires after 5 min)")
+        self.chk_props_off = QCheckBox("PROPELLERS ARE REMOVED (cleared on disconnect or reboot)")
         self.chk_props_off.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
         self.chk_props_off.toggled.connect(self._on_props_toggled)
         l_arm.addWidget(self.chk_props_off)
@@ -613,6 +621,8 @@ class ServicePage(QWidget):
     def _on_async_result(self, tag: str, ok: bool, msg: str, payload):
         # Item 4: Always route using the drone ID carried with the result, NOT selected_did NOW!
         did = payload.get("did", self.selected_did) if isinstance(payload, dict) else self.selected_did
+        if tag == "backup_read":
+            return self._finish_backup_now(did, ok, msg, payload)
         self._set_reply(f"[{self._drone_name(did)}] {msg}", "#34d399" if ok else "#f87171")
         if tag in ("cal", "arm", "motor", "bay"):
             self.lbl_cal_reply.setText(f"{self._drone_name(did)}: {msg}")
@@ -656,7 +666,10 @@ class ServicePage(QWidget):
         self._run_bg("disarm", lambda: self._do_cmd(did, "DISARM", sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=0, p2=p2))
 
     def _do_cmd(self, did: int, label: str, cmd_id: int, tag: str = "cal", extra: dict = None, **kw):
+        t0 = time.monotonic()
         ok, _res, msg = self.hub.send_command_long_ack(did, cmd_id, **kw)
+        if not ok:
+            msg += "\n" + self.hub.explain_failure(did, cmd_id, msg, t0, label=label)
         payload = {"did": did}
         if extra:
             payload.update(extra)
@@ -708,6 +721,8 @@ class ServicePage(QWidget):
             return
         def worker():
             w_ok, _rb, msg = self.hub.set_param_verified(did, name, val)
+            if not w_ok:
+                msg += "\n" + error_help.explain_param_failure(msg)
             self._async_result.emit("param_write", w_ok, f"{name}: {msg}", {"did": did, "name": name})
 
         self._run_bg("param_set", worker)
@@ -752,6 +767,58 @@ class ServicePage(QWidget):
             return
         self._write_param_batch(did, {d["name"]: d["target"] for d in diffs}, "Load File")
 
+    def _on_backup_now(self):
+        """Read ALL parameters again and save them as today's backup. Writes nothing to the drone."""
+        did = self.selected_did
+        s1, s2 = self.hub.service_snapshot(1), self.hub.service_snapshot(2)
+        lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
+        if not lk["writes_enabled"]:
+            return self._set_reply(f"{self._drone_name(did)}: NO BACKUP MADE. "
+                                   f"{lk['lock_reason'] or 'The drone is DISCONNECTED'}.", "#f87171")
+        if self._backup_busy[did]:
+            return
+        self._backup_busy[did] = True
+        self.btn_backup_now.setEnabled(False)
+        self._set_reply(f"{self._drone_name(did)}: Reading all parameters for the backup, please wait...", "#38bdf8")
+
+        def worker():
+            params, total, epoch, msg = None, 0, 0, ""
+            try:
+                params, total, epoch, msg = self.hub.read_all_params_fresh(did)
+            except Exception as e:
+                msg = f"Reading failed: {e}"
+            self._async_result.emit("backup_read", params is not None, msg,
+                                    {"did": did, "params": params, "total": total, "epoch": epoch})
+        self._run_bg("backup", worker)
+
+    def _finish_backup_now(self, did: int, ok: bool, msg: str, data: dict):
+        name = self._drone_name(did)
+        try:
+            if not ok:
+                return self._set_reply(f"{name}: NO BACKUP MADE. {msg}. Check the link, then press BACKUP NOW again.", "#f87171")
+            old = sl.load_latest_backup(did, self.backup_dir) or {}
+            changes = [c for c in sl.compute_param_changes(old.get("params") or {}, data["params"], self._change_times[did])
+                       if not sfl.is_self_changing_param(c["name"])]
+            if changes and not self._confirm_long_preview(
+                f"BACKUP NOW — {name}",
+                f"{len(changes)} parameter(s) on {name} differ from the last backup ({old.get('timestamp_human')}).\n"
+                "Save only if you know why each one changed. RESTORE BACKUP will then return to these NEW values. "
+                "The older backup file is kept.",
+                sl.format_changes_preview(changes),
+            ):
+                return self._set_reply(f"{name}: NO BACKUP MADE. You did not accept the changed values.", "#fbbf24")
+            if self.hub.service_snapshot(did).get("conn_epoch", 0) != data["epoch"]:
+                return self._set_reply(f"{name}: NO BACKUP MADE. The connection restarted. Press BACKUP NOW again.", "#f87171")
+            ok, path_or_err, rec = sl.save_param_backup(did, data["params"], self.backup_dir, expected_count=data["total"])
+            if not ok:
+                return self._set_reply(f"{name}: NO BACKUP MADE. {path_or_err}", "#f87171")
+            self._session_backup[did], self._session_backup_done[did] = rec, True
+            self._set_reply(f"{name}: BACKUP SAVED, {rec['param_count']} parameters, {rec['timestamp_human']} "
+                            f"({os.path.basename(path_or_err)})", "#34d399")
+        finally:
+            self._backup_busy[did] = False
+            self._refresh_param_tables()
+
     def _on_restore_backup(self):
         if not self._ensure_write_allowed():
             return
@@ -785,7 +852,9 @@ class ServicePage(QWidget):
                 else:
                     fails.append(f"{k} ({msg})")
             if fails:
-                self._async_result.emit("batch", False, f"{label}: {ok_cnt} OK, FAILED: {', '.join(fails)}", {"did": did})
+                self._async_result.emit("batch", False, f"{label}: {ok_cnt} OK, FAILED: {', '.join(fails)}\n"
+                                        "MISMATCH = the drone kept another value. NO REPLY = not confirmed: read the "
+                                        "parameters again.", {"did": did})
             else:
                 self._async_result.emit("batch", True, f"{label}: {ok_cnt}/{len(updates)} verified OK", {"did": did})
 
@@ -918,8 +987,11 @@ class ServicePage(QWidget):
         self._arm_mode[did] = self.hub.drones[did].mode     # another mode later = a pilot took over
 
         def worker():
+            t0 = time.monotonic()
             a_ok, _r, a_msg = self.hub.send_command_long_ack(did, sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=0)
             self._test_records[did]["arm_disarm"] = "PASS" if a_ok else f"FAIL ({a_msg})"
+            if not a_ok:
+                a_msg += "\n" + self.hub.explain_failure(did, sl.MAV_CMD_COMPONENT_ARM_DISARM, a_msg, t0, label="ARM")
             self._async_result.emit("arm", a_ok, f"ARM: {a_msg}", {"did": did})
 
         self._run_bg("arm", worker)
@@ -961,11 +1033,13 @@ class ServicePage(QWidget):
             return
 
         def worker():
+            t0 = time.monotonic()
             m_ok, _r, m_msg = self.hub.send_command_long_ack(
                 did, sl.MAV_CMD_DO_MOTOR_TEST, p1=m_idx, p2=0, p3=thr, p4=dur, p5=1,
             )
             if not m_ok:
                 self._test_records[did]["motor_test"] = f"FAIL ({m_msg})"
+                m_msg += "\n" + self.hub.explain_failure(did, sl.MAV_CMD_DO_MOTOR_TEST, m_msg, t0, label=f"MOTOR {m_idx} TEST")
             self._async_result.emit("motor", m_ok, f"Motor {m_idx}: {m_msg}", {"did": did, "motor": m_idx})
 
         self._run_bg("motor", worker)
@@ -1186,15 +1260,6 @@ class ServicePage(QWidget):
                 ):
                     self._run_bg(f"autodis{d_chk}", lambda x=d_chk: self._do_cmd(x, "Auto-Disarm 30s", sl.MAV_CMD_COMPONENT_ARM_DISARM, p1=0))
 
-        # Expire prop-off tick after 5 min
-        if self._prop_tick_ts.get(did) and (time.monotonic() - self._prop_tick_ts[did]) > sl.PROP_TICK_EXPIRY_S:
-            self._prop_tick_ts[did] = None
-            self._prop_tick_checked[did] = False
-            if self.chk_props_off.isChecked():
-                self.chk_props_off.blockSignals(True)
-                self.chk_props_off.setChecked(False)
-                self.chk_props_off.blockSignals(False)
-
         if not lk["connected"]:
             self.lbl_conn_state.setText("DISCONNECTED (old values greyed)")
             self.lbl_conn_state.setStyleSheet(
@@ -1226,6 +1291,7 @@ class ServicePage(QWidget):
             self.btn_arm, self.btn_motor_test, self.btn_bay_open, self.btn_bay_close,
         ):
             w.setEnabled(lk["writes_enabled"])
+        self.btn_backup_now.setEnabled(lk["writes_enabled"] and not self._backup_busy[did])
 
         # Grey out sensor text when disconnected (Addition 6)
         txt_col = "#e2e8f0" if lk["connected"] else "#64748b"

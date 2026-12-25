@@ -112,6 +112,7 @@ class MissionLauncher:
             if cmd_id == MAV_CMD_DO_SET_MODE:
                 self.hub.ctrl[did].command(step_name)
         self.hub.clear_acks(did, cmd_id)
+        t0 = time.monotonic()
         with self.hub.run_locks[did]:
             if run is not None and run.cancelled.is_set():
                 return False, "CANCELLED"
@@ -121,9 +122,11 @@ class MissionLauncher:
         if res == "CANCELLED":
             return False, "CANCELLED by ABORT"
         if res is None:
+            self._refused = (cmd_id, "NO REPLY", t0, step_name)
             return False, f"no ACK for {step_name}"
         if res != 0:
             rname = cc.MAV_RESULT_NAMES.get(res, f"CODE_{res}")
+            self._refused = (cmd_id, rname, t0, step_name)
             if cmd_id == MAV_CMD_DO_SET_MODE:
                 self.hub.ctrl[did].command_failed()
             return False, f"{step_name} refused ({rname})"
@@ -132,11 +135,14 @@ class MissionLauncher:
     def _launch_one(self, did: int):
         """Run the steps; a step that fails before AUTO must not leave the drone hovering."""
         run = self._run_obj = self.hub.begin_run(did, "START MISSION")
+        self._refused = None
         try:
             ok, msg = self._launch_steps(did)
             ctrl = self.hub.ctrl[did]
             if not ok and not run.cancelled.is_set() and ctrl.armed and ctrl.expected == "GUIDED":
                 self.hub.auto_land_or_disarm(did, msg, lambda t, _c: self._emit(t, "ERR"), run)
+            if not ok and self._refused and not self.cancel_event.is_set():     # only after the drone was made safe
+                self._emit(self.hub.explain_failure(did, *self._refused, wait_s=0.0), "ERR")
             return ok, msg
         finally:
             self.hub.end_run(did, run)

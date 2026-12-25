@@ -161,6 +161,7 @@ def run_group(name):
         return QMessageBox.Yes
     for n in ("warning", "critical", "question", "information"):
         setattr(QMessageBox, n, staticmethod(box))
+    SingleFlightPage._ask_fly_anyway = lambda self, did, what, warns: boxes.append((what, "\n".join(warns))) or True
     sfl.play_alarm_sound_async = lambda *a, **k: (True, "")
 
     real = name == "real"
@@ -253,10 +254,7 @@ def run_group(name):
             assert ok, path
             page._on_confirm_sticks()
             page._on_confirm_loiter()
-            assert pump(90, lambda: len(lock()[1]) == 1 and "unlock" in lock()[1][0]), lock()
-            page.ed_unlock_name.setText("DRONE 1")
-            page._on_unlock_clicked()
-            assert lock()[0], lock()
+            assert pump(90, lambda: page._checks_for(1) == ([], [])), page._checks_for(1)
             say(f"PASS full real-drone lock opens: backup of {len(ss['params'])} parameters, 60 s link")
             takeoff()
             assert pump(40, lambda: any("Reached" in s for s in status)), status
@@ -271,7 +269,6 @@ def run_group(name):
             assert "CONFIRMED" in page.lbl_mode_cmd.text() or "ON GROUND" in page.lbl_mode_cmd.text()
             say("PASS real locks: take off 5 m, second TAKE OFF refused, HOLD confirmed, LAND")
             before = dict(params())
-            assert not lock()[0], "still unlocked after landing"
             epoch = hub.service_snapshot(1)["conn_epoch"]
             hub.send_command_long(1, 246, p1=1)               # reboot the flight controller, port stays open
             assert pump(45, lambda: hub.service_snapshot(1)["conn_epoch"] > epoch), "reboot not noticed"

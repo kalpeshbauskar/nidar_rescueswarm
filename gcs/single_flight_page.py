@@ -6,12 +6,12 @@ import time
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -19,7 +19,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import error_help
 from gcs import flight_logic as fl
+from gcs import logic
 from gcs.live_panel import LiveTelemetryPanel
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
@@ -148,6 +150,7 @@ class SingleFlightPage(QWidget):
     guided ARM/TAKEOFF/HOLD/LAND/RTL/DISARM, and PILOT HAS CONTROL / FAILSAFE detection."""
 
     action_status = pyqtSignal(int, str, str)   # did, text, hex_color
+    goto_page = pyqtSignal(str, int)            # page name from error_help.lock_item_page, did
 
     def __init__(self, hub, parent=None, backup_dir: str = sl.DEFAULT_BACKUP_DIR):
         super().__init__(parent)
@@ -158,6 +161,8 @@ class SingleFlightPage(QWidget):
             1: sfl.DroneConfirmationState(),
             2: sfl.DroneConfirmationState(),
         }
+        self._why = {1: "", 2: ""}               # explanation of the last failed action, per drone
+        self._why_seq = {1: 0, 2: 0}
         self._link_good_since = {1: None, 2: None}
         self._last_params = {1: {}, 2: {}}
         self._asked_all_params = {1: 0.0, 2: 0.0}
@@ -348,6 +353,16 @@ class SingleFlightPage(QWidget):
             "border-radius: 5px; padding: 6px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
         )
         al.addWidget(self.lbl_action_status)
+        self.lbl_why = QLabel("")
+        self.lbl_why.setWordWrap(True)
+        self.lbl_why.setTextFormat(Qt.PlainText)
+        self.lbl_why.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_why.setStyleSheet(
+            "background-color: #1c1407; color: #fde68a; border: 1px solid #f59e0b; "
+            "border-radius: 5px; padding: 6px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
+        )
+        self.lbl_why.setVisible(False)
+        al.addWidget(self.lbl_why)
         mid.addWidget(act_box, 1)
 
         # Right: Unified LiveTelemetryPanel + HM30 Link Health
@@ -397,7 +412,7 @@ class SingleFlightPage(QWidget):
         cl = QVBoxLayout(conf_box)
         cl.setContentsMargins(12, 10, 12, 10)
         cl.setSpacing(6)
-        chdr = QLabel("REAL-DRONE PRE-FLIGHT CONFIRMATIONS (TODAY)")
+        chdr = QLabel("PILOT TESTS (TODAY)")
         chdr.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
         cl.addWidget(chdr)
 
@@ -423,20 +438,14 @@ class SingleFlightPage(QWidget):
         self.lbl_backup_ts.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
         cl.addWidget(self.lbl_backup_ts)
 
-        r3 = QHBoxLayout()
-        self.ed_unlock_name = QLineEdit()
-        self.ed_unlock_name.setPlaceholderText("Type DRONE 1 or DRONE 2")
-        self.ed_unlock_name.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; padding: 4px;")
-        self.btn_unlock = QPushButton("UNLOCK")
-        self.btn_unlock.clicked.connect(self._on_unlock_clicked)
-        self.lbl_unlock_ts = QLabel("Locked")
-        self.lbl_unlock_ts.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
-        r3.addWidget(self.ed_unlock_name)
-        r3.addWidget(self.btn_unlock)
-        r3.addWidget(self.lbl_unlock_ts, 1)
-        cl.addLayout(r3)
+        self.chk_expert = QCheckBox("EXPERT MODE: warnings do not block")
+        self.chk_expert.setChecked(True)
+        self.chk_expert.setStyleSheet("color: #fbbf24; font-size: 11px; font-weight: bold;")
+        self.chk_expert.toggled.connect(lambda _on: self.refresh_ui())
+        cl.addWidget(self.chk_expert)
+        cl.addStretch(1)
 
-        for b in (self.btn_conf_sticks, self.btn_conf_loiter, self.btn_unlock):
+        for b in (self.btn_conf_sticks, self.btn_conf_loiter):
             b.setStyleSheet(
                 "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #475569; "
                 "border-radius: 5px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
@@ -454,7 +463,17 @@ class SingleFlightPage(QWidget):
         self.lbl_missing = QLabel("")
         self.lbl_missing.setWordWrap(True)
         self.lbl_missing.setStyleSheet("color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
-        ll.addWidget(self.lbl_missing, 1)
+        ll.addWidget(self.lbl_missing)
+        self.lock_rows = []                     # (frame, label, button), reused so that a click is never lost
+        self._lock_lay = QVBoxLayout()
+        self._lock_lay.setSpacing(4)
+        ll.addLayout(self._lock_lay)
+        self.lbl_warnings = QLabel("")
+        self.lbl_warnings.setWordWrap(True)
+        self.lbl_warnings.setTextFormat(Qt.PlainText)
+        self.lbl_warnings.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        ll.addWidget(self.lbl_warnings)
+        ll.addStretch(1)
         bot.addWidget(lock_box, 1)
 
         root.addLayout(bot)
@@ -591,10 +610,23 @@ class SingleFlightPage(QWidget):
         tel = self.hub.drones[did].snapshot()
         if tel.get("lat") is None or self.hub.data_age(did, "position") > 2.0:
             return "No live position from the drone."
-        d = sfl.geo_dist_m(sent["home"], (tel["lat"], tel["lon"]))
-        if d > sfl.SMALL_MISSION_MAX_MOVED_M:
-            return f"Drone is {d:.0f} m from the uploaded launch point: USE DRONE GPS and upload again."
         return ""
+
+    def _sm_warnings(self, did: int) -> list:
+        """Warnings about the shown mission: values, fence, and distance from its launch point."""
+        home, wps, sent = self._sm_home[did], self._sm_wps[did], self._sm_sent[did]
+        if home is None or not wps:
+            return []
+        _blocks, warns = sfl.validate_small_mission(
+            home[0], home[1], wps, self._sm_vals[did]["alt"], self._sm_vals[did]["spd"],
+            params=self.hub.service_snapshot(did).get("params") or {}, fence_poly=self._sm_fence[did],
+            require_fence_param=not self.hub.is_proven_sim(did))
+        tel = self.hub.drones[did].snapshot()
+        if sent is not None and tel.get("lat") is not None:
+            d = sfl.geo_dist_m(sent["home"], (tel["lat"], tel["lon"]))
+            if d > sfl.SMALL_MISSION_MAX_MOVED_M:
+                warns.append(f"Drone is {d:.0f} m from the uploaded launch point: the mission LANDS there, not here")
+        return warns
 
     def _on_sm_use_gps(self):
         did = self.selected_did
@@ -615,9 +647,6 @@ class SingleFlightPage(QWidget):
 
     def _on_sm_map_click(self, lat: float, lon: float):
         did = self.selected_did
-        if len(self._sm_wps[did]) >= sfl.SMALL_MISSION_MAX_WPS:
-            self.action_status.emit(did, f"Max {sfl.SMALL_MISSION_MAX_WPS} waypoints reached.", "#fbbf24")
-            return
         self._sm_wps[did].append((lat, lon))
         self._invalidate_sm_upload(did)
         self.refresh_ui()
@@ -647,22 +676,14 @@ class SingleFlightPage(QWidget):
         cs = self.hub.get_conn_snapshot(did)
         alt_m, spd_ms = self._sm_vals[did]["alt"], self._sm_vals[did]["spd"]
         rev, wps = self._sm_rev[did], list(self._sm_wps[did])
-        blocks, warns = sfl.validate_small_mission(
+        blocks, _warns = sfl.validate_small_mission(
             home[0], home[1], wps, alt_m, spd_ms,
             params=ss.get("params") or {},
             fence_poly=self._sm_fence[did],
             require_fence_param=(cs.get("medium") != "simulator"),
-        )
+        )                                    # warnings are shown in the checklist and asked once, at START
         if blocks:
             return QMessageBox.warning(self, f"Mission Blocked — DRONE {did}", "\n".join(f"- {b}" for b in blocks))
-        if warns:
-            ans = QMessageBox.warning(
-                self, f"Mission Value Warning — DRONE {did}",
-                "\n".join(f"- {w}" for w in warns) + "\n\nUpload anyway?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            )
-            if ans != QMessageBox.Yes:
-                return
         items = sfl.build_small_mission_items(home[0], home[1], wps, alt_m, spd_ms)
         self._sm_sent[did] = None
         epoch = ss["conn_epoch"]
@@ -682,7 +703,7 @@ class SingleFlightPage(QWidget):
         why = self._sm_block_reason(did)
         if why:
             return QMessageBox.warning(self, f"START BLOCKED — DRONE {did}", why)
-        if not self._may_start(did, "START"):
+        if not self._may_start(did, "START MISSION"):
             return
         alt_m = self._sm_sent[did]["alt"]
         threading.Thread(target=self._run_small_mission_seq, args=(did, alt_m), daemon=True, name=f"SMStart{did}").start()
@@ -747,18 +768,6 @@ class SingleFlightPage(QWidget):
         self._conf[did].loiter_ts = sfl.now_timestamp_str()
         self.refresh_ui()
 
-    def _on_unlock_clicked(self):
-        did = self.selected_did
-        expected = f"DRONE {did}"
-        typed = self.ed_unlock_name.text().strip().upper()
-        if typed != expected:
-            QMessageBox.warning(self, "Wrong Name", f"Type '{expected}' exactly to unlock.")
-            return
-        self._conf[did].unlock_ts = sfl.now_timestamp_str()
-        self._conf[did].unlock_mono = time.monotonic()
-        self.ed_unlock_name.clear()
-        self.refresh_ui()
-
     def _load_backup(self, did: int) -> tuple:
         """(time, full, params) of the newest backup FILE. Read again whenever a newer file appears."""
         key = sl.latest_backup_key(did, self.backup_dir)
@@ -771,6 +780,25 @@ class SingleFlightPage(QWidget):
         return self._backup_cache[did][1:]
 
     def _is_lock_open_for(self, did: int) -> tuple:
+        blocks = self._checks_for(did)[0]
+        return (not blocks), blocks
+
+    def _checks_for(self, did: int, what: str = "") -> tuple:
+        """(blockers, warnings) now. what = 'TAKE OFF' or 'START MISSION' adds the warnings of that action."""
+        blocks, warns = self._basic_checks(did)
+        warns += self._action_warnings(did, what)
+        if not self.chk_expert.isChecked():
+            blocks, warns = blocks + [f"{w} (EXPERT MODE is off)" for w in warns], []
+        return blocks, warns
+
+    def _action_warnings(self, did: int, what: str) -> list:
+        if what == "TAKE OFF":
+            alt = float(self.sp_alt.value())
+            return [w for w in (sfl.check_takeoff_height_warning(alt).split("\n")[0],
+                                sfl.fence_height_warning(alt, self.hub.service_snapshot(did).get("params") or {})) if w]
+        return self._sm_warnings(did) if what == "START MISSION" else []
+
+    def _basic_checks(self, did: int) -> tuple:
         cs = self.hub.get_conn_snapshot(did)
         ss = self.hub.service_snapshot(did)
         tel = ss["telemetry"]
@@ -794,13 +822,16 @@ class SingleFlightPage(QWidget):
             (now_m - float(t)) <= 5.0 and "radio failsafe" in (txt or "").lower() and sfl.is_active_failsafe_text(txt)
             for t, txt in (ss.get("statustexts_mono") or ())
         ) or bool(enabled & (1 << 16) and not health & (1 << 16))     # MAV_SYS_STATUS_SENSOR_RC_RECEIVER
-        return sfl.evaluate_single_flight_lock(
+        serial = (cs.get("port") or "").startswith("/dev/")
+        kind = logic.detect_usb_device_kind(cs.get("port") or "", cs.get("usb_desc") or "", cs.get("usb_hwid") or "")["kind"]
+        return sfl.evaluate_single_flight(
             did,
             is_simulator=is_sim,
             link_ok=bool(cs.get("link_ok")),
             identity_error=cs.get("identity_error") or "",
             medium=cs.get("medium") or "",
             hm30_confirmed=bool(cs.get("hm30_confirmed")),
+            hm30_network=logic.is_hm30_network_port(cs.get("port") or ""),
             usb_looks_like_fc=bool(cs.get("usb_looks_like_fc")),
             continuous_link_s=cont_s,
             rc_channels=ss.get("rc_channels") or [],
@@ -823,6 +854,8 @@ class SingleFlightPage(QWidget):
             stale=stale,
             prearm_ok=prearm_ok,
             airborne=self.hub.air_state(did),
+            serial_unknown=serial and kind == "unknown_serial",
+            hdop=ss.get("hdop"),
         )
 
     def _control_state_for(self, did: int) -> str:
@@ -840,9 +873,34 @@ class SingleFlightPage(QWidget):
         return True
 
     def _may_start(self, did: int, what: str) -> bool:
-        """Lock + control + nothing else running. Shows why not."""
-        ok, missing = self._is_lock_open_for(did)
-        if not ok:
+        """Blockers, control and running actions first, then ONE question that lists all warnings."""
+        if not self._nothing_blocks(did, what):
+            return False
+        warns = self._checks_for(did, what)[1]
+        if not warns:
+            return True
+        if not self._ask_fly_anyway(did, what, warns):
+            return False
+        self.hub.logger.log_command("FLY_ANYWAY", did, "CONFIRMED",
+                                    f"{what} at {sfl.now_timestamp_str()} | warnings shown: " + " | ".join(warns))
+        # The box can stay open for minutes: check again. Blockers stop it, and there is no second question.
+        return self._nothing_blocks(did, what)
+
+    def _ask_fly_anyway(self, did: int, what: str, warns: list) -> bool:
+        box = QMessageBox(QMessageBox.Warning, f"{what} WARNINGS — DRONE {did}",
+                          f"{what} DRONE {did} with {len(warns)} warning(s):\n\n" + "\n".join(f"- {w}" for w in warns),
+                          parent=self)
+        box.setTextFormat(Qt.PlainText)
+        fly = box.addButton("FLY ANYWAY", QMessageBox.AcceptRole)
+        cancel = box.addButton("CANCEL", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec_()
+        return box.clickedButton() is fly
+
+    def _nothing_blocks(self, did: int, what: str) -> bool:
+        missing = self._checks_for(did, what)[0]
+        if missing:
             QMessageBox.warning(self, f"{what} LOCKED — DRONE {did}", "\n".join(missing))
             return False
         ctrl = self._control_state_for(did)
@@ -854,6 +912,20 @@ class SingleFlightPage(QWidget):
             QMessageBox.warning(self, f"{what} STOPPED — DRONE {did}", f"{busy} is still running.")
             return False
         return True
+
+    def _clear_why(self, did: int):
+        self._why_seq[did] += 1
+        self._why[did] = ""
+
+    def _explain(self, did: int, cmd_id: int, why: str, since_mono: float, label: str):
+        """Fill the explanation box from its own thread, so that LAND / DISARM after a failure never waits for it."""
+        seq = self._why_seq[did]
+
+        def work():
+            txt = self.hub.explain_failure(did, cmd_id, why, since_mono, label=label)
+            if self._why_seq[did] == seq:       # a newer action has started: its result matters now
+                self._why[did] = txt
+        threading.Thread(target=work, daemon=True, name=f"SFWhy{did}").start()
 
     # ---- steps used by ARM, TAKE OFF and START MISSION (worker threads)
     def _stopped(self, did: int, run) -> bool:
@@ -905,24 +977,29 @@ class SingleFlightPage(QWidget):
         self.hub.arm_origin[did] = "single_flight"
         self.action_status.emit(did, "Setting GUIDED...", "#38bdf8")
         was_armed = bool(self.hub.drones[did].armed)
+        self._clear_why(did)
+        t0 = time.monotonic()
         ok, why = self._set_mode(did, 4, "GUIDED", run)
         if not ok:
             if not self._stopped(did, run):
+                self._explain(did, 176, why, t0, "MODE CHANGE to GUIDED (needed before ARM)")
                 self.action_status.emit(did, f"GUIDED not confirmed ({why}): ARM not sent", "#f87171")
             return False
         ok, missing = self._is_lock_open_for(did)
         if not ok:
-            self.action_status.emit(did, f"LOCK CLOSED before ARM: {missing[0]}", "#f87171")
+            self.action_status.emit(did, f"LOCK CLOSED before ARM: {'; '.join(missing)}", "#f87171")
             return False
         if was_armed:
             return True
         ok, why = self.hub.confirm_control(did, "GUIDED", run=run)
         if not ok:
-            self.action_status.emit(did, f"Control not confirmed ({why}): NOT armed", "#f87171")
+            self.action_status.emit(did, f"NOT armed. Control not confirmed ({error_help.control_why(why)})", "#f87171")
             return False
         self.action_status.emit(did, "Arming...", "#38bdf8")
+        t0 = time.monotonic()
         ok, _, why = self.hub.send_command_long_ack(did, 400, p1=1.0, p2=0.0, timeout=3.0, run=run)
         if not ok:
+            self._explain(did, 400, why, t0, "ARM")
             return self._fail(did, run, f"ARM refused ({why})")
         end = time.monotonic() + 4.0
         while time.monotonic() < end:
@@ -940,7 +1017,7 @@ class SingleFlightPage(QWidget):
         # ArduCopter accepts NAV_TAKEOFF in LOITER too, so prove GUIDED and ground right before sending it.
         ok, why = self.hub.confirm_control(did, "GUIDED", run=run)
         if not ok:
-            return self._fail(did, run, f"Control not confirmed before take-off ({why})")
+            return self._fail(did, run, f"Control not confirmed before take-off ({error_help.control_why(why)})")
         if self.hub.air_state(did) != "GROUND":
             self.action_status.emit(did, "Drone is not on the ground: TAKE OFF not sent", "#f87171")
             return False
@@ -948,6 +1025,7 @@ class SingleFlightPage(QWidget):
         t_sent = time.monotonic()
         ok, _, why = self.hub.send_command_long_ack(did, 22, p7=target_alt, timeout=3.0, run=run)
         if not ok:
+            self._explain(did, 22, why, t_sent, "TAKE OFF")
             return self._fail(did, run, f"TAKEOFF not accepted ({why})")
         limit = max(25.0, 15.0 + target_alt / 0.8)
         near = max(target_alt - 0.7, target_alt * 0.85)
@@ -980,23 +1058,9 @@ class SingleFlightPage(QWidget):
 
     def _on_takeoff_clicked(self):
         did = self.selected_did
+        target_alt = float(self.sp_alt.value())
         if not self._may_start(did, "TAKE OFF"):
             return
-        target_alt = float(self.sp_alt.value())
-        f_max = float((self.hub.service_snapshot(did)["params"] or {}).get("FENCE_ALT_MAX") or 0.0)
-        if f_max > 0 and target_alt > f_max - 2.0:
-            return QMessageBox.warning(self, f"TAKE OFF LOCKED — DRONE {did}",
-                                       f"{target_alt:.1f} m must be at least 2 m below FENCE_ALT_MAX ({f_max:.1f} m).")
-        h_warn = sfl.check_takeoff_height_warning(target_alt)
-        if h_warn:
-            ans = QMessageBox.warning(
-                self, f"Take-Off Height Warning — DRONE {did}",
-                f"{h_warn}\n\nProceed with {target_alt:.1f} m take-off on DRONE {did}?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            )
-            # The box can stay open for minutes: check everything again.
-            if ans != QMessageBox.Yes or not self._may_start(did, "TAKE OFF"):
-                return
         threading.Thread(target=self._run_takeoff_seq, args=(did, target_alt), daemon=True, name=f"SFTakeoff{did}").start()
 
     def _run_takeoff_seq(self, did: int, target_alt: float):
@@ -1079,9 +1143,39 @@ class SingleFlightPage(QWidget):
         self.hub.cancel_run(did, "DISARM pressed")
 
         def work():
+            self._clear_why(did)
+            t0 = time.monotonic()
             ok, _, msg = self.hub.send_command_long_ack(did, 400, p1=0.0, timeout=2.0)
+            if not ok:
+                self._explain(did, 400, msg, t0, "DISARM")
             self.action_status.emit(did, "DISARMED" if ok else f"DISARM refused: {msg}", "#34d399" if ok else "#f87171")
         threading.Thread(target=work, daemon=True, name=f"SFDisarm{did}").start()
+
+    def _show_lock_rows(self, blocks: list, medium: str, port: str):
+        while len(self.lock_rows) < len(blocks):
+            fr = QFrame()
+            fr.setStyleSheet("QFrame { border: 1px solid #7f1d1d; border-radius: 4px; }")
+            lay = QHBoxLayout(fr)
+            lay.setContentsMargins(6, 4, 6, 4)
+            lb = QLabel("")
+            lb.setWordWrap(True)
+            lb.setTextFormat(Qt.PlainText)
+            lb.setStyleSheet("border: none; color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            bt = QPushButton("")
+            bt.setStyleSheet("QPushButton { background-color: #0284c7; color: #ffffff; border: none; border-radius: 4px; "
+                             "padding: 4px 8px; font-weight: bold; font-size: 10px; }")
+            bt.clicked.connect(lambda _c=False, b=bt: self.goto_page.emit(b.property("page"), self.selected_did))
+            lay.addWidget(lb, 1)
+            lay.addWidget(bt, 0, Qt.AlignTop)
+            self._lock_lay.addWidget(fr)
+            self.lock_rows.append((fr, lb, bt))
+        for i, (fr, lb, bt) in enumerate(self.lock_rows):
+            fr.setVisible(i < len(blocks))
+            if i < len(blocks):
+                page = error_help.lock_item_page(blocks[i])
+                lb.setText(error_help.format_lock_item(blocks[i], medium, port))
+                bt.setProperty("page", page)
+                bt.setText(f"GO TO {page}")
 
     def refresh_ui(self):
         now_m = time.monotonic()
@@ -1109,7 +1203,6 @@ class SingleFlightPage(QWidget):
                 armed=bool(tel_x.get("armed")),
                 had_flight=bool(tel_x.get("had_flight")),
                 param_changed=p_changed,
-                now_mono=now_m,
             )
             if reset_why and x == self.selected_did:
                 self._on_action_status(x, f"Confirmations cleared ({reset_why})", "#fbbf24")
@@ -1203,33 +1296,42 @@ class SingleFlightPage(QWidget):
         self.lbl_loiter_ts.setText(conf.loiter_ts if conf.loiter_ts else "Not confirmed")
         b_ts, b_full, _ = self._load_backup(did)
         self.lbl_backup_ts.setText(
-            f"Full Parameter Backup: {b_ts}" if (b_ts and b_full) else "Full Parameter Backup: MISSING (make on SERVICE page)"
+            f"Full Parameter Backup: {b_ts}" if (b_ts and b_full) else "Full Parameter Backup: MISSING (SERVICE page: BACKUP NOW)"
         )
-        if conf.unlock_ts and conf.unlock_mono is not None:
-            rem = max(0.0, sfl.UNLOCK_EXPIRY_S - (now_m - conf.unlock_mono))
-            self.lbl_unlock_ts.setText(f"Unlocked {conf.unlock_ts} ({rem:.0f}s left)")
-        else:
-            self.lbl_unlock_ts.setText("Locked")
-
         # Gate evaluation
-        unlocked, missing = self._is_lock_open_for(did)
+        blocks, warns = self._checks_for(did)
+        alt_w, sm_w = self._action_warnings(did, "TAKE OFF"), self._action_warnings(did, "START MISSION")
+        unlocked = not blocks
         pilot_has = (ctrl != "GCS")
         busy = self.hub.active_run(did)
         self.btn_arm.setEnabled(unlocked and not pilot_has and not busy)
         self.btn_takeoff.setEnabled(unlocked and not pilot_has and not busy)
+        self.lbl_why.setText(self._why[did])
+        self.lbl_why.setVisible(bool(self._why[did]))
+        n_warn = len(warns) + len(alt_w) + len(sm_w)
+        w_txt = f", {n_warn} warning(s)" if n_warn else ""
         if unlocked and not pilot_has:
-            self.lbl_lock_hdr.setText(f"ARM / TAKE OFF GATE — DRONE {did}: UNLOCKED")
-            self.lbl_lock_hdr.setStyleSheet("color: #34d399; font-size: 13px; font-weight: bold;")
-            self.lbl_missing.setText("All checks passed.")
+            self.lbl_lock_hdr.setText(f"ARM / TAKE OFF GATE — DRONE {did}: UNLOCKED{w_txt}")
+            self.lbl_lock_hdr.setStyleSheet(f"color: {'#fbbf24' if n_warn else '#34d399'}; font-size: 13px; font-weight: bold;")
+            self.lbl_missing.setText("Nothing blocks. The warnings below are asked once when you press a button."
+                                     if n_warn else "All checks passed.")
             self.lbl_missing.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
         else:
-            self.lbl_lock_hdr.setText(f"ARM / TAKE OFF GATE — DRONE {did}: LOCKED")
+            self.lbl_lock_hdr.setText(
+                f"ARM / TAKE OFF GATE — DRONE {did}: LOCKED ({len(blocks) + int(pilot_has)} to fix{w_txt})")
             self.lbl_lock_hdr.setStyleSheet("color: #f87171; font-size: 13px; font-weight: bold;")
-            items = list(missing)
+            head = ["ARM and TAKE OFF stay grey until every red line is fixed."]
             if pilot_has:
-                items.insert(0, ctrl)
-            self.lbl_missing.setText("\n".join(f"- {m}" for m in items) if items else "Locked")
+                head.append(f"{ctrl}: the GCS does not take control back by itself.")
+            if not self.hub.is_proven_sim(did):
+                head.append("For a bench test WITHOUT propellers use SERVICE > 4. Arm & Tests.")
+            self.lbl_missing.setText("\n".join(head))
             self.lbl_missing.setStyleSheet("color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        self._show_lock_rows(blocks, cs.get("medium") or "", cs.get("port") or "")
+        self.lbl_warnings.setText("\n".join(
+            [f"WARNING: {w}" for w in warns] + [f"WARNING (TAKE OFF): {w}" for w in alt_w]
+            + [f"WARNING (MISSION): {w}" for w in sm_w]))
+        self.lbl_warnings.setVisible(bool(n_warn))
 
         # Small Autonomous Mission map & link-loss behavior readout
         params = ss.get("params") or {}
@@ -1249,8 +1351,8 @@ class SingleFlightPage(QWidget):
         ver_txt = "VERIFIED READY" if not sm_why else f"NOT READY: {sm_why}"
         self.lbl_sm_info.setText(
             f"Launch GPS: {f'{home[0]:.6f}, {home[1]:.6f}' if home else 'NOT SET'} | "
-            f"Waypoints: {len(wps)}/6 | Status: {ver_txt}"
+            f"Waypoints: {len(wps)} | Status: {ver_txt}"
         )
         self.lbl_link_loss_behavior.setText(sfl.describe_gcs_link_loss_behavior(params))
-        self.btn_sm_upload.setEnabled(unlocked and not pilot_has and home is not None and 1 <= len(wps) <= 6)
+        self.btn_sm_upload.setEnabled(unlocked and not pilot_has and home is not None and len(wps) >= 1)
         self.btn_sm_start.setEnabled(unlocked and not pilot_has and not sm_why and not busy)

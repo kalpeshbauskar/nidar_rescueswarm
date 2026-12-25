@@ -24,7 +24,7 @@ from gcs import logic
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
 from nidar_ardupilot import nidar_core as nc
-from gcs.connect_page import DroneConnectCard
+from gcs.connect_page import ConnectPage, DroneConnectCard
 from gcs.drone_hub import SharedDroneHub
 from gcs.service_page import ServicePage
 from gcs.single_flight_page import SingleFlightPage
@@ -38,8 +38,6 @@ def _base_lock_kwargs(now_mono=1000.0):
     cs = sfl.DroneConfirmationState(
         sticks_ts=ts,
         loiter_ts=ts,
-        unlock_ts=ts,
-        unlock_mono=now_mono - 10.0,
         conn_epoch=1,
     )
     params = {"FENCE_ENABLE": 1.0, "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0, "RTL_ALT": 1500.0,
@@ -107,92 +105,126 @@ def test_every_lock_condition():
     ok, missing = sfl.evaluate_single_flight_lock(**kw)
     assert ok and missing == [], (ok, missing)
 
-    cases = [
+    # Each blocker alone stops it and is no warning; each warning alone never blocks
+    blockers = [
         ({"link_ok": False}, "link not active"),
         ({"identity_error": "Duplicate SYSID 1"}, "Identity error"),
-        ({"medium": "USB", "hm30_confirmed": False}, "HM30 radio"),
-        ({"usb_looks_like_fc": True}, "HM30 radio"),
-        ({"continuous_link_s": 59.0}, "59s / 60s"),
+        ({"usb_looks_like_fc": True}, "USB"),
+        ({"serial_unknown": True, "medium": "USB", "hm30_confirmed": False}, "USB"),
         ({"rc_channels": [0, 0, 0, 0]}, "Live RC"),
+        ({"rc_channels": []}, "Live RC"),
         ({"rc_failsafe_active": True}, "Radio failsafe"),
         ({"gps_fix": "2D FIX"}, "GPS fix"),
-        ({"satellites": 9}, "Satellites 9 < 10"),
+        ({"gps_fix": ""}, "GPS fix"),
         ({"prearm_ok": False, "prearm_messages": ["PreArm: Compass not calibrated"]}, "Pre-arm"),
         ({"prearm_ok": False}, "Pre-arm"),
         ({"prearm_ok": None}, "Pre-arm"),
-        ({"battery_v": None}, "BATTERY voltage"),
-        ({"battery_v": 22.0}, "NOT FULL"),
-        ({"battery_cells": 4}, "CELL COUNT"),
         ({"stale": ["GPS"]}, "OLD or missing"),
         ({"airborne": "AIR"}, "IN THE AIR"),
         ({"airborne": "UNKNOWN"}, "on the ground"),
-        ({"backup_params_unread": 3}, "3 left"),
-        ({"params": dict(kw["params"], ARMING_CHECK=0.0)}, "ARMING_CHECK"),
-        ({"params": dict(kw["params"], FS_GCS_ENABLE=0.0)}, "FS_GCS_ENABLE"),
-        ({"params": dict(kw["params"], SYSID_MYGCS=255.0)}, "SYSID_MYGCS"),
         ({"other_link_ok": False, "other_armed": True}, "Drone 2 must be"),
-        ({"battery_pct": 80.0}, "Battery 80%"),
-        ({"params": {"FENCE_ENABLE": 0.0, "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0}}, "Fence"),
-        ({"params": {"FENCE_ENABLE": 1.0, "FS_THR_ENABLE": 0.0, "BATT_FS_LOW_ACT": 2.0}}, "Radio failsafe is OFF"),
-        ({"params": {"FENCE_ENABLE": 1.0, "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 0.0}}, "Low battery failsafe is OFF"),
-        ({"backup_full": False}, "Full parameter backup"),
-        ({"backup_ts_str": "2020-01-01 10:00:00"}, "Full parameter backup"),
         ({"other_link_ok": True, "other_armed": True}, "Drone 2 must be disconnected or disarmed"),
     ]
-    for patch, needle in cases:
-        c = dict(kw)
-        c.update(patch)
-        ok_c, miss_c = sfl.evaluate_single_flight_lock(**c)
-        assert not ok_c, f"Expected lock for {patch}"
-        assert any(needle in m for m in miss_c), f"Expected '{needle}' in {miss_c}"
+    for name, bads in (("ARMING_CHECK", (0.0, 11774.0, None)), ("FS_GCS_ENABLE", (0.0, None)), ("SYSID_MYGCS", (255.0, None)),
+                       ("FENCE_ENABLE", (0.0, None)), ("FS_THR_ENABLE", (0.0, None)), ("BATT_FS_LOW_ACT", (0.0, None))):
+        for bad in bads:
+            p = {k: v for k, v in dict(kw["params"], **{name: bad}).items() if v is not None}
+            blockers.append(({"params": p, "backup_params": dict(p)}, name))
+    old = sfl.DroneConfirmationState(sticks_ts="2020-01-01 10:00:00", loiter_ts=kw["conf_state"].loiter_ts)
+    old2 = sfl.DroneConfirmationState(sticks_ts=kw["conf_state"].sticks_ts)
+    warnings = [
+        ({"medium": "USB", "hm30_confirmed": False}, "HM30 radio"),
+        ({"continuous_link_s": 59.0}, "59s / 60s"),
+        ({"satellites": 9}, "Satellites 9 < 10"),
+        ({"satellites": None}, "Satellites 0"),
+        ({"hdop": 2.0}, "HDOP 2.00"),
+        ({"hdop": None}, "HDOP"),
+        ({"battery_v": None}, "BATTERY voltage"),
+        ({"battery_v": 22.0}, "NOT FULL"),
+        ({"battery_cells": 4}, "CELL COUNT"),
+        ({"battery_pct": 80.0}, "Battery 80%"),
+        ({"battery_pct": None}, "Battery --"),
+        ({"backup_params_unread": 3}, "3 left"),
+        ({"backup_full": False}, "backup"),
+        ({"backup_ts_str": "2020-01-01 10:00:00"}, "backup"),
+        ({"params": dict(kw["params"], RTL_ALT=2500.0)}, "RTL_ALT"),
+        ({"conf_state": old}, "stick"),
+        ({"conf_state": old2}, "Loiter"),
+    ]
+    for patch, needle in blockers:
+        b, w = sfl.evaluate_single_flight(**dict(kw, **patch))
+        assert len(b) == 1 and needle in b[0] and w == [], (patch, b, w)
+        assert sfl.evaluate_single_flight_lock(**dict(kw, **patch)) == (False, b)
+    allw = {}
+    for patch, needle in warnings:
+        b, w = sfl.evaluate_single_flight(**dict(kw, **patch))
+        assert b == [] and len(w) == 1 and needle in w[0], (patch, b, w)
+        allw.update(patch)
+    allw["conf_state"] = sfl.DroneConfirmationState()
+    b, w = sfl.evaluate_single_flight(**dict(kw, **allw))
+    assert b == [] and len(w) >= 8, (b, w)
+    for patch, needle in blockers:                   # a blocker still blocks when every warning is active too
+        b, _w = sfl.evaluate_single_flight(**dict(kw, **dict(allw, **patch)))
+        assert any(needle in x for x in b), (patch, b)
 
-    # Unexplained param change
-    c = dict(kw)
-    c["params"] = dict(kw["params"])
-    c["params"]["RTL_ALT"] = 2500.0
-    ok_p, miss_p = sfl.evaluate_single_flight_lock(**c)
-    assert not ok_p and any("RTL_ALT" in m for m in miss_p), miss_p
+    # HM30 or the Jetson bridge over the network: never a blocker, no warning after the tick
+    net = dict(kw, medium="network", hm30_network=True)
+    assert sfl.evaluate_single_flight(**net) == ([], [])
+    for patch in ({"hm30_network": False}, {"hm30_confirmed": False}):
+        b, w = sfl.evaluate_single_flight(**dict(net, **patch))
+        assert b == [] and len(w) == 1 and "HM30 radio" in w[0], (patch, b, w)
+    for p in ("udpout:192.168.144.12:19856", "udpout:192.168.144.50:14555", "tcp:192.168.144.12:5760"):
+        assert logic.is_hm30_network_port(p), p
+    for p in ("", "udpin:192.168.144.158:14550", "udp:192.168.144.12:19856", "udpin:0.0.0.0:14550", "udpout:192.168.1.12:19856",
+              "udpout:127.0.0.1:14600", "udpout:192.168.144.12.evil.com:1", "udpout:192.168.144.255:14550",
+              "udpout:192.168.144.12", "udpout:192.168.144.12:0", "udpout:192.168.144.12:x", "/dev/ttyUSB0"):
+        assert not logic.is_hm30_network_port(p), p
 
-    # Stale sticks / loiter / expired unlock
-    c = dict(kw)
-    cs2 = sfl.DroneConfirmationState(
-        sticks_ts="2020-01-01 10:00:00",
-        loiter_ts=kw["conf_state"].loiter_ts,
-        unlock_ts=kw["conf_state"].unlock_ts,
-        unlock_mono=kw["now_mono"] - 301.0,
-        conn_epoch=1,
-    )
-    c["conf_state"] = cs2
-    ok_s, miss_s = sfl.evaluate_single_flight_lock(**c)
-    assert not ok_s
-    assert any("stick" in m for m in miss_s)
-    assert any("5-min" in m for m in miss_s)
-    print(f"PASS test_every_lock_condition ({len(cases) + 3} single-condition gates)", flush=True)
+    print(f"PASS test_every_lock_condition ({len(blockers)} blockers, {len(warnings)} warnings)", flush=True)
+
+
+def test_hm30_network_tick_through_the_real_pages():
+    """Tick on CONNECT opens only the HM30 line, and the tick never moves to another port."""
+    td = tempfile.mkdtemp(prefix="sf_net_")
+    hub = SharedDroneHub({1: "", 2: ""}, logger=cc.SessionLogger(td, {}), event_cb=lambda *_: None,
+                         on_first_takeoff=lambda *_: None)            # not started: nothing is sent
+    page, con = SingleFlightPage(hub), ConnectPage(hub, ports_config_path=os.path.join(td, "ports.json"))
+    try:
+        def hm30_line():
+            return any("HM30 radio" in m for m in page._checks_for(1)[1])
+        hub.connect_drone(1, "udpout:192.168.144.12:19856")
+        con.cards[1].set_port_and_baud("udpout:192.168.144.12:19856", 115200)
+        assert hm30_line()
+        con.cards[1].chk_hm30.setChecked(True)
+        assert hub.conn_info[1]["medium"] == "network" and not hm30_line()
+        assert not page._is_lock_open_for(1)[0], "the other locks must stay"
+        con.cards[1].chk_hm30.setChecked(False)
+        assert hm30_line()
+        con.cards[1].chk_hm30.setChecked(True)
+        hub.connect_drone(1, "udpout:192.168.144.50:14555")
+        assert hm30_line(), "the tick moved to another address"
+        hub.connect_drone(1, "udpout:10.0.0.5:14555")
+        hub.set_port_usb_meta(1, hm30_confirmed=True)
+        assert hm30_line(), "an address outside the HM30 network was accepted"
+    finally:
+        page.timer.stop(); con.timer.stop(); hub.stop()
+    print("PASS test_hm30_network_tick_through_the_real_pages", flush=True)
 
 
 def test_confirmation_resets_and_control_classification():
     now_m = 500.0
     ts = sfl.now_timestamp_str()
-    st = sfl.DroneConfirmationState(sticks_ts=ts, loiter_ts=ts, unlock_ts=ts, unlock_mono=now_m, conn_epoch=1)
+    st = sfl.DroneConfirmationState(sticks_ts=ts, loiter_ts=ts, conn_epoch=1)
 
     # Reconnect clears all
-    why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=False, now_mono=now_m + 1)
-    assert why == "reconnected" and st.sticks_ts is None and st.loiter_ts is None and st.unlock_ts is None
+    why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=False)
+    assert why == "reconnected" and st.sticks_ts is None and st.loiter_ts is None
 
     # Param change clears all
-    st = sfl.DroneConfirmationState(sticks_ts=ts, loiter_ts=ts, unlock_ts=ts, unlock_mono=now_m, conn_epoch=2)
-    why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=False, param_changed=True, now_mono=now_m + 1)
-    assert why == "parameter changed" and st.sticks_ts is None and st.unlock_ts is None
+    st = sfl.DroneConfirmationState(sticks_ts=ts, loiter_ts=ts, conn_epoch=2)
+    why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=False, param_changed=True)
+    assert why == "parameter changed" and st.sticks_ts is None
 
-    # Landing / disarm clears unlock
-    st = sfl.DroneConfirmationState(sticks_ts=ts, loiter_ts=ts, unlock_ts=ts, unlock_mono=now_m, conn_epoch=2, was_armed=True, had_flight_seen=True)
-    why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=True, now_mono=now_m + 20)
-    assert why == "landed/disarmed" and st.unlock_ts is None
-
-    # 5-min expiry clears unlock
-    st = sfl.DroneConfirmationState(sticks_ts=ts, loiter_ts=ts, unlock_ts=ts, unlock_mono=now_m, conn_epoch=2)
-    why = sfl.check_and_expire_confirmations(st, conn_epoch=2, armed=False, had_flight=False, now_mono=now_m + 305)
-    assert "expired" in why and st.unlock_ts is None
 
     # PILOT HAS CONTROL vs FAILSAFE, from the modes the drone reports
     def flying():
@@ -447,15 +479,19 @@ def test_small_mission_and_part_a_limits():
     b_far, w_far = sfl.validate_small_mission(home[0], home[1], [(-35.3623, 149.1654)], 6.0, 3.0, params_ok, fence_poly=fence)
     assert b_far == [] and len(w_far) == 1, (b_far, w_far)
 
-    # Blocks: height > FENCE_ALT_MAX - 2, outside fence, 0 wps, 7 wps
-    b_alt, _ = sfl.validate_small_mission(home[0], home[1], wp_in, 29.0, 3.0, params_ok, fence_poly=fence)
+    # Only warnings: height near or above FENCE_ALT_MAX, outside fence, 7 waypoints. 0 waypoints is no mission.
+    b0, b_alt = sfl.validate_small_mission(home[0], home[1], wp_in, 29.0, 3.0, params_ok, fence_poly=fence)
     assert any("FENCE_ALT_MAX" in b for b in b_alt), b_alt
-    b_out, _ = sfl.validate_small_mission(home[0], home[1], [(-35.3600, 149.1652)], 6.0, 3.0, params_ok, fence_poly=fence)
+    assert b0 == []
+    b0, b_over = sfl.validate_small_mission(home[0], home[1], wp_in, 31.0, 3.0, params_ok, fence_poly=fence)
+    assert b0 == [] and any("the drone will hit its own fence and trigger its fence action" in w for w in b_over), b_over
+    b0, b_out = sfl.validate_small_mission(home[0], home[1], [(-35.3600, 149.1652)], 6.0, 3.0, params_ok, fence_poly=fence)
     assert any("polygon fence" in b for b in b_out), b_out
+    assert b0 == []
     b_0, _ = sfl.validate_small_mission(home[0], home[1], [], 6.0, 3.0, params_ok, fence_poly=fence)
     assert b_0
-    b_7, _ = sfl.validate_small_mission(home[0], home[1], wp_in * 4, 6.0, 3.0, params_ok, fence_poly=fence)
-    assert any("At most 6" in b for b in b_7), b_7
+    b0, b_7 = sfl.validate_small_mission(home[0], home[1], wp_in * 4, 6.0, 3.0, params_ok, fence_poly=fence)
+    assert b0 == [] and any("7 waypoints" in b or "8 waypoints" in b for b in b_7), b_7
 
     # Link loss behavior text
     t_cont = sfl.describe_gcs_link_loss_behavior({"FS_GCS_ENABLE": 1, "FS_OPTIONS": 18, "RTL_ALT": 1500})
@@ -469,6 +505,7 @@ def main():
     app = QApplication.instance() or QApplication(sys.argv)
     test_usb_vs_hm30_detection()
     test_every_lock_condition()
+    test_hm30_network_tick_through_the_real_pages()
     test_confirmation_resets_and_control_classification()
     test_sound_and_auto_disarm_isolation()
     test_warning_rate_limit_and_log_rotation()

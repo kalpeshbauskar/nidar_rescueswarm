@@ -206,7 +206,8 @@ def test_service_pure_logic():
     assert not sl.check_arm_allowed(1, s2, s1, True)[0]   # peer armed
     assert not sl.check_arm_allowed(1, s2, s2, False)[0]  # prop tick missing
     now_m = time.monotonic()
-    assert not sl.check_motor_test_allowed(s2, True, now_m - 301.0, 5.0, 1.0, now_m)[0]  # 5 min expired
+    assert sl.check_motor_test_allowed(s2, True, now_m - 3600.0, 5.0, 1.0, now_m)[0]     # the tick has no timer
+    assert not sl.check_motor_test_allowed(s2, False, None, 5.0, 1.0, now_m)[0]          # but it is needed
     assert sl.check_motor_test_allowed(s2, True, now_m, 15.0, 1.0, now_m)[0]             # default 15% allowed
     assert sl.check_motor_test_allowed(s2, True, now_m, 25.0, 3.0, now_m)[0]             # allowed with warning
     assert "above normal range" in sl.check_motor_test_warning(25.0, 3.0)

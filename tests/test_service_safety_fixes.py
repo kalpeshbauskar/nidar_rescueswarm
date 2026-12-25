@@ -45,7 +45,7 @@ def _make_hub(tmp):
 
 
 def test_1_per_drone_prop_tick_and_arm_expiry(app):
-    print("[1/8] Prop tick per drone, cleared on switch/disconnect/5min, ARM uses same rule...", flush=True)
+    print("[1/8] Prop tick per drone, cleared on switch/disconnect, ARM uses same rule...", flush=True)
     with tempfile.TemporaryDirectory() as td:
         hub, logger = _make_hub(td)
         sp = ServicePage(hub, backup_dir=td)
@@ -55,12 +55,13 @@ def test_1_per_drone_prop_tick_and_arm_expiry(app):
         sp.select_drone(2)
         assert not sp.chk_props_off.isChecked(), "FAIL(1): chk_props_off stayed checked after select_drone(2)"
 
-        # check_arm_allowed MUST also enforce the 5-minute expiry (same rule as motor test)
+        # EXPERT MODE: the tick has no timer, but without a tick bench ARM stays refused
         s1 = hub.service_snapshot(1)
         s2 = hub.service_snapshot(2)
         now_m = time.monotonic()
-        ok_arm, _ = sl.check_arm_allowed(1, s1, s2, True, prop_tick_ts=now_m - 301.0, now_mono=now_m)
-        assert not ok_arm, "FAIL(1): check_arm_allowed accepted expired (>5 min) prop tick"
+        ok_arm, _ = sl.check_arm_allowed(1, s1, s2, True, prop_tick_ts=now_m - 3600.0, now_mono=now_m)
+        assert ok_arm, "FAIL(1): the prop tick expired by time"
+        assert not sl.check_arm_allowed(1, s1, s2, False, prop_tick_ts=None)[0], "FAIL(1): armed without the tick"
         sp.timer.stop()
         logger.close()
     print("  PASS(1)", flush=True)

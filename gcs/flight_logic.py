@@ -14,6 +14,7 @@ import os
 import shutil
 import time
 
+from gcs import error_help
 from gcs import single_flight_logic as sfl
 
 BATTERY_CFG_PATH = os.path.expanduser("~/.nidar_gcs/battery_cfg.json")
@@ -397,6 +398,9 @@ def bearing_and_arrow(lat1: float, lon1: float, lat2: float, lon2: float) -> tup
 def translate_prearm_message(raw: str) -> tuple:
     """Translate an ArduCopter PreArm message into (plain_english, what_to_do)."""
     txt = (raw or "").strip()
+    known = error_help.explain_drone_text(txt)
+    if known:
+        return known
     low = txt.lower()
     if "compass" in low or "mag" in low:
         return ("Compass / magnetometer check failed", "Move away from metal/power lines or calibrate compass on SERVICE page.")

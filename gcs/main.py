@@ -257,6 +257,7 @@ class GcsMainWindow(QMainWindow):
         self.fly_page.launch_finished.connect(self._on_launch_finished)
         self.check_page.kits_reloaded_confirmed.connect(self._on_kits_reloaded)
 
+        self.single_flight_page.goto_page.connect(self._goto_page)
         self.tabs.addTab(self.connect_page, "CONNECT")
         self.tabs.addTab(self.plan_page, "PLAN")
         self.tabs.addTab(self.check_page, "CHECK")
@@ -267,6 +268,16 @@ class GcsMainWindow(QMainWindow):
         root.addWidget(self.tabs, stretch=1)
 
         self.setCentralWidget(central)
+
+    def _goto_page(self, name: str, did: int):
+        """A button in the SINGLE FLIGHT checklist opens the page where that line can be fixed."""
+        if name == "THE OTHER DRONE":
+            return self.single_flight_page.select_drone(2 if did == 1 else 1)
+        if name.startswith("SERVICE"):
+            self.service_page.select_drone(did)
+            self.service_page.subtabs.setCurrentIndex(0 if "1." in name else 1)
+            return self.tabs.setCurrentWidget(self.service_page)
+        self.tabs.setCurrentWidget({"CONNECT": self.connect_page, "FLY": self.fly_page}.get(name, self.check_page))
 
     def _post_event(self, source: str, message: str):
         ts = time.strftime("%H:%M:%S")

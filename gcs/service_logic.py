@@ -10,7 +10,7 @@ Implements:
   - Plain-English parameter units (RTL_ALT 800 = '8 m', WPNAV_SPEED 300 = '3 m/s')
   - Safety warnings (RTL_ALT vs FENCE_ALT_MAX, RTL_ALT < 8 m, battery/radio failsafe off)
   - ArduPilot param file parser (rejects PX4 files) & protected param guards
-  - Arm, motor test (<=10%, <=2s, 5-min prop-off expiry), calibration & failsafe helpers
+  - Arm, motor test (<=10%, <=2s, prop-off tick), calibration & failsafe helpers
 """
 import json
 import os
@@ -33,7 +33,6 @@ MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN = 246
 MOTOR_TEST_DEFAULT_THROTTLE_PCT = 15.0
 MOTOR_TEST_NORMAL_THROTTLE_PCT = 20.0
 MOTOR_TEST_NORMAL_DURATION_S = 2.0
-PROP_TICK_EXPIRY_S = 5 * 60.0
 AUTO_DISARM_TIMEOUT_S = 30.0
 
 PARAM_NORMAL_RANGES = {
@@ -391,16 +390,13 @@ def format_profile_preview(diffs: list) -> str:
 def check_arm_allowed(did: int, self_snap: dict, peer_snap: dict,
                       prop_removed_checked: bool, prop_tick_ts: float = None,
                       now_mono: float = None, mission_locked: bool = False) -> tuple:
-    """Bench ARM checks: prop-off tick (<= 5 min), peer disarmed, not mission_locked, link active."""
-    now = now_mono if now_mono is not None else time.monotonic()
+    """Bench ARM checks: prop-off tick (no timer; cleared on disconnect or reboot), peer disarmed, not mission_locked, link active."""
     if mission_locked:
         return False, "BLOCKED: Mission is locked."
     if not self_snap or not self_snap["telemetry"].get("link_ok"):
         return False, "DISCONNECTED — cannot arm."
     if not prop_removed_checked or prop_tick_ts is None:
         return False, "Tick 'PROPELLERS ARE REMOVED' for this drone first."
-    if (now - prop_tick_ts) > PROP_TICK_EXPIRY_S:
-        return False, "Propeller-removed confirmation expired (> 5 min). Tick again."
     if self_snap["telemetry"].get("armed"):
         return False, f"Drone {did} is already armed."
     if peer_snap and peer_snap["telemetry"].get("armed"):
@@ -443,7 +439,6 @@ def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
                              peer_snap: dict = None, mission_locked: bool = False) -> tuple:
     """Keep hard safety blocks (props off, disarmed, peer disarmed, connected, mission lock).
     Allow any throttle (0-100%] and duration (>0) that the drone accepts."""
-    now = now_mono if now_mono is not None else time.monotonic()
     if mission_locked:
         return False, "BLOCKED: Mission is locked."
     if not self_snap or not self_snap["telemetry"].get("link_ok"):
@@ -454,8 +449,6 @@ def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
         return False, "BLOCKED: Other drone is currently ARMED."
     if not prop_removed_checked or prop_tick_ts is None:
         return False, "Tick 'PROPELLERS ARE REMOVED' for this drone first."
-    if (now - prop_tick_ts) > PROP_TICK_EXPIRY_S:
-        return False, "Propeller-removed confirmation expired (> 5 min). Tick again."
     if throttle_pct <= 0 or throttle_pct > 100.0:
         return False, f"Throttle {throttle_pct:.0f}% must be in (0, 100]%."
     if duration_s <= 0:

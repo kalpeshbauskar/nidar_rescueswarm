@@ -51,6 +51,9 @@ def _box(_parent, title, text, *a, **k):
 
 for _n in ("warning", "critical", "question", "information"):
     setattr(QMessageBox, _n, staticmethod(_box))
+SingleFlightPage._rf_real_ask = SingleFlightPage._ask_fly_anyway
+SingleFlightPage._ask_fly_anyway = lambda self, did, what, warns: _box(
+    self, f"{what} WARNINGS", "\n".join(f"- {w}" for w in warns)) == QMessageBox.Yes
 
 
 def pump(s, until=None):
@@ -115,16 +118,14 @@ class Rig:
             pump(0.6)
             self.page._on_confirm_sticks()
             self.page._on_confirm_loiter()
-            self.unlock()
         ok = pump(8, lambda: self.page._is_lock_open_for(1)[0])
         assert ok, f"lock never opened: {self.page._is_lock_open_for(1)[1]}"
 
-    def unlock(self):
-        self.page.ed_unlock_name.setText("DRONE 1")
-        self.page._on_unlock_clicked()
-
     def missing(self):
         return "\n".join(self.page._is_lock_open_for(1)[1])
+
+    def warned(self):
+        return "\n".join(self.page._checks_for(1, "TAKE OFF")[1])
 
     def fly(self, alt=5.0):
         self.page.sp_alt.setValue(alt)
@@ -192,7 +193,6 @@ def test_f01_takeoff_refused_while_pilot_takes_over():
         r.d.refuse.add(22)
         r.d.hb_delay_s = 1.4
         pump(5)                      # the delay itself looks like a short link loss: wait until steady
-        r.unlock()
         r.d.on_cmd = lambda c, m: r.d.pilot("LOITER") if c == 22 else None
         r.page._on_takeoff_clicked()
         assert pump(12, lambda: r.d.pilot_took_at is not None), r.status
@@ -344,10 +344,10 @@ def test_f03_reboot_with_new_battery_closes_lock():
         r.d.reboot()
         r.d.mode, r.d.volts, r.d.pct, r.d.sats = 5, 22.0, 40, 6
         pump(9)
-        ok, miss = r.page._is_lock_open_for(1)
-        assert not ok, "lock still open on data from before the reboot"
         assert pump(8, lambda: r.hub.drones[1].snapshot()["battery_pct"] == 40), "streams never requested again"
-        assert "unlock" in r.missing(), "typed unlock survived a reboot"
+        w = r.warned()       # battery and tests only warn, but never from data before the reboot
+        assert "Battery 40%" in w and "BATTERY NOT FULL" in w and "Satellites 6" in w, w
+        assert "stick" in w and "Loiter" in w, "pilot tests survived a reboot"
     finally:
         r.close()
 
@@ -388,8 +388,9 @@ def test_f04_real_drone_on_localhost_gets_full_locks():
     page = SingleFlightPage(hub)
     try:
         pump(5)
-        ok, miss = page._is_lock_open_for(1)
-        assert not ok and any("HM30" in m for m in miss), f"real drone treated as simulator: {miss}"
+        blocks, warns = page._checks_for(1)       # a simulator never gets the HM30 line
+        assert any("HM30" in m for m in warns), f"real drone treated as simulator: {blocks} {warns}"
+        assert hub.get_conn_snapshot(1)["medium"] != "simulator" and not hub.is_proven_sim(1)
         hub.ports[2] = "udpin:127.0.0.1:1"
         assert not MissionLauncher(hub, True).is_allowed(), "START MISSION allowed on a real drone"
         up_ok, msg = hub.upload_plan(1, {"mission": {"items": []}})
@@ -402,7 +403,8 @@ def test_f04_real_sitl_like_drone_is_a_simulator():
     r = Rig(real=False, volts=12.6)
     try:
         assert r.page._is_lock_open_for(1)[0], r.missing()
-        assert r.hub.get_conn_snapshot(1)["medium"] == "simulator"
+        assert pump(6, lambda: r.hub.get_conn_snapshot(1)["medium"] == "simulator")
+        assert r.page._is_lock_open_for(1)[0], r.missing()
     finally:
         r.close()
 
@@ -421,7 +423,7 @@ def test_f05_old_backup_or_changed_param_keeps_lock():
     try:
         r.d.params["RTL_ALT"] = 3000.0
         r.hub.refresh_params(1)
-        assert pump(4, lambda: "RTL_ALT" in r.missing()), r.missing()
+        assert pump(4, lambda: "RTL_ALT" in r.warned()), r.warned()
         r.d.params["RTL_ALT"] = 1500.0
         r.hub.refresh_params(1)
         pump(1)
@@ -429,7 +431,7 @@ def test_f05_old_backup_or_changed_param_keeps_lock():
             os.remove(os.path.join(sl.DEFAULT_BACKUP_DIR, f))
         r.backup(when=time.time() - 86400)
         pump(0.5)
-        assert "backup" in r.missing().lower(), r.missing()
+        assert "backup" in r.warned().lower(), r.warned()
     finally:
         r.close()
 
@@ -439,7 +441,7 @@ def _param_lock(name, bad, word):
     try:
         r.backup()
         pump(0.6)
-        r.page._on_confirm_sticks(); r.page._on_confirm_loiter(); r.unlock()
+        r.page._on_confirm_sticks(); r.page._on_confirm_loiter()
         pump(2.5)
         assert word in r.missing(), f"{name}={bad} accepted: {r.missing()!r}"
     finally:
@@ -464,7 +466,6 @@ def test_f06_takeoff_or_start_while_hovering_sends_nothing():
     try:
         upload_mission(r)
         r.fly()
-        r.unlock()
         t = time.monotonic()
         r.page._on_takeoff_clicked()
         pump(3)
@@ -507,12 +508,13 @@ def test_f08_lock_checked_again_after_warning_box():
         r.page.sp_alt.setValue(15.0)
 
         def expire(title):
-            if "Height" in title:
-                r.page._conf[1].reset()
+            if "WARNINGS" in title:
+                r.d.fix = 2
+                pump(2)
         ANSWER["hook"] = expire
         r.page._on_takeoff_clicked()
         pump(3)
-        assert r.d.flight_cmds() == [], f"took off on an expired unlock: {r.d.flight_cmds()}"
+        assert r.d.flight_cmds() == [], f"took off without a GPS fix: {r.d.flight_cmds()}"
     finally:
         r.close()
 
@@ -553,15 +555,18 @@ def test_f09_height_is_kept_per_drone():
         r.close()
 
 
-def test_f09_moved_drone_blocks_start():
+def test_f09_moved_drone_is_shown_before_start():
     r = Rig()
     try:
         upload_mission(r)
         r.d.lat += 20 / 111320.0
         pump(1.5)
+        BOXES.clear()
+        ANSWER["value"] = QMessageBox.No                 # CANCEL
         r.page._on_sm_start()
         pump(3)
-        assert r.d.flight_cmds() == [], "started: would land 20 m away from where it took off"
+        assert len(BOXES) == 1 and "20 m from the uploaded launch point" in BOXES[0][1], BOXES
+        assert r.d.flight_cmds() == [], "started after CANCEL"
     finally:
         r.close()
 
@@ -634,7 +639,7 @@ def test_c_battery_never_skipped_on_real_drone():
             continue
         try:
             pump(2)
-            assert "BATTERY" in r.missing(), f"{kw}: {r.missing()}"
+            assert "BATTERY" in r.warned(), f"{kw}: {r.warned()}"
         finally:
             r.close()
 
@@ -646,14 +651,14 @@ def test_c_missing_voltage_or_wrong_cell_count_locks():
             r.hub.drones[1].battery_v = None
         r.d._due = (lambda f: lambda mid, now: mid != 1 and f(mid, now))(r.d._due)
         pump(7)
-        assert "BATTERY" in r.missing().upper(), "no voltage: check skipped"
+        assert "BATTERY" in r.warned().upper(), "no voltage: check skipped"
     finally:
         r.close()
     fl.save_battery_cells({1: 4, 2: 4}, fl.BATTERY_CFG_PATH)
     r = Rig(ready=False, volts=22.0)          # empty 6S pack, app set to 4S = 5.5 V/cell
     try:
         pump(2)
-        assert "BATTERY" in r.missing().upper(), "impossible 5.5 V/cell accepted as full"
+        assert "BATTERY" in r.warned().upper(), "impossible 5.5 V/cell accepted as full"
     finally:
         r.close()
         os.remove(fl.BATTERY_CFG_PATH)
@@ -809,7 +814,7 @@ def test_b_ready_never_hides_red_or_unmeasured():
 def test_c_simulator_battery_is_not_called_empty():
     r = Rig(real=False, volts=12.6)
     try:
-        assert pump(6, lambda: "SIM_BATT_VOLTAGE" in r.hub.service_snapshot(1)["params"])
+        assert pump(15, lambda: "SIM_BATT_VOLTAGE" in r.hub.service_snapshot(1)["params"])
         pump(0.6)
         t = r.page.live_panel.lbl_batt.text()
         assert "NOT FULL" not in t and "4.20V/cell" in t, t

@@ -19,6 +19,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import control_centre as cc
+from gcs import error_help
 from gcs import logic
 from gcs import rtk
 from gcs import single_flight_logic as sfl
@@ -615,7 +616,7 @@ class SharedDroneHub:
 
                 if was_link_ok and not drone.is_link_ok(now):
                     was_link_ok = False
-                    self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s)")
+                    self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s). Check drone power, HM30 units and antennas")
                     self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)", drone_id=did)
                 # Auto-reconnect on serial/TCP if nothing at all arrives for > 8 s
                 if (not port.lower().startswith("udp")) and (now - max(last_rx_any, opened_at)) > 8.0:
@@ -1338,6 +1339,48 @@ class SharedDroneHub:
         except Exception:
             return False
 
+    def read_all_params_fresh(self, did: int, timeout: float = 90.0, stall_s: float = 3.0) -> tuple:
+        """Read EVERY parameter again from the drone (blocking; never call it on the screen thread).
+
+        Values that were already in memory do not count: each one must arrive again after this call.
+        Returns (params or None, expected_count, connection number, message)."""
+        def state():
+            with self._service_lock[did]:
+                sd = self.service_data[did]
+                return dict(sd["param_rx_seq"]), int(sd["param_total_count"]), int(sd["conn_epoch"])
+
+        start, _, epoch = state()
+        conn = self.conns.get(did)
+        if conn is None or not self.drones[did].is_link_ok() or not self.request_all_params(did):
+            return None, 0, epoch, "NO LINK"
+        deadline = time.monotonic() + timeout
+        best, moved, total = 0, time.monotonic(), 0
+        while time.monotonic() < deadline:
+            with self._param_cond[did]:
+                self._param_cond[did].wait(timeout=0.15)
+            seq, total, ep = state()
+            if ep != epoch:
+                return None, total, epoch, "The connection restarted while reading"
+            fresh = {n for n, s in seq.items() if s > start.get(n, 0)}
+            now = time.monotonic()
+            if total > 0 and len(fresh) >= total:
+                with self.check_states[did].lock:
+                    cur = dict(self.check_states[did].params)
+                if fresh <= set(cur):
+                    return {n: cur[n] for n in fresh}, total, epoch, "OK"
+            if len(fresh) > best:
+                best, moved = len(fresh), now
+            elif now - moved > stall_s:
+                # Replies were lost: ask again for the few we know by name, else for the whole list
+                moved = now
+                known = [n for n in start if n not in fresh]
+                if 0 < len(known) <= 40 and len(fresh) + len(known) >= total > 0:
+                    for n in known:
+                        self._send_param_read(conn, did, did, n)
+                else:
+                    self.request_all_params(did)
+        return None, total, epoch, f"Only {best} of {total or '?'} parameters arrived in {timeout:.0f} s"
+
     def set_param_verified(self, did: int, name: str, value: float, timeout: float = 2.0):
         """Write ONE parameter via PARAM_SET, read back PARAM_VALUE, and compare.
 
@@ -1566,6 +1609,27 @@ class SharedDroneHub:
                 "imbalance_dur_s": (time.monotonic() - sd["imbalance_since"]) if sd["imbalance_since"] else 0.0,
             }
         return snap
+
+    def explain_failure(self, did: int, cmd_id: int, why: str, since_mono: float, label: str = "",
+                        wait_s: float = 0.7) -> str:
+        """Why a command failed, using what the drone said after since_mono. Only reads; waits up to wait_s,
+        because the drone's text often arrives just AFTER its answer. Never call it before a safety action."""
+        def texts():
+            with self._service_lock[did]:
+                rows = list(self.service_data[did]["statustexts_mono"])
+            return [t for ts, t in rows if ts >= since_mono and error_help.is_reason_text(cmd_id, t)]
+
+        answered = why not in ("NO LINK", "SEND ERR", "CANCELLED")
+        end = time.monotonic() + (wait_s if answered else 0.0)
+        found = texts()
+        while time.monotonic() < end and self.running:
+            time.sleep(0.05)
+            found = texts()
+        with self._service_lock[did]:
+            rc = list(self.service_data[did]["rc_channels"])
+        out = error_help.explain_failure(cmd_id, why, found, label=label, rc=rc)
+        self.logger.log_message(f"D{did}_WHY", out, drone_id=did)
+        return out
 
     def run_prearm_checks(self, did: int) -> tuple:
         """Send MAV_CMD_RUN_PREARM_CHECKS (401) on the single shared connection."""
@@ -2283,7 +2347,7 @@ class SharedDroneHub:
                 raise RuntimeError(f"Pixhawk stopped answering during {label} upload.")
             if r.get_type() == "MISSION_ACK":
                 if r.type != M.MAV_MISSION_ACCEPTED:
-                    raise RuntimeError(f"Pixhawk refused {label} (code {r.type}).")
+                    raise RuntimeError(f"Pixhawk refused {label} ({error_help.mission_result_text(r.type)}).")
                 if progress_cb:
                     progress_cb(int(base_pct + span_pct), f"{label} ACK OK")
                 return
