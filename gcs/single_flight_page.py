@@ -1,4 +1,5 @@
 """SINGLE DRONE FLIGHT page for first real-drone supervised flights & SITL testing."""
+import html
 import math
 import threading
 import time
@@ -24,6 +25,7 @@ from gcs.mission_record import warning_text
 from gcs import error_help
 from gcs import flight_logic as fl
 from gcs import logic
+from gcs import motor_test as mt
 from gcs.live_panel import LiveTelemetryPanel
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
@@ -753,7 +755,7 @@ class SingleFlightPage(QWidget):
     def _checks_for(self, did: int, what: str = "") -> tuple:
         """(blockers, warnings) now. what = 'TAKE OFF' or 'START MISSION' adds the warnings of that action."""
         blocks, warns = self._basic_checks(did)
-        warns += self._action_warnings(did, what)
+        warns = mt.flight_warnings(did) + warns + self._action_warnings(did, what)
         if not self.chk_expert.isChecked():
             blocks, warns = blocks + [f"{w} (EXPERT MODE is off)" for w in warns], []
         return blocks, warns
@@ -872,6 +874,12 @@ class SingleFlightPage(QWidget):
                           f"{what} DRONE {did} with {len(warns)} warning(s):\n\n" + "\n".join(f"- {w}" for w in warns),
                           parent=self)
         box.setTextFormat(Qt.PlainText)
+        red = [w for w in warns if w.startswith(mt.WARNING_PREFIX)]
+        if red:                             # the same text, with the motor fault in red
+            box.setTextFormat(Qt.RichText)
+            box.setText("<br>".join(
+                f'<span style="color:{theme.BLOCKED}"><b>{html.escape(x)}</b></span>' if x[2:] in red else html.escape(x)
+                for x in box.text().split("\n")))
         # One role for all, so that every desktop keeps this order
         again = box.addButton("RE-UPLOAD FROM HERE", QMessageBox.ActionRole) if offer_reupload else None
         fly = box.addButton("FLY ANYWAY", QMessageBox.ActionRole)

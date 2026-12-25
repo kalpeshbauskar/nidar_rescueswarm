@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 )
 
 from gcs import mission_record as mr
+from gcs import motor_test as mt
 from gcs import theme
 import control_centre as cc
 
@@ -108,6 +109,9 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
         lines.append(f"  {ktag} -> {k['label']} ({k['time_text']})")
     lines += ["", f"--- MANUAL INTERVENTIONS, FAILSAFES, ABORTS, LINK LOSSES ({len(events)}) ---"]
     lines += [f"  {e['ts_utc']}  {_who(e['drone'])}  {e['kind']}: {e['what']}" for e in events]
+    tests = extra.get("motor_tests") or {}
+    report["motor_tests"] = [t for t in tests.values() if t]
+    lines += ["", "--- MOTOR TESTS (BENCH, NO PROPELLERS) ---"] + (mt.report_lines(tests) or ["  none saved"])
     return report, "\n".join(lines) + "\n"
 
 
@@ -126,6 +130,7 @@ class ReportPage(QWidget):
         self._auto_saved = False
         self._last_snapshot = None
         self._shown_events = []
+        self._shown_motors = []
         self._build_ui()
 
     def _build_ui(self):
@@ -190,6 +195,13 @@ class ReportPage(QWidget):
         self.event_table = self._make_table(["TIME (UTC)", "DRONE", "TYPE", "WHAT"])
         self.event_table.setMinimumHeight(120)
         root.addWidget(self.event_table, stretch=1)
+
+        mh = QLabel("MOTOR TESTS (BENCH, NO PROPELLERS)")
+        theme.style(mh, tone="info")
+        root.addWidget(mh)
+        self.motor_table = self._make_table(["DRONE", "DATE", "MOTOR", "RESULT", "CURRENT", "VIBRATION", "SETTING", "NOTE"])
+        self.motor_table.setMinimumHeight(190)
+        root.addWidget(self.motor_table)
 
     @staticmethod
     def _make_table(headers: list) -> QTableWidget:
@@ -304,6 +316,19 @@ class ReportPage(QWidget):
                     if c == 2:
                         it.setForeground(QColor(theme.BLOCKED if e["kind"] == mr.MANUAL else theme.CHECK))
                     self.event_table.setItem(row, c, it)
+
+        rows = mt.report_rows((extra or {}).get("motor_tests"))
+        if rows != self._shown_motors:
+            self._shown_motors = rows
+            self.motor_table.setRowCount(len(rows))
+            for row, (*vals, note, setting) in enumerate(rows):
+                for c, v in enumerate(vals + [setting, note]):
+                    it = QTableWidgetItem(v)
+                    if c == 3:
+                        it.setForeground(QColor({mt.OK: theme.READY, mt.NOT_OK: theme.BLOCKED}.get(v, theme.CHECK)))
+                    elif c == 7 and "hint:" in v:
+                        it.setForeground(QColor(theme.CHECK))
+                    self.motor_table.setItem(row, c, it)
 
         # Auto-save once both drones finish (actually landed/disarmed) after flying
         d1_fin = s1.get("mission_status") in ("LANDED", "ABORTED, LANDED") or (

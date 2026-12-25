@@ -44,7 +44,7 @@ MODE_REPEAT_S = 1.0          # LAND / RTL / ABORT are repeated this often until 
 MODE_WARN_S = 3.0            # after this long without the new mode, show NOT CONFIRMED
 SIM_PROOF_PARAM = "SIM_SPEEDUP"   # exists only in simulator builds (Parameters.cpp, AP_SIM_ENABLED)
 EXTRA_PARAMS = ("FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE", "FS_OPTIONS", "ARMING_CHECK", "SYSID_MYGCS",
-                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT")
+                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT", "FRAME_CLASS", "FRAME_TYPE")
 # Streams whose silence means "ask again" (a rebooted flight controller forgets every requested rate)
 WATCHED_STREAMS = ("position", "sys_status", "gps_raw", "rc", "landed_state")
 STREAM_SILENT_S = 4.0

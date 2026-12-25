@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (
 from gcs import theme
 from gcs import flight_logic as fl
 from gcs import logic
+from gcs import motor_test as mt
 
 STATUS_COLORS = {
     "green": theme.READY,
@@ -377,6 +378,9 @@ class CheckPage(QWidget):
                 is_simulator=(cs2.get("medium") == "simulator"),
                 rec_status=rec_st,
             )
+            for did, grp in ((1, grp1), (2, grp2)):         # a warning: it never changes READY
+                st, det = mt.check_row(did)
+                grp.append(("Motor Test", [("motor_test", "Motors on the bench", st, f"{st}: {det}")]))
             self.cards[1].apply_grouped_results(grp1)
             self.cards[2].apply_grouped_results(grp2)
             ready = bool(ready and ok1 and ok2)

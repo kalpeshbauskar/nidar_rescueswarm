@@ -47,6 +47,7 @@ from gcs.check_page import CheckPage
 from gcs.connect_page import ConnectPage
 from gcs.drone_hub import SharedDroneHub, is_local_127_endpoint
 from gcs import flight_logic as fl
+from gcs import motor_test as mt
 from gcs.fly_page import FlyPage
 from gcs.launcher import LAUNCH_DELAY_D2_S, MissionLauncher
 from gcs.plan_page import PlanPage
@@ -487,7 +488,8 @@ class GcsMainWindow(QMainWindow):
             mission_started_wall=self.mission_started_wall,
             mission_stopped_wall=self.mission_stopped_wall,
             extra={"areas": self.planned_area, "search_pct": self.fly_page.search_pct(s1, s2),
-                   "events": self.hub.record.rows()},
+                   "events": self.hub.record.rows(),
+                   "motor_tests": {d: mt.latest(d) for d in (1, 2)}},
         )
         n_ev = len(self.hub.record.rows())
         if n_ev != self._saved_events and self.mission_started_wall is not None and self.mission_stopped_wall is None:
@@ -654,7 +656,7 @@ class GcsMainWindow(QMainWindow):
         self.ui_timer.stop()
         self.connect_page.timer.stop()
         self.plan_page.live_timer.stop()
-        self.service_page.timer.stop()
+        self.service_page.shutdown()
         self.single_flight_page.timer.stop()
         self.rtk_manager.disconnect()
         self.launcher.cancel()

@@ -7,6 +7,8 @@ Rules copied from the ArduCopter 4.4.4 source (file names are in ~/ardupilot):
   - RTL / LAND while landed: motors stay in safe ground handling (mode_rtl.cpp)
   - SIM_* params exist only in simulator builds (Parameters.cpp, AP_SIM_ENABLED)
   - without a cell monitor BATTERY_STATUS puts the PACK voltage into cell 1 (GCS_Common.cpp)
+  - DO_MOTOR_TEST: param1 = test order; the drone reports itself ARMED while a motor turns and disarms at the
+    end; an unknown order is accepted and turns nothing; refused when armed off the ground (motor_test.cpp)
   - link_delay_s delays EVERYTHING the drone sends, in order, like a slow radio
 """
 import collections
@@ -32,7 +34,7 @@ SAFE_PARAMS = {
     "RALLY_INCL_HOME": 1.0, "RALLY_LIMIT_KM": 0.3,
     "FS_THR_ENABLE": 1.0, "BATT_FS_LOW_ACT": 2.0, "FS_GCS_ENABLE": 1.0, "FS_OPTIONS": 0.0,
     "GPS_HDOP_GOOD": 140.0, "FS_EKF_THRESH": 0.8, "BATT_LOW_VOLT": 21.0, "BATT_CAPACITY": 22000.0,
-    "ARMING_CHECK": 1.0, "SYSID_MYGCS": 254.0,
+    "ARMING_CHECK": 1.0, "SYSID_MYGCS": 254.0, "FRAME_CLASS": 1.0, "FRAME_TYPE": 1.0,
 }
 
 _real_factory = mavutil.mavlink_connection
@@ -82,6 +84,10 @@ class FakeCopter:
         self.ignore_mode_change = False  # ACK the mode command but never change mode
         self.on_cmd = None               # hook(cmd, msg) before handling
         self.cmds = []                   # (mono, cmd, p1, p2, p7)
+        self.motor = None                # (test order, throttle, end time) while a motor test runs
+        self.motor_log = []              # (mono, test order, throttle, seconds) of every accepted motor test
+        self.motor_amps = {}             # test order -> amps above idle
+        self.motor_vib = {}              # test order -> vibration
         self.pos_targets = []
         self.pilot_took_at = None
         self.rate = {}
@@ -178,8 +184,9 @@ class FakeCopter:
         if self.sats2 is not None and self._due(124, now):
             self._send(mv.gps2_raw_encode(0, self.fix, la, lo, 584000, 80, 100, 0, 0, self.sats2, 0, 0))
         if self._due(1, now):
+            amps = 0.5 + (self.motor_amps.get(self.motor[0], 0.6) if self.motor else 0.0)
             self._send(mv.sys_status_encode(GOOD_BITS, self.bits_enabled, self.bits_health, 100,
-                                            int(self.volts * 1000), 50, self.pct, 0, 0, 0, 0, 0, 0))
+                                            int(self.volts * 1000), int(amps * 100), self.pct, 0, 0, 0, 0, 0, 0))
         if self._due(245, now):
             ls = 1 if self.landed else (3 if vz else 2)
             self._send(mv.extended_sys_state_encode(0, ls))
@@ -188,7 +195,8 @@ class FakeCopter:
         if self._due(193, now):
             self._send(mv.ekf_status_report_encode(831, .05, .05, .05, .05, .05))
         if self._due(241, now):
-            self._send(mv.vibration_encode(0, 4, 4, 5, 0, 0, 0))
+            v = self.motor_vib.get(self.motor[0], 5.0) if self.motor else 0.2
+            self._send(mv.vibration_encode(0, v, v, v, 0, 0, 0))
         if self._due(242, now):
             self._send(mv.home_position_encode(int(LAT0 * 1e7), int(LON0 * 1e7), 584000, 0, 0, 0,
                                                [1, 0, 0, 0], 0, 0, 0))
@@ -198,7 +206,16 @@ class FakeCopter:
         if self._due(162, now):
             self._send(mv.fence_status_encode(0, 0, 0, 0))
 
+    def _stop_motor(self):
+        if self.motor:
+            self.motor, self.armed = None, False
+            self._send(self.conn.mav.statustext_encode(6, b"finished motor test"))
+
     def _physics(self, dt):
+        if self.motor:
+            if time.monotonic() >= self.motor[2]:
+                self._stop_motor()
+            return
         if not self.armed:
             return
         if self.mode == 4 and self.target_alt is not None:
@@ -235,6 +252,16 @@ class FakeCopter:
                 res = 4
             else:
                 self.armed = False
+        elif cid == 209:
+            if not self.landed:
+                res = 4
+            elif m.param4 <= 0:
+                self._stop_motor()
+            else:
+                now = time.monotonic()
+                self.motor = (int(m.param1), float(m.param3), now + float(m.param4))
+                self.motor_log.append((now, int(m.param1), float(m.param3), float(m.param4)))
+                self.armed = True
         elif cid == 22:
             if self.armed and self.landed and self.mode in USER_TAKEOFF_MODES:
                 self.target_alt = float(m.param7)

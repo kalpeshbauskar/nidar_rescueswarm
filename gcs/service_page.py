@@ -33,7 +33,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import motor_test as mt
 from gcs import theme
+from gcs.motor_picture import MotorPicture
 from gcs.mission_record import warning_text
 from gcs import error_help
 from gcs import service_logic as sl
@@ -61,11 +63,19 @@ def _card(title: str):
     return box, lay
 
 
+class _Choice(QComboBox):
+    """The mouse wheel scrolls the page and never changes an answer."""
+
+    def wheelEvent(self, ev):
+        ev.ignore()
+
+
 class ServicePage(QWidget):
     """Stage 3 SERVICE page (6 sub-tabs in order, safe at 1366x768)."""
 
     _async_result = pyqtSignal(str, bool, str, object)
     _log_dl_progress = pyqtSignal(int)
+    _motor_event = pyqtSignal(int, str, object, str)
 
     def __init__(self, hub, video_readers: dict = None,
                  backup_dir: str = sl.DEFAULT_BACKUP_DIR, parent=None):
@@ -95,6 +105,11 @@ class ServicePage(QWidget):
         self._test_records = {1: {}, 2: {}}
         self._log_entries = {1: [], 2: []}
         self._last_lock_state = {"connected": False, "writes_enabled": False}
+        self.motor_run = None
+        self._motor_rec = {1: mt.latest(1), 2: mt.latest(2)}
+        self._motor_now = ("", None, "")
+        self.motor_rows, self._motor_rows_for = {}, None
+        self._motor_event.connect(self._on_motor_event)
 
         self._async_result.connect(self._on_async_result)
         self._log_dl_progress.connect(lambda pct: self.prog_log.setValue(pct))
@@ -431,7 +446,14 @@ class ServicePage(QWidget):
         grid.setSpacing(8)
 
         # Arm & Motor Test
-        c_arm, l_arm = _card("BENCH ARM & MOTOR TEST (NO TAKEOFF BUTTON)")
+        c_arm, l_all = _card("BENCH ARM & MOTOR TEST (NO TAKEOFF BUTTON)")
+        side = QHBoxLayout()
+        l_all.addLayout(side)
+        self.motor_picture = MotorPicture()
+        side.addWidget(self.motor_picture, alignment=Qt.AlignTop)
+        l_arm = QVBoxLayout()
+        l_arm.setSpacing(6)
+        side.addLayout(l_arm, stretch=1)
         self.chk_props_off = QCheckBox("PROPELLERS ARE REMOVED (cleared on disconnect or reboot)")
         theme.style(self.chk_props_off, tone="check")
         self.chk_props_off.toggled.connect(self._on_props_toggled)
@@ -448,16 +470,42 @@ class ServicePage(QWidget):
         l_arm.addLayout(a_row)
 
         m_row = QHBoxLayout()
-        self.sp_motor_idx = QSpinBox(); self.sp_motor_idx.setRange(1, 8); self.sp_motor_idx.setPrefix("M")
         self.sp_motor_thr = QDoubleSpinBox(); self.sp_motor_thr.setRange(1.0, 100.0); self.sp_motor_thr.setValue(15.0); self.sp_motor_thr.setSuffix(" %")
-        self.sp_motor_dur = QDoubleSpinBox(); self.sp_motor_dur.setRange(0.1, 30.0); self.sp_motor_dur.setValue(1.5); self.sp_motor_dur.setSuffix(" s")
-        self.btn_motor_test = QPushButton("RUN MOTOR TEST")
+        self.sp_motor_dur = QDoubleSpinBox(); self.sp_motor_dur.setRange(0.1, 30.0); self.sp_motor_dur.setValue(2.0); self.sp_motor_dur.setSuffix(" s")
+        self.sp_motor_pause = QDoubleSpinBox(); self.sp_motor_pause.setRange(1.0, 60.0); self.sp_motor_pause.setValue(3.0); self.sp_motor_pause.setSuffix(" s")
+        self.btn_test_all = QPushButton("TEST ALL MOTORS")
+        theme.style(self.btn_test_all, "button", "check")
+        self.btn_test_all.clicked.connect(self._on_test_all)
+        self.cb_motor = _Choice()
+        self.cb_motor.setMinimumWidth(230)
+        self.btn_motor_test = QPushButton("TEST THIS MOTOR")
         theme.style(self.btn_motor_test, "button", "info")
         self.btn_motor_test.clicked.connect(self._on_motor_test)
-        for widget in (self.sp_motor_idx, self.sp_motor_thr, self.sp_motor_dur, self.btn_motor_test):
+        m_row.addWidget(self.btn_test_all)
+        for text, widget in (("Throttle", self.sp_motor_thr), ("Time", self.sp_motor_dur), ("Pause", self.sp_motor_pause)):
+            m_row.addWidget(QLabel(text))
             m_row.addWidget(widget)
+        m_row.addStretch(1)
         l_arm.addLayout(m_row)
-        grid.addWidget(c_arm, 0, 0)
+        one_row = QHBoxLayout()
+        one_row.addWidget(QLabel("Only one motor"))
+        one_row.addWidget(self.cb_motor)
+        one_row.addWidget(self.btn_motor_test)
+        one_row.addStretch(1)
+        l_arm.addLayout(one_row)
+        self.lbl_motor_now = QLabel()
+        self.lbl_motor_now.setWordWrap(True)
+        self.lbl_motor_now.setMinimumHeight(70)
+        l_arm.addWidget(self.lbl_motor_now, stretch=1)
+        self.lbl_motor_saved = QLabel()
+        self.lbl_motor_saved.setWordWrap(True)
+        theme.style(self.lbl_motor_saved, tone="muted")
+        l_arm.addWidget(self.lbl_motor_saved)
+        self.motor_grid = QGridLayout()
+        self.motor_grid.setHorizontalSpacing(12)
+        self.motor_grid.setVerticalSpacing(4)
+        l_all.addLayout(self.motor_grid)
+        grid.addWidget(c_arm, 0, 0, 1, 2)
 
         # Kit Bay & RC Failsafe (Lidar removed)
         c_kit, l_kit = _card("KIT BAY & RC FAILSAFE TESTS")
@@ -480,7 +528,7 @@ class ServicePage(QWidget):
         self.btn_export_rec.clicked.connect(self._on_export_test_record)
         fs_row.addWidget(self.btn_rc_fs); fs_row.addWidget(self.btn_export_rec)
         l_kit.addLayout(fs_row)
-        grid.addWidget(c_kit, 0, 1)
+        grid.addWidget(c_kit, 1, 0, Qt.AlignTop)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
 
@@ -496,7 +544,7 @@ class ServicePage(QWidget):
         cam_row.addWidget(self.lbl_cam_preview)
         cam_row.addWidget(self.lbl_cam_stats, stretch=1)
         l_cam.addLayout(cam_row)
-        grid.addWidget(c_cam, 1, 0, 1, 2)
+        grid.addWidget(c_cam, 1, 1)
         return w
 
     # ---------------------------------------------------------- Tab 5: Logs (no delete!)
@@ -557,7 +605,7 @@ class ServicePage(QWidget):
         first_check = did is None         # pages check again, with the drone, after their own question
         did = did or self.selected_did
         s1, s2 = self.hub.service_snapshot(1), self.hub.service_snapshot(2)
-        lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
+        lk = self._lock_state(s1, s2, did)
         if not lk["connected"]:
             QMessageBox.warning(self, "Disconnected", f"{self._drone_name(did)} is DISCONNECTED — writes blocked.")
             return False
@@ -599,13 +647,11 @@ class ServicePage(QWidget):
         if tag == "backup_read":
             return self._finish_backup_now(did, ok, msg, payload)
         self._set_reply(f"[{self._drone_name(did)}] {msg}", "#34d399" if ok else "#f87171")
-        if tag in ("cal", "arm", "motor", "bay"):
+        if tag in ("cal", "arm", "bay"):
             self.lbl_cal_reply.setText(f"{self._drone_name(did)}: {msg}")
         if tag == "arm" and not ok:
             # Item 6: Clear 30 s auto-disarm deadline if ARM was refused
             self._arm_deadline[did] = None
-        elif tag == "motor" and ok and isinstance(payload, dict):
-            self._prompt_motor_observation(did, payload["motor"])
         elif tag == "bay" and ok and isinstance(payload, dict) and payload.get("opened"):
             self._prompt_bay_observation(did, payload["bay"])
         elif tag == "param_write" and ok and isinstance(payload, dict):
@@ -623,6 +669,7 @@ class ServicePage(QWidget):
 
     # ---------------------------------------------------------- Button Actions
     def _on_disarm_clicked(self):
+        self._cancel_motor_run("DISARM pressed")
         did = self.selected_did
         snap = self.hub.service_snapshot(did)
         alt = snap["telemetry"].get("rel_alt_m")
@@ -746,7 +793,7 @@ class ServicePage(QWidget):
         """Read ALL parameters again and save them as today's backup. Writes nothing to the drone."""
         did = self.selected_did
         s1, s2 = self.hub.service_snapshot(1), self.hub.service_snapshot(2)
-        lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
+        lk = self._lock_state(s1, s2, did)
         if not lk["writes_enabled"]:
             return self._set_reply(f"{self._drone_name(did)}: NO BACKUP MADE. "
                                    f"{lk['lock_reason'] or 'The drone is DISCONNECTED'}.", "#f87171")
@@ -971,75 +1018,199 @@ class ServicePage(QWidget):
 
         self._run_bg("arm", worker)
 
-    def _on_motor_test(self):
-        did = self.selected_did
-        peer = 2 if did == 1 else 1
-        thr = self.sp_motor_thr.value()
-        dur = self.sp_motor_dur.value()
+    # ---- motor test
+    def _lock_state(self, s1: dict, s2: dict, did: int) -> dict:
+        lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
+        if self.motor_run and self.motor_run.alive():       # also locked in the pauses, when the drone is disarmed
+            lk.update(page_locked=True, writes_enabled=False, lock_reason="MOTOR TEST running")
+        return lk
+
+    def _motor_frame(self, did: int = None):
+        return mt.frame_from_params(self.hub.service_snapshot(did or self.selected_did)["params"])
+
+    def _motor_problem(self, did: int, turning: bool = False) -> str:
+        """'' or why no motor may turn. turning: our own motor turns, so the drone reports ARMED."""
+        own, peer = (self.hub.drones[d].snapshot() for d in ((1, 2) if did == 1 else (2, 1)))
         ok, msg = sl.check_motor_test_allowed(
-            self.hub.service_snapshot(did), self._prop_tick_checked[did],
-            self._prop_tick_ts[did], thr, dur,
-            peer_snap=self.hub.service_snapshot(peer), mission_locked=self._mission_locked,
-        )
-        if not ok:
-            QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", msg)
-            return
-        m_idx = self.sp_motor_idx.value()
-        warn_txt = sl.check_motor_test_warning(thr, dur)
-        prompt = f"Spin Motor {m_idx} on {self._drone_name(did)} at {thr:.0f}% for {dur:.1f} s?"
-        if warn_txt:
-            prompt = f"WARNING — OUTSIDE NORMAL MOTOR TEST RANGE:\n{warn_txt}\n\n{prompt}"
-            ans = QMessageBox.warning(
-                self, f"Confirm Motor Test — {self._drone_name(did)}",
-                prompt, QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            )
-        else:
-            ans = QMessageBox.question(self, f"Confirm Motor Test — {self._drone_name(did)}", prompt)
+            {"telemetry": dict(own, armed=own["armed"] and not turning)}, self._prop_tick_checked[did],
+            self._prop_tick_ts[did], self.sp_motor_thr.value(), self.sp_motor_dur.value(),
+            peer_snap={"telemetry": peer}, mission_locked=self._mission_locked)
+        return "" if ok else msg
+
+    def _on_test_all(self):
+        frame = self._motor_frame()
+        if not frame.motors:
+            return QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name()}",
+                                       f"{frame.text}: the number of motors is not known.\n"
+                                       "Press BACKUP NOW in 2. Parameters & Backup to read all settings, then try again.")
+        self._start_motor_test(frame, frame.motors, new_record=True)
+
+    def _on_motor_test(self):
+        m = self.cb_motor.currentData()
+        if m is not None:
+            self._start_motor_test(self._motor_frame(), [m])
+
+    def _start_motor_test(self, frame, motors: list, new_record: bool = False):
+        did = self.selected_did
+        title = f"Motor Test — {self._drone_name(did)}"
+
+        def why_not():
+            busy = "A motor test" if self.motor_run and self.motor_run.alive() else self.hub.active_run(did)
+            return f"{busy} is still running." if busy else self._motor_problem(did)
+        why = why_not()
+        if why:
+            return QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", why)
+        s = {"throttle_pct": self.sp_motor_thr.value(), "seconds": self.sp_motor_dur.value(),
+             "pause_s": self.sp_motor_pause.value()}
+        what = f"all {len(motors)} motors, one at a time" if new_record else motors[0].name
+        warn = sl.check_motor_test_warning(s["throttle_pct"], s["seconds"])
+        ans = QMessageBox.warning(
+            self, title, f"PROPELLERS OFF? Drone held down? Everyone clear?\n\nTest {what} on {self._drone_name(did)}: "
+            f"{s['throttle_pct']:.0f}% for {s['seconds']:.1f} s"
+            + (f", {s['pause_s']:.0f} s pause between motors.\nMOTOR STOP ends the whole test." if new_record else ".")
+            + (f"\n\nWARNING:\n{warn}" if warn else ""),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
-        # Item 1 & 8: Re-read tick & safety checks AFTER confirmation box closes
-        ok2, msg2 = sl.check_motor_test_allowed(
-            self.hub.service_snapshot(did), self._prop_tick_checked[did],
-            self._prop_tick_ts[did], thr, dur,
-            peer_snap=self.hub.service_snapshot(peer), mission_locked=self._mission_locked,
-        )
-        if not ok2:
-            QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", msg2)
+        why = why_not()                 # the box can stay open for minutes
+        if why:
+            return QMessageBox.warning(self, f"Motor Test Refused — {self._drone_name(did)}", why)
+        rec = self._motor_rec[did]
+        if new_record or rec is None or rec["settings"]["frame"] != frame.text or rec["date"][:10] != time.strftime("%Y-%m-%d"):
+            rec = mt.new_record(did, frame, frame.motors or motors, s, before=rec)
+        for m in motors:
+            if not any(r["order"] == m.order for r in rec["motors"]):
+                rec["motors"] += mt.new_record(did, frame, [m], s)["motors"]
+        rec["motors"].sort(key=lambda r: r["order"])
+        self._motor_rec[did] = rec
+        self._motor_now = ("waiting", motors[0], "0")
+        self.motor_run = mt.MotorTestRun(
+            self.hub, did, rec, motors, s, lambda turning: self._motor_problem(did, turning),
+            lambda kind, m, txt: self._motor_event.emit(did, kind, m, txt))
+        self.motor_run.start()
+        self.refresh_ui()
+
+    def _on_motor_event(self, did: int, kind: str, motor, txt: str):
+        self._motor_now = (kind, motor, txt)
+        if kind == "ended":
+            self._set_reply(f"[{self._drone_name(did)}] Motor test {txt}", "ready" if txt == "FINISHED" else "blocked")
+        self._refresh_motor_test()
+
+    def _refresh_motor_test(self):
+        did = self.selected_did
+        frame, rec = self._motor_frame(did), self._motor_rec[did]
+        busy = bool(self.motor_run and self.motor_run.alive())
+        choices = frame.motors or [mt.Motor(i) for i in range(1, mt.MAX_MOTORS + 1)]
+        if [m.name for m in choices] != [self.cb_motor.itemText(i) for i in range(self.cb_motor.count())]:
+            self.cb_motor.clear()
+            for m in choices:
+                self.cb_motor.addItem(m.name, m)
+        kind, m, txt = self._motor_now if self.motor_run and self.motor_run.did == did else ("", None, "")
+        running = m.order if kind == "running" else None
+        if kind == "running":
+            shown, tone = f"RUNNING: {m.name}" + (f"\nshould turn {m.turn} seen from above" if m.turn else ""), "check"
+        elif kind == "waiting":
+            shown, tone = f"NEXT: {m.name}\nin {txt} s", "info"
+        elif kind == "ended":
+            shown = "TEST FINISHED\nAnswer the questions for each motor below." if txt == "FINISHED" else txt
+            tone = "ready" if txt == "FINISHED" else "blocked"
+        elif kind == "done":
+            shown, tone = f"{m.name} stopped", "info"
+        else:
+            n = len(frame.motors)
+            shown, tone = f"{frame.text}" + (f": {n} motors" if n else ""), "text" if frame.known else "check"
+        self.lbl_motor_now.setText(shown)
+        theme.style(self.lbl_motor_now, None, tone, size="big" if len(shown) < 90 else "value")
+        rows = rec["motors"] if rec else []
+        self.motor_picture.show_motors(frame.motors, running, {r["order"]: r["verdict"] for r in rows})
+
+        if [(r["order"], r["name"]) for r in rows] != self._motor_rows_for:
+            self._build_motor_rows(rows)
+        hint = mt.hints(rows)
+        for r in rows:
+            w = self.motor_rows[r["order"]]
+            w["verdict"].setText(r["verdict"])
+            theme.style(w["verdict"], None, {mt.OK: "ready", mt.NOT_OK: "blocked"}.get(r["verdict"], "check"))
+            for k in ("amps", "vibration"):
+                w[k].setText("--" if r[k] is None else f"{r[k]:.1f}")
+            w["hint"].setText("; ".join(x for x in (r["fault"], f"CHECK (hint, not proof): {hint[r['order']]}"
+                                                    if r["order"] in hint else "") if x))
+            theme.style(w["hint"], tone="blocked" if r["fault"] else "check")
+            w["hint"].setVisible(bool(w["hint"].text()))
+            for k, cb in w["ask"].items():
+                want = {None: "?", True: "YES", False: "NO"}[r.get(k)]
+                cb.setEnabled(bool(r["ran"]) and r.get(k, 0) != 0 or bool(r["ran"]) and r["order"] != running)
+                if cb.currentText() != want:
+                    cb.blockSignals(True)
+                    cb.setCurrentText(want)
+                    cb.blockSignals(False)
+            w["repeat"].setEnabled(not busy and self._last_lock_state["writes_enabled"])
+        self.lbl_motor_saved.setText(
+            f"{self._drone_name(did)}, {rec['settings']['frame']}, {rec['date']}. Current is above idle, in A. Vibration in m/s\u00b2."
+            if rec else "No motor test saved for this drone.")
+
+    def _build_motor_rows(self, rows: list):
+        while self.motor_grid.count():
+            w = self.motor_grid.takeAt(0).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        self.motor_rows, self._motor_rows_for = {}, [(r["order"], r["name"]) for r in rows]
+        if not rows:
             return
+        for c, t in enumerate(["MOTOR", "RESULT", "CURRENT", "VIBRATION"] + [q[1] for q in mt.QUESTIONS] + [""]):
+            lbl = QLabel(t)
+            lbl.setWordWrap(True)
+            theme.style(lbl, tone="muted")
+            self.motor_grid.addWidget(lbl, 0, c)
+        for i, r in enumerate(rows):
+            o = r["order"]
+            w = {"name": QLabel(r["name"] + (f", should turn {r['turn']}" if r["turn"] else "")), "hint": QLabel(), "ask": {}, "repeat": QPushButton("REPEAT")}
+            w["hint"].setWordWrap(True)
+            for k in ("verdict", "amps", "vibration"):
+                w[k] = QLabel()
+            for c, k in enumerate(("name", "verdict", "amps", "vibration")):
+                self.motor_grid.addWidget(w[k], 1 + 2 * i, c)
+            for c, (k, *_rest) in enumerate(mt.QUESTIONS):
+                cb = w["ask"][k] = _Choice()
+                cb.addItems(["?", "YES", "NO"])
+                cb.currentTextChanged.connect(lambda t, o=o, k=k: self._on_motor_answer(o, k, t))
+                self.motor_grid.addWidget(cb, 1 + 2 * i, 4 + c)
+            theme.style(w["repeat"], "button", "info")
+            w["repeat"].clicked.connect(lambda _, o=o: self._on_motor_repeat(o))
+            self.motor_grid.addWidget(w["repeat"], 1 + 2 * i, 8)
+            self.motor_grid.addWidget(w["hint"], 2 + 2 * i, 0, 1, 9)
+            self.motor_rows[o] = w
+        self.motor_grid.setColumnStretch(0, 1)
 
-        def worker():
-            t0 = time.monotonic()
-            m_ok, _r, m_msg = self.hub.send_command_long_ack(
-                did, sl.MAV_CMD_DO_MOTOR_TEST, p1=m_idx, p2=0, p3=thr, p4=dur, p5=1,
-            )
-            if not m_ok:
-                self._test_records[did]["motor_test"] = f"FAIL ({m_msg})"
-                m_msg += "\n" + self.hub.explain_failure(did, sl.MAV_CMD_DO_MOTOR_TEST, m_msg, t0, label=f"MOTOR {m_idx} TEST")
-            self._async_result.emit("motor", m_ok, f"Motor {m_idx}: {m_msg}", {"did": did, "motor": m_idx})
+    def _on_motor_answer(self, order: int, key: str, text: str):
+        rec = self._motor_rec[self.selected_did]
+        row = next(r for r in rec["motors"] if r["order"] == order)
+        mt.answer(row, key, {"YES": True, "NO": False}.get(text))
+        mt.save(rec)
+        self.hub.logger.log_command("MOTOR_TEST_ANSWER", self.selected_did, row["verdict"], f"{row['name']}: {key} = {text}")
+        self._refresh_motor_test()
 
-        self._run_bg("motor", worker)
+    def _on_motor_repeat(self, order: int):
+        frame = self._motor_frame()
+        m = next((m for m in frame.motors if m.order == order), None) or mt.Motor(order)
+        self._start_motor_test(frame, [m])
 
-    def _prompt_motor_observation(self, did: int, expected_motor: int):
-        obs_m, ok1 = QInputDialog.getInt(
-            self, f"Motor Test Observation — {self._drone_name(did)}",
-            f"Which motor number actually turned? (expected M{expected_motor})", expected_motor, 1, 8,
-        )
-        if not ok1:
-            self._test_records[did]["motor_test"] = "NOT DONE"
-            return
-        dir_ok = QMessageBox.question(
-            self, f"Motor Direction — {self._drone_name(did)}",
-            f"Did Motor {obs_m} turn in the RIGHT direction?",
-        ) == QMessageBox.Yes
-        smooth_ok = QMessageBox.question(
-            self, f"Motor Smoothness — {self._drone_name(did)}",
-            f"Did Motor {obs_m} spin SMOOTHLY without grinding/stuttering?",
-        ) == QMessageBox.Yes
-        passed, verdict = sl.confirm_motor_test_observation(expected_motor, obs_m, dir_ok, smooth_ok)
-        self._test_records[did]["motor_test"] = verdict
-        self._set_reply(f"[{self._drone_name(did)}] Motor test: {verdict}", "#34d399" if passed else "#f87171")
+    def _cancel_motor_run(self, why: str):
+        """Send the stop at once, before anything that can wait."""
+        r = self.motor_run
+        if r is not None and r.alive():
+            r.stop(why)
+            self.hub.send_command_long(r.did, mt.CMD_MOTOR_TEST, p1=1)
+
+    def shutdown(self):
+        self.timer.stop()
+        self._cancel_motor_run("GCS closed")
+        if self.motor_run is not None:
+            self.motor_run.th.join(2.0)
 
     def _on_motor_stop(self):
+        self._cancel_motor_run("MOTOR STOP pressed")
         for did in (1, 2):
             if self.hub.drones[did].is_link_ok():
                 self._run_bg(f"mstop{did}", lambda d=did: self._do_cmd(d, "MOTOR STOP", sl.MAV_CMD_DO_MOTOR_TEST, p1=1, p2=0, p3=0, p4=0, p5=0))
@@ -1100,7 +1271,7 @@ class ServicePage(QWidget):
 
     def _on_export_test_record(self):
         did = self.selected_did
-        txt = sl.format_test_record(did, self._test_records[did])
+        txt = sl.format_test_record(did, dict(self._test_records[did], motor_test=mt.check_row(did)[1]))
         path, _ = QFileDialog.getSaveFileName(self, f"Save Test Record — {self._drone_name(did)}",
                                               f"drone{did}_service_record.txt", "Text (*.txt)")
         if path:
@@ -1194,7 +1365,7 @@ class ServicePage(QWidget):
         did = self.selected_did
         s1, s2 = self.hub.service_snapshot(1), self.hub.service_snapshot(2)
         snap = s1 if did == 1 else s2
-        lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
+        lk = self._lock_state(s1, s2, did)
         self._last_lock_state = lk
 
         # Detect disconnect / reconnect via conn_epoch -> clear prop ticks, RC cal, accel & backup flag
@@ -1254,9 +1425,10 @@ class ServicePage(QWidget):
             self.btn_cal_accel, self.btn_cal_accel_pos,
             self.btn_mag_start, self.btn_mag_acc, self.btn_mag_can,
             self.btn_batt_suggest, self.btn_rc_trim, self.btn_rc_save,
-            self.btn_arm, self.btn_motor_test, self.btn_bay_open, self.btn_bay_close,
+            self.btn_arm, self.btn_motor_test, self.btn_test_all, self.btn_bay_open, self.btn_bay_close,
         ):
             w.setEnabled(lk["writes_enabled"])
+        self._refresh_motor_test()
         self.btn_backup_now.setEnabled(lk["writes_enabled"] and not self._backup_busy[did])
 
         # Grey out sensor text when disconnected (Addition 6)

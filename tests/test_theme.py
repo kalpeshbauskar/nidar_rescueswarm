@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBo
                              QScrollArea, QSplitter, QTabBar, QTableWidget, QWidget)
 
 from gcs import main as gm
+from gcs import motor_test as mt
 from gcs import theme
 
 SIZES = ((1366, 768), (1920, 1080))
@@ -110,6 +111,14 @@ def test_styles_live_in_one_file():
 def test_every_page():
     tmp = tempfile.mkdtemp()
     drones = [FakeCopter(15890 + i, i, simulator=True, volts=12.6, hb_hz=5.0) for i in (1, 2)]
+    frame = mt.frame_from_params({"FRAME_CLASS": 1, "FRAME_TYPE": 1})
+    rec = mt.new_record(1, frame, frame.motors, {"throttle_pct": 15.0, "seconds": 2.0, "pause_s": 3.0})
+    for row, amps in zip(rec["motors"], (0.6, 0.7, 2.9, 0.6)):
+        mt.start_row(row, rec["settings"])
+        row.update(amps=amps, vibration=4.0)
+        for k, _q, good, _bad in mt.QUESTIONS:
+            mt.answer(row, k, good if row["order"] != 2 else not good)
+    mt.save(rec)
     win = gm.GcsMainWindow(gm.parse_args(["--simulator", "--drone1", "udpin:127.0.0.1:15891", "--drone2", "udpin:127.0.0.1:15892",
                                           "--video1", "0", "--video2", "0", "--log-dir", tmp, "--out", tmp]))
     bad = []

@@ -444,7 +444,7 @@ def check_motor_test_allowed(self_snap: dict, prop_removed_checked: bool,
     if not self_snap or not self_snap["telemetry"].get("link_ok"):
         return False, "DISCONNECTED — motor test blocked."
     if self_snap["telemetry"].get("armed"):
-        return False, "BLOCKED: Disarm drone before motor test."
+        return False, "BLOCKED: the drone is ARMED. Disarm it before a motor test."
     if peer_snap and peer_snap["telemetry"].get("armed"):
         return False, "BLOCKED: Other drone is currently ARMED."
     if not prop_removed_checked or prop_tick_ts is None:
@@ -491,13 +491,6 @@ def validate_rc_calibration(minmax_by_ch: dict, trim_by_ch: dict) -> tuple:
         updates[f"RC{ch}_MAX"] = float(hi)
         updates[f"RC{ch}_TRIM"] = float(tr)
     return True, updates, f"Validated {len(minmax_by_ch)} RC channel(s)"
-
-
-def confirm_motor_test_observation(expected_motor: int, observed_motor: int,
-                                   direction_ok: bool, smooth_ok: bool) -> tuple:
-    if int(observed_motor) == int(expected_motor) and direction_ok and smooth_ok:
-        return True, "PASS"
-    return False, f"FAIL (expected M{expected_motor}, saw M{observed_motor}, dir_ok={direction_ok}, smooth={smooth_ok})"
 
 
 def confirm_kit_bay_observation(expected_bay: int, moved_bay: int) -> tuple:

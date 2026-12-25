@@ -155,7 +155,8 @@ def test_5_human_confirmation_and_rc_failsafe_window(app):
         rc_channels=[1500, 1500, 900, 1500], mode="RTL",
     )
     assert ok_new, "FAIL(5): fresh failsafe after test start with TX off should PASS"
-    assert hasattr(sl, "confirm_motor_test_observation"), "FAIL(5): missing motor test observation check"
+    from gcs import motor_test as mt
+    assert mt.verdict({"ran": True}) == mt.NOT_TESTED, "FAIL(5): a motor is OK without a human answer"
     assert hasattr(sl, "confirm_kit_bay_observation"), "FAIL(5): missing kit bay observation check"
     print("  PASS(5)", flush=True)
 
