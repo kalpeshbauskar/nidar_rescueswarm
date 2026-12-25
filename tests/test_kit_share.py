@@ -359,29 +359,31 @@ def without_option(share, gcs_share):
 def flight_7_3_disarm_in_between():
     """Drone 1 disarms while a landing decision is being worked out: the old answer must not clear Drone 2."""
     r = Rig(spots(1, 7), spots(2, 3))
-    r.jet[1].pix.land_s = 14.0
-    tick, used = r.hub.kit_share.tick, []
+    r.jet[1].pix.land_s = 3.0
+    h, me = r.hub, []
+    tick, real, old_answer = h.kit_share.tick, h._on_drone_disarmed, []
     def slow():
-        flying = r.hub.drones[1].armed is not False
         out = tick()
-        if flying and r.jet[1].state == "LANDING" and not used and threading.current_thread() is not threading.main_thread():
-            used.append(1)
-            end = time.time() + 8
-            while (r.hub.drones[1].armed or r.hub.pad_owner == 1) and time.time() < end:
+        if threading.current_thread() in me:                   # worked out in the air, used after the disarm
+            end = time.time() + 6
+            while h.pad_owner == 1 and time.time() < end:
                 time.sleep(0.001)
+            old_answer.append(h.pad_owner != 1)
         return out
-    r.hub.kit_share.tick = slow
-    real = r.hub._on_drone_disarmed
-    def disarmed(did):                                         # the old answer comes first
-        with r.hub._pad_lock:
-            r.hub._pad_waiters.discard(did)
-            if r.hub.pad_owner == did:
-                r.hub.pad_owner = None
-        time.sleep(0.05)
+    def disarmed(did):
+        if did == 1:                                           # the pad is released, then the old answer comes first
+            with h._pad_lock:
+                h._pad_waiters.discard(1)
+                h.pad_owner = None
+            me[0].join(1.0)
         real(did)
-    r.hub._on_drone_disarmed = disarmed
-    r.run(seconds=80)
-    assert used and (len(r.kits(1)), len(r.kits(2))) == (5, 5), (used, r.state())
+    def when(rig):
+        if not me and rig.jet[1].state == "LANDING" and h.pad_owner == 1 and h.drones[1].armed:
+            me.append(threading.Thread(target=h._grant_pending_pad, daemon=True))
+            me[0].start()
+    h.kit_share.tick, h._on_drone_disarmed = slow, disarmed
+    r.run(seconds=80, when=when)
+    assert old_answer == [True] and (len(r.kits(1)), len(r.kits(2))) == (5, 5), (old_answer, r.state())
 
 
 def flight_7_3_slow_landing():
