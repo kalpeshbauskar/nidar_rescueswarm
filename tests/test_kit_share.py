@@ -356,6 +356,34 @@ def without_option(share, gcs_share):
     assert [r.jet[d].pix.landed_by for d in (1, 2)] == ["PAD", "PAD"]
 
 
+def flight_7_3_disarm_in_between():
+    """Drone 1 disarms while a landing decision is being worked out: the old answer must not clear Drone 2."""
+    r = Rig(spots(1, 7), spots(2, 3))
+    r.jet[1].pix.land_s = 14.0
+    tick, used = r.hub.kit_share.tick, []
+    def slow():
+        flying = r.hub.drones[1].armed is not False
+        out = tick()
+        if flying and r.jet[1].state == "LANDING" and not used and threading.current_thread() is not threading.main_thread():
+            used.append(1)
+            end = time.time() + 8
+            while (r.hub.drones[1].armed or r.hub.pad_owner == 1) and time.time() < end:
+                time.sleep(0.001)
+        return out
+    r.hub.kit_share.tick = slow
+    real = r.hub._on_drone_disarmed
+    def disarmed(did):                                         # the old answer comes first
+        with r.hub._pad_lock:
+            r.hub._pad_waiters.discard(did)
+            if r.hub.pad_owner == did:
+                r.hub.pad_owner = None
+        time.sleep(0.05)
+        real(did)
+    r.hub._on_drone_disarmed = disarmed
+    r.run(seconds=80)
+    assert used and (len(r.kits(1)), len(r.kits(2))) == (5, 5), (used, r.state())
+
+
 def flight_7_3_slow_landing():
     """Drone 1 lands for longer than the 120 s hold: Drone 2 still holds at its height and helps afterwards."""
     r = Rig(spots(1, 7), spots(2, 3))

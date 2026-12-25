@@ -2185,10 +2185,12 @@ class SharedDroneHub:
                 self._d2_hold_started, self._d2_last_extend = None, 0.0
 
     def _grant_pending_pad(self):
+        d1_was_down = self._d1_safe_for_d2_pad()
         try:
             hold = self.kit_share.tick() if self.kit_share is not None else ()
         except Exception as e:                       # sharing must never stop a landing
             self.kit_share.cancel(f"error {e!r}")
+            self.event_cb("SHARE", f"stopped by an error: {e!r}")
             hold = ()
         with self._pad_lock:
             self._pad_timer_pending = False
@@ -2207,6 +2209,12 @@ class SharedDroneHub:
         with self._pad_lock:
             if self.pad_owner is not None or not self._pad_waiters:
                 return
+            if self.kit_share is not None:
+                # Two threads can be here at once, and Drone 1 can disarm during tick(): never use an old answer
+                if not d1_was_down:
+                    hold = set(hold) | {2}
+                if self.kit_share.busy():
+                    hold = {1, 2}
             # Decision 1: D1 ALWAYS goes first; D2 ONLY after D1 is DISARMED.
             chosen = None
             if 1 in self._pad_waiters and 1 not in hold and self._d2_safe_for_d1_pad():

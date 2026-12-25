@@ -95,7 +95,7 @@ class KitShare:
             self.last_extend = {1: 0.0, 2: 0.0}
             self.no_more_hold = False
             self.base_kits, self.seen_deliver, self.deadline = 0, False, 0.0
-            self.why, self.go_sent = "", False
+            self.why, self.go_sent, self.said_nobody = "", False, False
 
     # -------------------------------------------------------------- input
     def note_ack(self, did: int, tag: int, result: int):
@@ -107,6 +107,9 @@ class KitShare:
         self.notes[(did, aid)] = (what, count)
 
     # -------------------------------------------------------------- state
+    def busy(self) -> bool:
+        return self.phase in (SENDING, STARTING, HELPING)
+
     def _finish(self, why: str):
         with self.lock:
             if self.phase == DONE:
@@ -238,7 +241,10 @@ class KitShare:
         settled = max([self.waits_since[d] or now for d in (1, 2) if s[d]["armed"]] or [now])
         complete = f_ready and self._data_complete(f, rows, finder, now)
         if complete and not self._pick(s, rows, helper):
-            return set()                                       # nobody can be helped: land as always
+            if not self.said_nobody:                           # nobody can be helped: land as always
+                self.said_nobody = True
+                self.hub.event_cb("SHARE", f"Drone {helper} has kits left, but no time or no safe way to more people")
+            return set()
         if s[1]["raw_state"] == "PAD_WAIT" and s[2]["raw_state"] != "PAD_WAIT":
             # Drone 1 holds until Drone 2 has dropped its own kits and stays at travel height
             return {1} if self._extend_d1(s[1], now) else set()
