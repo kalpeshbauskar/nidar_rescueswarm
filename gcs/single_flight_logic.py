@@ -24,7 +24,8 @@ LINK_ALARM_AGE_S = 2.0           # > 2.0 s without data triggers alarm
 MIN_BATTERY_PCT = 80.0           # strictly > 80%
 MIN_SATELLITES = 10
 MIN_TAKEOFF_M = 0.5
-MAX_TAKEOFF_M = 120.0
+MAX_TAKEOFF_M = 500.0
+HIGH_FLIGHT_M = 120.0          # above this: a warning
 NORMAL_TAKEOFF_MIN_M = 3.0
 NORMAL_TAKEOFF_MAX_M = 10.0
 DEFAULT_TAKEOFF_M = 5.0
@@ -39,6 +40,12 @@ def check_takeoff_height_warning(alt_m: float) -> str:
         "What could happen: below 3 m risks ground effect/obstacles; above 10 m increases wind drift, "
         "battery drain, and FENCE_ALT_MAX risk."
     )
+
+
+def high_flight_warning(alt_m: float) -> str:
+    return "" if float(alt_m) <= HIGH_FLIGHT_M else (
+        f"Height {alt_m:.0f} m is above {HIGH_FLIGHT_M:.0f} m: check that you are allowed to fly so high")
+
 
 FENCE_HIT_TEXT = "the drone will hit its own fence and trigger its fence action"
 

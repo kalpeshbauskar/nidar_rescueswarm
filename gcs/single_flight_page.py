@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
 from gcs import theme
 from gcs.mission_record import warning_text
 from gcs import error_help
+from gcs.fence_dialog import FenceDialog
 from gcs import flight_logic as fl
 from gcs import logic
 from gcs import motor_test as mt
@@ -293,6 +294,12 @@ class SingleFlightPage(QWidget):
         self.sp_alt.setValue(sfl.DEFAULT_TAKEOFF_M)
         alt_row.addWidget(lbl_alt)
         alt_row.addWidget(self.sp_alt)
+        self.btn_fence, self.btn_sm_fence = QPushButton("EDIT FENCE"), QPushButton("EDIT FENCE")
+        for b in (self.btn_fence, self.btn_sm_fence):
+            theme.style(b, "button", "info")
+            b.clicked.connect(self._on_edit_fence)
+        self.fence_dialog = None
+        alt_row.addWidget(self.btn_fence)
         al.addLayout(alt_row)
 
         grid = QGridLayout()
@@ -467,7 +474,7 @@ class SingleFlightPage(QWidget):
 
         sm_r2 = QHBoxLayout()
         self.sp_sm_alt = QDoubleSpinBox()
-        self.sp_sm_alt.setRange(0.5, 120.0)
+        self.sp_sm_alt.setRange(0.5, sfl.MAX_TAKEOFF_M)
         self.sp_sm_alt.setValue(sfl.SMALL_MISSION_DEFAULT_ALT_M)
         self.sp_sm_alt.setSuffix(" m")
         self.sp_sm_alt.valueChanged.connect(lambda v: self._on_sm_value("alt", v))
@@ -476,10 +483,9 @@ class SingleFlightPage(QWidget):
         self.sp_sm_spd.setValue(sfl.SMALL_MISSION_DEFAULT_SPEED_MS)
         self.sp_sm_spd.setSuffix(" m/s")
         self.sp_sm_spd.valueChanged.connect(lambda v: self._on_sm_value("spd", v))
-        for sp in (self.sp_sm_alt, self.sp_sm_spd):
-            pass
         sm_r2.addWidget(QLabel("Height:"))
         sm_r2.addWidget(self.sp_sm_alt)
+        sm_r2.addWidget(self.btn_sm_fence)
         sm_r2.addWidget(QLabel("Speed:"))
         sm_r2.addWidget(self.sp_sm_spd)
         sm_ctrl.addLayout(sm_r2)
@@ -533,6 +539,13 @@ class SingleFlightPage(QWidget):
             sp.blockSignals(False)
         self.live_panel.set_drone(self.selected_did)
         self.refresh_ui()
+
+    def _on_edit_fence(self):
+        if self.fence_dialog is not None:
+            self.fence_dialog.close()
+            self.fence_dialog.deleteLater()
+        self.fence_dialog = FenceDialog(self.hub, self.selected_did, self)
+        self.fence_dialog.show()
 
     def _invalidate_sm_upload(self, did: int = None):
         x = did or self.selected_did
@@ -763,9 +776,12 @@ class SingleFlightPage(QWidget):
     def _action_warnings(self, did: int, what: str) -> list:
         if what == "TAKE OFF":
             alt = float(self.sp_alt.value())
-            return [w for w in (sfl.check_takeoff_height_warning(alt).split("\n")[0],
+            return [w for w in (sfl.check_takeoff_height_warning(alt).split("\n")[0], sfl.high_flight_warning(alt),
                                 sfl.fence_height_warning(alt, self.hub.service_snapshot(did).get("params") or {})) if w]
-        return self._sm_warnings(did) if what == "START MISSION" else []
+        if what != "START MISSION":
+            return []
+        high = sfl.high_flight_warning(self._sm_vals[did]["alt"])
+        return ([high] if high else []) + self._sm_warnings(did)
 
     def _basic_checks(self, did: int) -> tuple:
         cs = self.hub.get_conn_snapshot(did)
@@ -1300,6 +1316,8 @@ class SingleFlightPage(QWidget):
         pilot_has = (ctrl != "GCS")
         busy = self.hub.active_run(did)
         self.btn_arm.setEnabled(unlocked and not pilot_has and not busy)
+        for b in (self.btn_fence, self.btn_sm_fence):
+            b.setEnabled(self.hub.drones[did].is_link_ok() and self.hub.drones[did].armed is False)
         self.btn_takeoff.setEnabled(unlocked and not pilot_has and not busy)
         self.lbl_why.setText(self._why[did])
         self.lbl_why.setVisible(bool(self._why[did]))

@@ -84,6 +84,8 @@ class FakeCopter:
         self.ignore_mode_change = False  # ACK the mode command but never change mode
         self.on_cmd = None               # hook(cmd, msg) before handling
         self.cmds = []                   # (mono, cmd, p1, p2, p7)
+        self.param_sets = []             # (name, value) of every PARAM_SET
+        self.param_locked = set()        # names that keep their old value
         self.motor = None                # (test order, throttle, end time) while a motor test runs
         self.motor_log = []              # (mono, test order, throttle, seconds) of every accepted motor test
         self.motor_amps = {}             # test order -> amps above idle
@@ -292,6 +294,14 @@ class FakeCopter:
             pid = m.param_id if isinstance(m.param_id, str) else m.param_id.decode()
             if pid.strip("\x00") in self.params:
                 self._param(pid.strip("\x00"))
+        elif t == "PARAM_SET":
+            pid = m.param_id if isinstance(m.param_id, str) else m.param_id.decode()
+            pid = pid.strip("\x00")
+            if pid in self.params:
+                self.param_sets.append((pid, m.param_value))
+                if pid not in self.param_locked:
+                    self.params[pid] = m.param_value
+                self._param(pid)
         elif t == "PARAM_REQUEST_LIST":
             for n in sorted(self.params):
                 self._param(n)
