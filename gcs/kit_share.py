@@ -144,22 +144,25 @@ class KitShare:
         planned = sum(1 for r in own if r["status"] in ("ASSIGNED", "DELIVERED"))
         return KITS - max(planned, d["kits_dropped"] or 0)
 
-    def _allowed(self, helper):
+    def _allowed(self, s, helper):
         hub, home = self.hub, self.hub.pads.get(helper)
         start = hub.pad_wait_points.get(helper)
         if home is None or start is None:
             return None
         fr = nc.LocalFrame(*home)
+        # On its way to the wait point the helper may start from where it is now
+        d = s[helper]
+        now_at = [fr.ne(d["lat"], d["lon"])] if d["raw_state"] == "PAD_WAIT" and d["lat"] is not None else []
         rally = hub.check_states[2].rally_point
         other = hub.pad_wait_points.get(3 - helper)
         args = dict(nfz=[[fr.ne(*p) for p in z] for z in self.nfz], rally=fr.ne(*rally[:2]) if rally else None,
                     d1_helps=helper == 1, waiting=fr.ne(*other) if other and helper == 1 else None)
         return fr, fr.ne(*start), lambda picked, r: way_ok(
-            fr.ne(*start), (0.0, 0.0), [fr.ne(q["lat"], q["lon"]) for q in picked + [r]], **args)
+            fr.ne(*start), (0.0, 0.0), now_at + [fr.ne(q["lat"], q["lon"]) for q in picked + [r]], **args)
 
     def _pick(self, s, rows, helper, now_wall=None) -> list:
         kits = self._kits_left(s[helper], rows, helper)
-        geo = self._allowed(helper)
+        geo = self._allowed(s, helper)
         if kits <= 0 or geo is None:
             return []
         fr, start, allowed = geo
@@ -174,6 +177,8 @@ class KitShare:
         up = [s[d]["took_off_at"] for d in (1, 2) if s[d]["took_off_at"]]
         if not up:
             return False
+        if s[helper]["lat"] is not None and s[helper]["raw_state"] == "PAD_WAIT":
+            need += math.dist(fr.ne(s[helper]["lat"], s[helper]["lon"]), start) / SPEED_MPS
         first, end = min(up), now + 15 + need
         if helper == 1:
             d2 = s[2]
@@ -249,6 +254,9 @@ class KitShare:
             if not fresh:
                 self._finish("no sharing: Drone %d does not report its kits" % helper)
                 return set()
+        if h["rel_alt_m"] is None or h["rel_alt_m"] < self.alts[helper] - 2.0:
+            self._finish(f"no sharing: Drone {helper} left its wait point")
+            return set()
         people = self._pick(s, rows, helper)
         if not people:
             self._finish("no sharing: no certainty received, or nobody can be reached safely in time")

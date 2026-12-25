@@ -180,7 +180,9 @@ class Onboard:
             elapsed = (time.time() - self.took_off_at) if self.took_off_at else 0.0
             batt_ok = (self.battery < 0) or (self.battery >= self.a.min_battery)
             time_ok = elapsed < (self.a.max_minutes * 60.0 - 60.0)
-            if (self.pad_wait_seq is not None and self.state == 'PAD_WAIT'
+            # Sharing: a drone that already left its hold for the rally spot is not called back up
+            left = getattr(self.a, 'share_kits', False) and self.seq != self.pad_wait_seq
+            if (self.pad_wait_seq is not None and self.state == 'PAD_WAIT' and not left
                     and self.mode == AUTO and not self.pad_cleared
                     and batt_ok and time_ok):
                 ok = self.jump(self.pad_wait_seq)
@@ -247,6 +249,9 @@ class Onboard:
             return []
         if not self.gps or self.home is None or time.time() - (self.wait_started_at or 0) > SHARE_HOLD_MAX_S:
             self.say('share: hold is nearly over')
+            return []
+        if self.gps[-1][3] < self.plan['alt'] - 2.0:
+            self.say('share: not at travel height')
             return []
         frame, fence, other = self.plan['frame'], self.plan['fence'], 3 - self.m.target_system
         here, home, wait = (frame.ne(*p) for p in (self.gps[-1][1:3], self.home, self.wait_ll))

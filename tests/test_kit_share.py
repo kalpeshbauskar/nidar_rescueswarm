@@ -43,7 +43,7 @@ class Pix:
         self.mission, self.incoming, self.want = [], None, 0
         self.seq, self.mode, self.armed, self.pos, self.alt = 1, 3, True, pos, ALT[did]
         self.since, self.servos, self.low, self.landed_by = time.time(), [], False, None
-        self.fail_upload = False
+        self.fail_upload, self.land_s = False, 0.8
 
     def put(self, kind, **kw):
         self.q.append(NS(get_type=lambda: kind, get_srcSystem=lambda: self.did, get_srcComponent=lambda: 1, **kw))
@@ -101,17 +101,20 @@ class Pix:
                 self.armed, self.landed_by, self.low = False, "RTL", False
             return
         it = self.mission[self.seq]
-        need = {om.WAYPOINT: max(ITEM_S, it.param1 / SCALE if it.param1 > 10 else 0), om.LAND: 0.8}.get(it.command, ITEM_S)
+        need = {om.WAYPOINT: max(ITEM_S, it.param1 / SCALE if it.param1 > 10 else 0), om.LAND: self.land_s}.get(it.command, ITEM_S)
         if it.command == om.WAYPOINT:
             self.pos = FR.ne(it.x / 1e7, it.y / 1e7)
             self.alt = it.z
-        self.low = it.command == om.LAND or (it.command != om.RTL and self.alt < ALT[self.did] - 1)
+        self.low = it.command == om.LAND or self.alt < ALT[self.did] - 1
         if it.command == om.SERVO and (not self.servos or self.servos[-1][0] != self.seq):
             self.servos.append((self.seq, int(it.param1), self.pos))
         if self.seq == 1 or now - self.since < need:          # item 1 ends the search: the Jetson jumps from here
             return
-        if it.command == om.RTL:
-            self.mode, self.since = 6, now
+        if it.command == om.RTL:                              # inside a mission the mode stays AUTO
+            self.alt = max(0.0, self.alt - 0.2)
+            self.low = self.alt < ALT[self.did] - 1
+            if self.alt == 0.0:
+                self.armed, self.landed_by, self.low = False, "RTL", False
         elif it.command == om.LAND:
             self.armed, self.landed_by, self.low = False, "PAD", False
         else:
@@ -351,6 +354,26 @@ def without_option(share, gcs_share):
     assert not any(c == dh.CMD_SHARED_ASSIGN for _, _, c, _ in r.sent)
     assert share or not any(t[6:9] in ("SC ", "SK ", "SH ") for _, t in r.texts)
     assert [r.jet[d].pix.landed_by for d in (1, 2)] == ["PAD", "PAD"]
+
+
+def flight_7_3_slow_landing():
+    """Drone 1 lands for longer than the 120 s hold: Drone 2 still holds at its height and helps afterwards."""
+    r = Rig(spots(1, 7), spots(2, 3))
+    r.jet[1].pix.land_s = 14.0
+    r.run(seconds=80)
+    assert (len(r.kits(1)), len(r.kits(2))) == (5, 5) and r.share_low_together == 0, (r.state(), r.share_low_together)
+    assert r.jet[2].pix.landed_by == "PAD"
+
+
+def flight_left_its_hold():
+    """Drone 2 left for its rally spot (radio gone while Drone 1 landed): it is not called back to help."""
+    r = Rig(spots(1, 7), spots(2, 3))
+    r.jet[1].pix.land_s = 14.0
+    def when(rig):
+        d1 = rig.jet[1]
+        rig.link[2] = d1.state != "LANDING" or not d1.pix.armed
+    r.run(seconds=80, when=when)
+    assert len(r.kits(2)) == 3 and not any(t.startswith("NIDAR helping") for _, t in r.texts), r.state()
 
 
 def flight_off():

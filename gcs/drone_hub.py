@@ -2070,7 +2070,8 @@ class SharedDroneHub:
             self._pad_waiters.add(did)
             if did == 2 and self._d2_hold_started is None:
                 self._d2_hold_started = now
-            if self.pad_owner is None and not getattr(self, "_pad_timer_pending", False):
+            sharing = self.kit_share is not None and self.pad_owner == 1      # see keep_d2 in _grant_pending_pad
+            if (self.pad_owner is None or sharing) and not getattr(self, "_pad_timer_pending", False):
                 self._pad_timer_pending = True
                 need_timer = True
         if need_timer:
@@ -2191,6 +2192,19 @@ class SharedDroneHub:
             hold = ()
         with self._pad_lock:
             self._pad_timer_pending = False
+            # Sharing: Drone 2 must still be in its hold when Drone 1 is down, so its hold goes on during that landing
+            # (only while Drone 1 is heard: otherwise nobody would tell us that it has landed)
+            keep_d2 = (self.kit_share is not None and self.pad_owner == 1 and 2 in self._pad_waiters
+                       and self.drones[1].is_link_ok(time.monotonic()))
+            if keep_d2:
+                self._pad_timer_pending = True
+        if keep_d2:
+            self._maybe_extend_d2_hold()
+            t = threading.Timer(0.5, self._grant_pending_pad)
+            t.daemon = True
+            t.start()
+            return
+        with self._pad_lock:
             if self.pad_owner is not None or not self._pad_waiters:
                 return
             # Decision 1: D1 ALWAYS goes first; D2 ONLY after D1 is DISARMED.
