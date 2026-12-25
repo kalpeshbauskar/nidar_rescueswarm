@@ -5,7 +5,7 @@ hovering turned at most 53 deg/s, then more than 400 deg/s; the current went fro
 import collections
 import statistics
 
-SPIN_DPS = 90.0             # ArduCopter itself turns at most 60 deg/s in GUIDED and AUTO (ATC_SLEW_YAW 6000)
+SPIN_DPS = 150.0            # normal turns in AUTO reached 95 deg/s in the simulator, the crash was above 400
 CURRENT_FACTOR, CURRENT_STEP_A = 2.5, 20.0
 STICK_CENTRED_US = 60
 

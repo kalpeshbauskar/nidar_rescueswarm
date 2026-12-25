@@ -45,6 +45,14 @@ def test_no_false_alarm():
     assert not a.current(62.0, True, 14.0), "the same peak alarms once"
 
 
+def test_spin_limit():
+    """Normal turns in the simulator mission reached 95 deg/s, the crash was above 400."""
+    for dps, alarm in ((95.0, False), (-95.0, False), (250.0, True), (-250.0, True)):
+        a = AirAlarm()
+        got = [t for t in (a.turning(dps, True, True, i / 3) for i in range(10)) if t]
+        assert len(got) == (1 if alarm else 0), (dps, got)
+
+
 def test_window():
     d = FakeCopter(15851, 1, simulator=False, hb_hz=5.0)
     tmp = tempfile.mkdtemp()
@@ -109,7 +117,7 @@ def test_window():
 
 
 if __name__ == "__main__":
-    for f in (test_crash_numbers, test_no_false_alarm, test_window):
+    for f in (test_crash_numbers, test_no_false_alarm, test_spin_limit, test_window):
         f()
         print("PASS", f.__name__, flush=True)
     os._exit(0)
