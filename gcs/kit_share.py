@@ -123,8 +123,8 @@ class KitShare:
         with self.lock:
             active = self.phase != DONE
             self.phase, self.why = DONE, why
-        if active and self.helper:
-            self.hub.event_cb("SHARE", f"stopped: {why}")
+        if active:
+            self.hub.event_cb("SHARE", f"{'stopped' if self.helper else 'no sharing'}: {why}")
 
     def _trouble(self, s) -> str:
         """Why sharing must not go on, or ''. A drone that landed normally is no trouble."""
@@ -208,6 +208,9 @@ class KitShare:
         if not (hub.is_proven_sim(1) and hub.is_proven_sim(2)):
             return set()
         s = {d: hub.drones[d].snapshot() for d in (1, 2)}
+        # "pad wait pt set" before take-off also leads here, with Drone 1 still in GUIDED: that is no trouble
+        if self.phase == WATCH and not any(s[d]["raw_state"] == "PAD_WAIT" for d in (1, 2)):
+            return set()
         trouble = self._trouble(s)
         if trouble:
             self.cancel(trouble)

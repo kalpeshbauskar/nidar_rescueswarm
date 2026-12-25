@@ -686,6 +686,25 @@ def test_messages():
     assert nc.share_key("zz", 999) < 2 ** 24 and 10_000_000 < 2 ** 24, "exact in a MAVLink float"
 
 
+def test_start_does_not_stop_sharing():
+    """'pad wait pt set' before take-off, while Drone 1 is still in GUIDED: sharing must stay possible."""
+    for text in ("NIDAR pad wait pt set",):
+        r = Rig(spots(1, 7), spots(2, 3))
+        h = r.hub
+        for d, armed in ((1, True), (2, False)):
+            h.drones[d].armed, h.drones[d].mode, h.drones[d].raw_state = armed, "GUIDED", "READY"
+        for d in (1, 2):
+            h._mirror_statustext_to_check(d, h.check_states[d], text)
+        time.sleep(0.6)
+        h._grant_pending_pad()
+        assert h.kit_share.phase == ks.WATCH, (text, h.kit_share.why)
+        # a real problem while a drone waits still stops it, and the GCS says so
+        h.drones[2].armed, h.drones[2].mode, h.drones[2].raw_state = True, "AUTO", "PAD_WAIT"
+        h.kit_share.tick()
+        assert h.kit_share.phase == ks.DONE and any("GUIDED" in e for e in r.events if e.startswith("SHARE")), r.events
+        h.running = False
+
+
 FLIGHTS = [f for n, f in list(globals().items()) if n.startswith("flight_")]
 TESTS = [f for n, f in list(globals().items()) if n.startswith("test_")]
 
