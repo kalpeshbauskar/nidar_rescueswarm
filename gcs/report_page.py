@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import flight_log
 from gcs import mission_record as mr
 from gcs import motor_test as mt
 from gcs import theme
@@ -109,6 +110,9 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
         lines.append(f"  {ktag} -> {k['label']} ({k['time_text']})")
     lines += ["", f"--- MANUAL INTERVENTIONS, FAILSAFES, ABORTS, LINK LOSSES ({len(events)}) ---"]
     lines += [f"  {e['ts_utc']}  {_who(e['drone'])}  {e['kind']}: {e['what']}" for e in events]
+    report["flights"] = extra.get("flights") or []
+    lines += ["", "--- FLIGHTS, FROM ARM TO DISARM (values received by the GCS) ---"] + (
+        flight_log.report_lines(report["flights"]) or ["  none recorded"])
     tests = extra.get("motor_tests") or {}
     report["motor_tests"] = [t for t in tests.values() if t]
     lines += ["", "--- MOTOR TESTS (BENCH, NO PROPELLERS) ---"] + (mt.report_lines(tests) or ["  none saved"])
@@ -131,6 +135,7 @@ class ReportPage(QWidget):
         self._last_snapshot = None
         self._shown_events = []
         self._shown_motors = []
+        self._shown_flights = []
         self._build_ui()
 
     def _build_ui(self):
@@ -195,6 +200,13 @@ class ReportPage(QWidget):
         self.event_table = self._make_table(["TIME (UTC)", "DRONE", "TYPE", "WHAT"])
         self.event_table.setMinimumHeight(120)
         root.addWidget(self.event_table, stretch=1)
+
+        fh = QLabel("FLIGHTS, FROM ARM TO DISARM (last 20)")
+        theme.style(fh, tone="info")
+        root.addWidget(fh)
+        self.flight_table = self._make_table(["DRONE", "START", "TIME", "HIGHEST", "LOWEST V", "HIGHEST A", "MODES", "END AND WARNINGS"])
+        self.flight_table.setMinimumHeight(190)
+        root.addWidget(self.flight_table)
 
         mh = QLabel("MOTOR TESTS (BENCH, NO PROPELLERS)")
         theme.style(mh, tone="info")
@@ -316,6 +328,20 @@ class ReportPage(QWidget):
                     if c == 2:
                         it.setForeground(QColor(theme.BLOCKED if e["kind"] == mr.MANUAL else theme.CHECK))
                     self.event_table.setItem(row, c, it)
+
+        rows = flight_log.table_rows((extra or {}).get("flights"))
+        if rows != self._shown_flights:
+            self._shown_flights = rows
+            self.flight_table.setRowCount(len(rows))
+            for row, vals in enumerate(rows):
+                for c, v in enumerate(vals):
+                    it = QTableWidgetItem(v)
+                    it.setToolTip(v)
+                    if c == 7 and not v.startswith(("DISARMED", "STILL ARMED")):
+                        it.setForeground(QColor(theme.BLOCKED))
+                    elif c == 7 and ";" in v:
+                        it.setForeground(QColor(theme.CHECK))
+                    self.flight_table.setItem(row, c, it)
 
         rows = mt.report_rows((extra or {}).get("motor_tests"))
         if rows != self._shown_motors:

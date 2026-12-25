@@ -26,6 +26,7 @@ SUITES = [
     ("tests/test_height_fence.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_height_fence.py")]),
     ("tests/test_gps_choice.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_gps_choice.py")]),
     ("tests/test_before_flight.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_before_flight.py")]),
+    ("tests/test_flight_log.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_flight_log.py")]),
     ("tests/test_mission_record.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_mission_record.py")]),
     ("tests/test_offline.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_offline.py")]),
     ("tests/test_theme.py", [sys.executable, os.path.join(REPO_ROOT, "tests/test_theme.py")]),

@@ -19,6 +19,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import control_centre as cc
+from gcs.flight_log import FlightLog
 from gcs.gps_choice import GpsChoice
 from gcs import error_help
 from gcs.mission_record import MissionRecord
@@ -209,6 +210,7 @@ class SharedDroneHub:
         self._d2_hold_started = None
         self._d2_last_extend = 0.0
         self.pad_wait_points = {1: None, 2: None}
+        self.flight_log = FlightLog(is_sim=self.is_proven_sim)
         self._flew = {1: False, 2: False}                      # in the air since the last ARM
         self.before_flight = {1: set(), 2: set()}               # ticks of the CHECK page, see before_flight.py
         self.gps_choice = {1: GpsChoice(), 2: GpsChoice()}      # used by the receiver thread of each drone
@@ -425,6 +427,7 @@ class SharedDroneHub:
         """New connection or rebooted flight controller: nothing received before may look live."""
         d, cst = self.drones[did], self.check_states[did]
         self.pilot_tests[did].reset()
+        self.flight_log.interrupted(did, "CONNECTION CHANGED OR DRONE REBOOTED WHILE ARMED")
         if self._flew[did]:
             self._landed(did)                       # a reboot after a crash: nobody saw it disarm
         self.gps_choice[did].reset()
@@ -561,6 +564,8 @@ class SharedDroneHub:
 
     def stop(self):
         self.running = False
+        for did in (1, 2):
+            self.flight_log.interrupted(did, "GCS CLOSED WHILE ARMED")
         with self._conn_lock:
             for did in (1, 2):
                 self._slot_generation[did] += 1
@@ -669,6 +674,7 @@ class SharedDroneHub:
                     self.record.link(did, False, now)
                     self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s). Check drone power, HM30 units and antennas")
                     self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)", drone_id=did)
+                    self.flight_log.warning(did, "NO DATA from the drone", time.monotonic())
                 # Auto-reconnect on serial/TCP if nothing at all arrives for > 8 s
                 if (not port.lower().startswith("udp")) and (now - max(last_rx_any, opened_at)) > 8.0:
                     self.event_cb(f"D{did}_LINK", "Nothing received for 8 s: reopening the port")
@@ -851,6 +857,8 @@ class SharedDroneHub:
                             self.ctrl[did].note_failsafe(time.monotonic())
                         elif src_comp == 1 and "failsafe cleared" in txt.lower():
                             self.ctrl[did].note_failsafe_cleared(time.monotonic())
+                        if src_comp == 1 and (msg.severity <= 4 or sfl.is_active_failsafe_text(txt)):
+                            self.flight_log.warning(did, txt, time.monotonic())
                         if src_comp == 1 and not txt.startswith("NIDAR "):
                             with self._service_lock[did]:
                                 sd = self.service_data[did]
@@ -927,6 +935,7 @@ class SharedDroneHub:
                         mode_now = drone.mode
                     self.ctrl[did].heartbeat(mode_now, new_armed, now)
                     self.record.heartbeat(did, mode_now, new_armed, self.ctrl[did].label(), now)
+                    self.flight_log.heartbeat(did, new_armed, mode_now, self.arm_origin.get(did), now)
                     self.pilot_tests[did].mode(mode_now, now, not new_armed, self.ctrl[did].commanded_at)
                     if not new_armed and self._flew[did]:
                         self._landed(did)
@@ -1003,6 +1012,7 @@ class SharedDroneHub:
                                 took_off_now = True
                     if took_off_now:
                         self.on_first_takeoff(now_wall, did)
+                    self.flight_log.position(did, lat, lon, rel_alt)
                     self._check_proximity()
                     changed = True
 
@@ -1042,6 +1052,7 @@ class SharedDroneHub:
                             drone.battery_a = msg.current_battery / 100.0
                         batt_v_now = drone.battery_v
                         batt_a_now = drone.battery_a
+                    self.flight_log.power(did, batt_v_now, batt_a_now)
                     with cst.lock:
                         if msg.battery_remaining >= 0:
                             cst.battery_pct = int(msg.battery_remaining)

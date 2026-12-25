@@ -489,6 +489,7 @@ class GcsMainWindow(QMainWindow):
             mission_stopped_wall=self.mission_stopped_wall,
             extra={"areas": self.planned_area, "search_pct": self.fly_page.search_pct(s1, s2),
                    "events": self.hub.record.rows(),
+                   "flights": self.hub.flight_log.recent(),
                    "motor_tests": {d: mt.latest(d) for d in (1, 2)}},
         )
         n_ev = len(self.hub.record.rows())
