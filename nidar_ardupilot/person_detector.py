@@ -63,9 +63,9 @@ class JetsonPersonNode(Node):
     def __init__(self):
         super().__init__('jetson_person_node')
         default = os.path.expanduser(
-            '~/nidar_rescueswarm/models/yolo_ros/nidar_person_yolo26s.onnx')
+            '~/nidar_rescueswarm/models/nidar_aerial_v2/person_best.onnx')
         model = self.declare_parameter('model_path', default).value
-        score = self.declare_parameter('min_score', 0.40).value
+        score = self.declare_parameter('min_score', 0.35).value
         image_topic = self.declare_parameter(
             'image_topic', '/camera/image_raw').value
         out_topic = self.declare_parameter(

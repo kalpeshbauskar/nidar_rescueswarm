@@ -514,6 +514,7 @@ class SurvivorRegistry:
         self.dup_radius_m = dup_radius_m
         self.lock = threading.Lock()
         self.items = []
+        self._last_uid = 0
         self.kit_events = []
         self.active_flight = {1: 0, 2: 0}
         self.active_session = {1: None, 2: None}
@@ -579,8 +580,10 @@ class SurvivorRegistry:
                     if it["drone_id"] == drone_id and it["remote_id"] == remote_id:
                         target = it
                         break
-                if target is None:
-                    # G7: Merge within 3 m from the SAME drone (legacy or drifted ID)
+                if target is None and session_code is None:
+                    # G7: Merge close reports from the SAME drone. Only for old messages without
+                    # a session code: since session codes, the Jetson's IDs are permanent, so a
+                    # new ID is a new person even when standing close to another one.
                     for it in self.items:
                         if (it["drone_id"] == drone_id
                                 and geo_dist_m((it["lat"], it["lon"]), (lat, lon)) <= self.dup_radius_m):
@@ -595,7 +598,8 @@ class SurvivorRegistry:
 
             created = False
             if target is None:
-                idx = len(self.items) + 1
+                self._last_uid += 1      # never reused, even after rows are removed
+                idx = self._last_uid
                 label = f"D{drone_id}-S{remote_id}" if remote_id is not None else f"S{idx}"
                 target = {
                     "uid": idx,
@@ -660,6 +664,28 @@ class SurvivorRegistry:
     def kits_snapshot(self):
         with self.lock:
             return [dict(x) for x in self.kit_events]
+
+
+def count_people(rows, radius_m: float = DUP_RADIUS_M) -> int:
+    """How many different PEOPLE the rows describe. A person on the border between the halves
+    is reported by both drones: closest D1/D2 pairs within radius_m count once, each row in
+    at most one pair. Rows of the same drone are always different people. Nothing is hidden."""
+    a = [r for r in rows if r["drone_id"] == 1]
+    b = [r for r in rows if r["drone_id"] == 2]
+    pairs = sorted((geo_dist_m((p["lat"], p["lon"]), (q["lat"], q["lon"])), i, j)
+                   for i, p in enumerate(a) for j, q in enumerate(b))
+    ua, ub = set(), set()
+    for d, i, j in pairs:
+        if d <= radius_m and i not in ua and j not in ub:
+            ua.add(i)
+            ub.add(j)
+    return len(rows) - len(ua)
+
+
+def people_text(rows) -> str:
+    """'10', or '10 (11 reports)' when both drones reported the same person."""
+    n = count_people(rows)
+    return str(n) if n == len(rows) else f"{n} ({len(rows)} reports)"
 
 
 # ---------------------------------------------------------------------------
@@ -2619,7 +2645,7 @@ class ControlCentreWindow(QMainWindow):
                 f"min_batt={fmt_num(ds['min_battery_pct'], 'd', '%')}, "
                 f"survivors={ds['survivors_listed']}, kits={ds['kits_dropped']}"
             )
-        lines += ["", f"--- SURVIVORS ({len(surv_rows)}) ---"]
+        lines += ["", f"--- SURVIVORS: {people_text(surv_rows)} ---"]
         for r in surv_rows:
             dup = f"  [DUP? {', '.join(r['dup_with'])}]" if r["dup_with"] else ""
             lines.append(f"  {r['label']:6s}  {r['lat']:.6f}, {r['lon']:.6f}  {r['drone']}  {r['status']}{dup}")
@@ -2714,7 +2740,7 @@ class ControlCentreWindow(QMainWindow):
         any_seen = (s1["link_age_s"] is not None) or (s2["link_age_s"] is not None)
         if surv_rows:
             dups = sum(1 for r in surv_rows if r["dup_with"])
-            self.lbl_surv_cnt.setText(f"SURVIVORS: {len(surv_rows)}" + (f" ({dups} dup?)" if dups else ""))
+            self.lbl_surv_cnt.setText(f"SURVIVORS: {people_text(surv_rows)}" + (f" ({dups} dup?)" if dups else ""))
         else:
             self.lbl_surv_cnt.setText("SURVIVORS: 0" if any_seen else "SURVIVORS: --")
 

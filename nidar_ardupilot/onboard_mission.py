@@ -431,6 +431,7 @@ class Onboard:
                 self.say('leaning too far to map people, fly slower')
             return
         n0, e0 = self.plan['frame'].ne(g[0], g[1])
+        dets, spots = [], []
         for px, py, score in boxes:
             r = pixel_to_ground(px, py, w, h, self.a.hfov, roll, pitch, yaw, g[2],
                                 self.a.cam_pitch, self.a.cam_yaw)
@@ -440,9 +441,14 @@ class Onboard:
             if not inside(p, self.plan['fence']):
                 continue
             off = math.hypot(px - w / 2, py - h / 2)
-            with self.lock:
-                k = self.tracker.add(*p, score, off, stamp)
-                hits = len({x[4] for x in k['hits']})
+            dets.append((*p, score, off))
+            spots.append(p)
+        if not dets:
+            return
+        with self.lock:
+            tracks = self.tracker.add_frame(dets, stamp)
+            counts = [len({x[4] for x in k['hits']}) for k in tracks]
+        for p, k, hits in zip(spots, tracks, counts):
             if hits >= self.a.min_hits and not k.get('told') and self.mine(p):
                 k['told'] = True
                 self.say('SURVIVOR %.6f %.6f' % self.plan['frame'].ll(*p))
@@ -503,6 +509,10 @@ class Onboard:
                 self.say(f"skip {s['id']}: too near the fence")
             else:
                 ok.append(s)
+        # More people than kits (or than time): the most certain ones come first
+        ok.sort(key=lambda s: -s['sure'])
+        if len(ok) > self.a.kits:
+            self.say(f'{len(ok)} found, {self.a.kits} kits: most certain first')
         ok = ok[:self.a.kits]
         while ok:
             route = order_targets(here, ok)
@@ -746,7 +756,8 @@ def options():
     ap.add_argument('--latency', type=float, default=0.1, help='camera delay, seconds')
     ap.add_argument('--max-tilt', type=float, default=35, help='degrees')
     ap.add_argument('--min-hits', type=int, default=4, help='pictures needed to confirm')
-    ap.add_argument('--merge', type=float, default=3, help='metres: same person')
+    ap.add_argument('--merge', type=float, default=5,
+                    help='metres: same person (two people in one picture are never joined)')
     ap.add_argument('--min-half-lane', type=float, default=5)
     ap.add_argument('--allow-delivery', action='store_true')
     ap.add_argument('--kits', type=int, default=5)

@@ -469,7 +469,7 @@ class FlyPage(QWidget):
                 failsafe_active=fs_map.get(did_p),
             )
         if hasattr(self, "_bottom_tabs"):
-            self._bottom_tabs.setTabText(0, f"SURVIVORS ({len(surv_rows)})")
+            self._bottom_tabs.setTabText(0, f"SURVIVORS: {cc.people_text(surv_rows)}")
 
         st_word = fleet_status_word(s1, s2)
         st_col = {"READY": "#34d399", "SEARCHING": "#38bdf8", "DELIVERING": "#f59e0b",
@@ -500,7 +500,7 @@ class FlyPage(QWidget):
         self.lbl_manual.setText(f"MANUAL INTERVENTIONS: {n_man}")
         theme.style(self.lbl_manual, "badge", "blocked" if n_man else "ready")
         self.kpi_search.setText(f"SEARCH: {sum(progs)/len(progs):.0f}%" if progs else "SEARCH: --")
-        self.kpi_surv.setText(f"SURVIVORS: {len(surv_rows)}")
+        self.kpi_surv.setText(f"SURVIVORS: {cc.people_text(surv_rows)}")
         if d1_k is None and d2_k is None:
             self.kpi_kits.setText("KITS: --")
         else:

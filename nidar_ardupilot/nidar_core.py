@@ -188,11 +188,61 @@ class SurvivorTracker:
             self._next_id += 1
         return best
 
+    def add_frame(self, dets, t, same_box=1.0):
+        """All people of ONE picture together: [(n, e, score, off_centre), ...].
+
+        Two boxes in one picture are two people (unless closer than same_box
+        metres: that is one person boxed twice), so they never share a track.
+        This lets radius be wide enough for geotag error between two lanes
+        without joining neighbours. Returns one track per box."""
+        people, owner = [], []
+        for d in dets:
+            i = next((i for i, p in enumerate(people)
+                      if math.dist(p[:2], d[:2]) < same_box), None)
+            if i is None:
+                people.append(d)
+                i = len(people) - 1
+            elif d[2] > people[i][2]:
+                people[i] = d
+            owner.append(i)
+        spots = [(k, self.pos(k)) for k in self.tracks]
+        near = []
+        for i, p in enumerate(people):
+            for j, (k, q) in enumerate(spots):
+                d = math.dist(q, p[:2])
+                if d <= self.radius:
+                    # A known survivor wins over a spot seen only once or twice
+                    near.append((k['id'] is None, d, i, j))
+        got, used = {}, set()
+        for _, _, i, j in sorted(near):
+            if i not in got and j not in used:
+                got[i] = spots[j][0]
+                used.add(j)
+        for i, (n, e, score, off) in enumerate(people):
+            if i not in got:
+                got[i] = dict(hits=[], id=None)
+                self.tracks.append(got[i])
+            k = got[i]
+            k['hits'].append((off, n, e, score, t))
+            if k['id'] is None and len({x[4] for x in k['hits']}) >= self.min_hits:
+                k['id'] = self._next_id
+                self._next_id += 1
+        return [got[i] for i in owner]
+
     @staticmethod
     def pos(track):
         """Median of the most central third: least lens and tilt error."""
         h = sorted(track['hits'])[:max(3, len(track['hits']) // 3)]
         return statistics.median(x[1] for x in h), statistics.median(x[2] for x in h)
+
+    def sure(self, track):
+        """0 to 1: how certain this is a person. Average of the best score in each of the
+        min_hits best pictures, so one lucky picture cannot win and extra passes do not count."""
+        best = {}
+        for h in track['hits']:
+            best[h[4]] = max(h[3], best.get(h[4], 0))
+        top = sorted(best.values(), reverse=True)[:self.min_hits]
+        return sum(top) / len(top)
 
     def confirmed(self):
         """Seen in enough different pictures, ordered by permanent confirmation ID."""
@@ -204,7 +254,7 @@ class SurvivorTracker:
                 self._next_id += 1
         good.sort(key=lambda k: k['id'])
         return [dict(id=k['id'], n=self.pos(k)[0], e=self.pos(k)[1], hits=len(k['hits']),
-                     score=max(x[3] for x in k['hits'])) for k in good]
+                     score=max(x[3] for x in k['hits']), sure=self.sure(k)) for k in good]
 
 
 # ---------------------------------------------------------------- delivery

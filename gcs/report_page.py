@@ -66,6 +66,7 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
         "within_15m_bonus": total_s <= 15 * 60,
         "within_30m_limit": total_s <= 30 * 60,
         "total_kits_dropped": len(all_kits),
+        "people_found": cc.count_people(surv_rows),
         "drones": [ds1, ds2],
         "survivors": surv_rows,
         "kits_delivered": all_kits,
@@ -100,7 +101,7 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
             f"area={cc.fmt_num(ds['area_ha'], '.2f', ' ha')}, searched={cc.fmt_num(ds['searched_pct'], '.0f', '%')}, "
             f"survivors={ds['survivors_listed']}, kits={ds['kits_dropped']}"
         )
-    lines += ["", f"--- SURVIVORS ({len(surv_rows)}) ---"]
+    lines += ["", f"--- SURVIVORS: {cc.people_text(surv_rows)} ---"]
     for r in surv_rows:
         dup = f"  [DUP? {', '.join(r['dup_with'])}]" if r["dup_with"] else ""
         lines.append(f"  {r['label']:6s}  {r['lat']:.6f}, {r['lon']:.6f}  {r['drone']}  {r['status']}{dup}")
@@ -257,11 +258,11 @@ class ReportPage(QWidget):
             self.lbl_summary.setText(
                 f"TOTAL TIME: {cc.fmt_hms(report['total_time_s'])}   |   "
                 f"15m bonus: {bonus}   |   30m limit: {lim}   |   "
-                f"SURVIVORS: {len(surv_rows)}   |   KITS: {report['total_kits_dropped']}"
+                f"SURVIVORS: {cc.people_text(surv_rows)}   |   KITS: {report['total_kits_dropped']}"
             )
         else:
             self.lbl_summary.setText(
-                f"NO FLIGHT RECORDED YET   |   SURVIVORS: {len(surv_rows)}   |   KITS: {report['total_kits_dropped']}"
+                f"NO FLIGHT RECORDED YET   |   SURVIVORS: {cc.people_text(surv_rows)}   |   KITS: {report['total_kits_dropped']}"
             )
 
         for row, ds in enumerate(report["drones"]):
