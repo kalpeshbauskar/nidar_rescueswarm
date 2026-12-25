@@ -15,6 +15,7 @@ import shutil
 import time
 
 from gcs import error_help
+from gcs import logic
 from gcs import single_flight_logic as sfl
 
 BATTERY_CFG_PATH = os.path.expanduser("~/.nidar_gcs/battery_cfg.json")
@@ -89,6 +90,28 @@ def gps_sats_text(ss: dict, now_mono: float = None) -> str:
         n = ss.get(key) if is_msg_fresh(ss.get("msg_ts"), kind, now_mono, link) else None
         out.append(f"{name} {n if n is not None else '--'}")
     return " | ".join(out)
+
+
+def gps_used_text(ss: dict) -> str:
+    """"USES GPS2", only when the drone has two GPS units."""
+    c = ss.get("gps_used")
+    if not c or ss.get("gps2_sats") is None:
+        return ""
+    return f"USES {c['used']}" + ("" if c["sure"] else " (estimate)")
+
+
+def gps_full_text(ss: dict, now_mono: float = None) -> str:
+    """Both units with fix, satellites and HDOP, and the one that the drone uses."""
+    link = bool((ss.get("telemetry") or {}).get("link_ok"))
+    out = []
+    for n, kind in ((1, "gps_raw"), (2, "gps2_raw")):
+        u = (ss.get("gps_units") or {}).get(n)
+        if u and is_msg_fresh(ss.get("msg_ts"), kind, now_mono, link):
+            fix, sats, hdop = u
+            out.append(f"GPS{n}: {logic.GPS_FIX_TYPES.get(fix, f'FIX_{fix}')}, {'--' if sats is None else sats} sats, "
+                       f"HDOP {'--' if hdop is None else f'{hdop:.2f}'}")
+    used = gps_used_text(ss)
+    return " | ".join(out) + (f" | the drone {used.replace('USES', 'uses')}" if used else "")
 
 
 def load_battery_cells(path: str = BATTERY_CFG_PATH) -> dict:
@@ -584,7 +607,7 @@ def evaluate_grouped_checks(
         gf = tel.get("gps_fix") or "--"
         gf_ok = gf.upper() in sfl.GOOD_GPS_FIXES
         pos_fix = ("pos_fix", "GPS Fix", STATUS_GOOD if gf_ok else STATUS_ACT,
-                   f"{'GOOD' if gf_ok else 'ACT NOW'}: {gf}")
+                   f"{'GOOD' if gf_ok else 'ACT NOW'}: {gf}  [{gps_full_text(service_snap, now)}]")
         sats = tel.get("satellites")
         if sats is None:
             pos_sats = ("pos_sats", f"Satellites (>={sats_req})", STATUS_NODATA, "--")

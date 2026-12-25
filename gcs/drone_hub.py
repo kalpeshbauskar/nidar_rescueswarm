@@ -19,6 +19,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import control_centre as cc
+from gcs.gps_choice import GpsChoice
 from gcs import error_help
 from gcs.mission_record import MissionRecord
 from gcs import logic
@@ -44,7 +45,8 @@ MODE_REPEAT_S = 1.0          # LAND / RTL / ABORT are repeated this often until 
 MODE_WARN_S = 3.0            # after this long without the new mode, show NOT CONFIRMED
 SIM_PROOF_PARAM = "SIM_SPEEDUP"   # exists only in simulator builds (Parameters.cpp, AP_SIM_ENABLED)
 EXTRA_PARAMS = ("FS_THR_ENABLE", "BATT_FS_LOW_ACT", "FS_GCS_ENABLE", "FS_OPTIONS", "ARMING_CHECK", "SYSID_MYGCS",
-                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT", "FRAME_CLASS", "FRAME_TYPE")
+                "GPS_HDOP_GOOD", "FS_EKF_THRESH", "BATT_LOW_VOLT", "FRAME_CLASS", "FRAME_TYPE",
+                "GPS_AUTO_SWITCH", "GPS_PRIMARY", "GPS_TYPE", "GPS_TYPE2")
 # Streams whose silence means "ask again" (a rebooted flight controller forgets every requested rate)
 WATCHED_STREAMS = ("position", "sys_status", "gps_raw", "rc", "landed_state")
 STREAM_SILENT_S = 4.0
@@ -171,6 +173,8 @@ class SharedDroneHub:
                 "msg_ts": {},             # kind -> last monotonic timestamp
                 "hdop": None,
                 "gps1_sats": None, "gps2_sats": None,
+                "gps_units": {},        # 1 / 2 -> (fix number, satellites, HDOP)
+                "gps_used": None,       # GpsChoice.choice(): the GPS that the drone flies with
                 "throttle_pct": None,
                 "yaw_rate_dps": 0.0,
                 "home_lat": None, "home_lon": None,
@@ -205,6 +209,7 @@ class SharedDroneHub:
         self._d2_hold_started = None
         self._d2_last_extend = 0.0
         self.pad_wait_points = {1: None, 2: None}
+        self.gps_choice = {1: GpsChoice(), 2: GpsChoice()}      # used by the receiver thread of each drone
         self.arm_origin = {1: None, 2: None}   # None, 'service', 'single_flight', 'fly', 'pilot'
         self.pads = {1: None, 2: None}
         self.expected_plan_spec = {1: None, 2: None}
@@ -379,10 +384,42 @@ class SharedDroneHub:
             self.event_cb(f"D{did}_LINK", "Disconnected")
             self.logger.log_message(f"D{did}_LINK", "Disconnected by operator", drone_id=did)
 
+    def _on_gps(self, did: int, unit: int, msg, now: float):
+        """Fix, satellites and HDOP everywhere in the GCS are those of the GPS that the drone uses."""
+        eph = int(getattr(msg, "eph", 65535))
+        sats = int(msg.satellites_visible) if msg.satellites_visible != 255 else None
+        hdop = eph / 100.0 if 0 < eph < 65535 else None
+        cst, drone = self.check_states[did], self.drones[did]
+        with cst.lock:
+            params = dict(cst.params)
+        self.gps_choice[did].update(unit, int(msg.fix_type), sats, hdop, now, params)
+        c = self.gps_choice[did].choice(now, params)
+        with self._service_lock[did]:
+            sd = self.service_data[did]
+            sd["msg_ts"]["gps_raw" if unit == 1 else "gps2_raw"] = now
+            sd[f"gps{unit}_sats"] = sats
+            sd["gps_units"][unit] = (int(msg.fix_type), sats, hdop)
+            sd["gps_used"], sd["hdop"] = c, c["hdop"]
+        fix = c["fix"]
+        with drone.lock:
+            drone.gps_fix_num = fix
+            drone.gps_fix = None if fix is None else cc.GPS_FIX_TYPES.get(fix, f"FIX_{fix}")
+            drone.satellites = c["sats"]
+        with cst.lock:
+            cst.gps_fix, cst.satellites = fix, c["sats"]
+        with self._conn_lock:
+            info = self.conn_info[did]
+            info["gps_eph_m"] = c["hdop"]
+            if fix != 6:
+                info["rtk_fixed_since"] = None
+            elif info["rtk_fixed_since"] is None:
+                info["rtk_fixed_since"] = time.monotonic()
+
     def _forget_live_data(self, did: int):
         """New connection or rebooted flight controller: nothing received before may look live."""
         d, cst = self.drones[did], self.check_states[did]
         self.pilot_tests[did].reset()
+        self.gps_choice[did].reset()
         with d.lock:
             d.lat = d.lon = d.rel_alt_m = d.speed_h = d.climb_rate = d.heading_deg = None
             d.battery_v = d.battery_a = d.battery_pct = None
@@ -401,7 +438,8 @@ class SharedDroneHub:
             sd.update(sensors_present=0, sensors_enabled=0, sensors_health=0, vibration=None, imu=None,
                       ekf_flags=None, ekf_vel_var=None, ekf_pos_var=None, ekf_compass_var=None,
                       rc_channels=[], servo_outputs=[], cell_voltages=[], param_total_count=0,
-                      landed_state=None, fence_breach=False, hdop=None, gps1_sats=None, gps2_sats=None, throttle_pct=None,
+                      landed_state=None, fence_breach=False, hdop=None, gps1_sats=None, gps2_sats=None,
+                      gps_units={}, gps_used=None, throttle_pct=None,
                       home_lat=None, home_lon=None, wind_speed_ms=None, wind_dir_deg=None,
                       mah_used=None, min_voltage_v=None, baseline_clips=None, imbalance_since=None)
         with self._conn_lock:
@@ -1140,38 +1178,8 @@ class SharedDroneHub:
                             sd["mah_used"] = float(mc)
                     changed = True
 
-                elif mtype == "GPS2_RAW":
-                    sats2 = int(msg.satellites_visible)
-                    with self._service_lock[did]:
-                        self.service_data[did]["msg_ts"]["gps2_raw"] = now
-                        self.service_data[did]["gps2_sats"] = sats2 if sats2 != 255 else None
-                    changed = True
-
-                elif mtype == "GPS_RAW_INT":
-                    fix_num = int(msg.fix_type)
-                    sats = int(msg.satellites_visible)
-                    eph_raw = int(getattr(msg, "eph", 65535))
-                    eph_m = (eph_raw / 100.0) if (0 < eph_raw < 65535) else None
-                    with self._service_lock[did]:
-                        self.service_data[did]["msg_ts"]["gps_raw"] = now
-                        self.service_data[did]["hdop"] = eph_m
-                        self.service_data[did]["gps1_sats"] = sats if sats != 255 else None
-                    with drone.lock:
-                        drone.gps_fix_num = fix_num
-                        drone.gps_fix = cc.GPS_FIX_TYPES.get(fix_num, f"FIX_{fix_num}")
-                        if sats != 255:
-                            drone.satellites = sats
-                    with cst.lock:
-                        cst.gps_fix = fix_num
-                        if sats != 255:
-                            cst.satellites = sats
-                    with self._conn_lock:
-                        self.conn_info[did]["gps_eph_m"] = eph_m
-                        if fix_num == 6:
-                            if self.conn_info[did]["rtk_fixed_since"] is None:
-                                self.conn_info[did]["rtk_fixed_since"] = time.monotonic()
-                        else:
-                            self.conn_info[did]["rtk_fixed_since"] = None
+                elif mtype in ("GPS_RAW_INT", "GPS2_RAW"):
+                    self._on_gps(did, 1 if mtype == "GPS_RAW_INT" else 2, msg, now)
                     changed = True
 
                 elif mtype == "PARAM_VALUE":
@@ -1605,6 +1613,7 @@ class SharedDroneHub:
                 "msg_ts": dict(sd["msg_ts"]),
                 "hdop": sd["hdop"],
                 "gps1_sats": sd["gps1_sats"], "gps2_sats": sd["gps2_sats"],
+                "gps_units": dict(sd["gps_units"]), "gps_used": sd["gps_used"],
                 "throttle_pct": sd["throttle_pct"],
                 "yaw_rate_dps": sd["yaw_rate_dps"],
                 "home_lat": sd["home_lat"], "home_lon": sd["home_lon"],

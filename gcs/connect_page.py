@@ -508,7 +508,8 @@ class ConnectPage(QWidget):
     def refresh_ui(self):
         for did in (1, 2):
             self.cards[did].update_status(dict(self.hub.get_conn_snapshot(did),
-                                               gps_sats=fl.gps_sats_text(self.hub.service_snapshot(did))))
+                                               gps_sats=" ".join((fl.gps_sats_text(self.hub.service_snapshot(did)),
+                                                                  fl.gps_used_text(self.hub.service_snapshot(did)))).strip()))
         has_err, err_msg = self.hub.has_identity_error()
         self.lbl_id_err.setVisible(has_err)
         if has_err:

@@ -227,7 +227,7 @@ class LiveTelemetryPanel(QFrame):
         if gps_ok:
             gf = tel.get("gps_fix") or "--"
             g_st = fl.STATUS_GOOD if gf.upper() in sfl.GOOD_GPS_FIXES else fl.STATUS_ACT
-            self._set_val(self.nvals["gps"], f"{gf}\n{fl.gps_sats_text(ss, now)}", g_st)
+            self._set_val(self.nvals["gps"], "\n".join(x for x in (f"{gf}  {fl.gps_used_text(ss)}".strip(), fl.gps_sats_text(ss, now)) if x), g_st)
         else:
             self._set_val(self.nvals["gps"], "--", fl.STATUS_NODATA)
 

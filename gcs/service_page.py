@@ -38,6 +38,7 @@ from gcs import theme
 from gcs.motor_picture import MotorPicture
 from gcs.mission_record import warning_text
 from gcs import error_help
+from gcs import flight_logic as fl
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
 
@@ -1449,6 +1450,7 @@ class ServicePage(QWidget):
         self.lbl_sensors.setText(
             f"Firmware:    {fw_s}\n"
             f"GPS / Sats:  {tel.get('gps_fix') or '--'} ({tel.get('satellites') or '--'} sats)\n"
+            f"Each GPS:    {fl.gps_full_text(snap) or '--'}\n"
             f"Battery:     {batt_s}\n"
             f"Vibration:   {vib_s}\n"
             f"Sensors:     {hlth_s}"
