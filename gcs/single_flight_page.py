@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 from gcs import error_help
 from gcs import flight_logic as fl
 from gcs import logic
@@ -78,12 +79,12 @@ class SmallMissionMap(QWidget):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor("#090d16"))
-        p.setPen(QPen(QColor("#1f2937"), 1))
+        p.fillRect(self.rect(), QColor(theme.FIELD))
+        p.setPen(QPen(QColor(theme.BORDER), 1))
         p.drawRect(0, 0, self.width() - 1, self.height() - 1)
 
         if self.home_lat is None or self.home_lon is None:
-            p.setPen(QColor("#94a3b8"))
+            p.setPen(QColor(theme.MUTED))
             p.drawText(self.rect(), Qt.AlignCenter, "Click 'USE DRONE GPS' to set launch position")
             return
 
@@ -92,7 +93,7 @@ class SmallMissionMap(QWidget):
 
         # 30 m normal radius circle
         r30 = 30.0 * scale
-        p.setPen(QPen(QColor("#334155"), 1, Qt.DashLine))
+        p.setPen(QPen(QColor(theme.BORDER), 1, Qt.DashLine))
         p.drawEllipse(int(cx - r30), int(cy - r30), int(2 * r30), int(2 * r30))
 
         # Circular fence if configured
@@ -121,7 +122,7 @@ class SmallMissionMap(QWidget):
             p.drawLine(int(prev_x), int(prev_y), int(cx), int(cy))
 
         # Waypoints
-        p.setFont(QFont("DejaVu Sans Mono", 9, QFont.Bold))
+        p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
         for i, (lat, lon) in enumerate(self.waypoints, 1):
             wx, wy = self._to_xy(lat, lon)
             p.setPen(QPen(QColor("#38bdf8"), 2))
@@ -210,7 +211,7 @@ class SingleFlightPage(QWidget):
 
         # --- Top Bar: Drone selector + Sound test ---
         top = QFrame()
-        top.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        theme.style(top, "card")
         tl = QHBoxLayout(top)
         tl.setContentsMargins(10, 8, 10, 8)
         tl.setSpacing(10)
@@ -223,15 +224,12 @@ class SingleFlightPage(QWidget):
             tl.addWidget(btn)
 
         self.lbl_active_drone = QLabel("SELECTED: DRONE 1")
-        self.lbl_active_drone.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: bold;")
+        theme.style(self.lbl_active_drone, tone="info", size="value")
         tl.addWidget(self.lbl_active_drone)
         tl.addStretch(1)
 
         self.btn_test_sound = QPushButton("TEST SOUND")
-        self.btn_test_sound.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #475569; "
-            "border-radius: 5px; padding: 6px 12px; font-weight: bold; font-size: 11px; }"
-        )
+        theme.style(self.btn_test_sound, "button", "text")
         self.btn_test_sound.clicked.connect(self._on_test_sound)
         tl.addWidget(self.btn_test_sound)
         root.addWidget(top)
@@ -240,18 +238,12 @@ class SingleFlightPage(QWidget):
         self.lbl_sound_warn = QLabel("")
         self.lbl_sound_warn.setVisible(False)
         self.lbl_sound_warn.setWordWrap(True)
-        self.lbl_sound_warn.setStyleSheet(
-            "background-color: #7f1d1d; color: #fecaca; border: 2px solid #ef4444; "
-            "border-radius: 6px; padding: 8px 12px; font-size: 13px; font-weight: bold;"
-        )
+        theme.style(self.lbl_sound_warn, "badge", "alarm", size="title")
         root.addWidget(self.lbl_sound_warn)
 
         self.lbl_control_banner = QLabel("CONTROL: GCS")
         self.lbl_control_banner.setAlignment(Qt.AlignCenter)
-        self.lbl_control_banner.setStyleSheet(
-            "background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; "
-            "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
-        )
+        theme.style(self.lbl_control_banner, "badge", "ready", size="value")
         root.addWidget(self.lbl_control_banner)
 
         # LAND / RETURN HOME / ABORT progress, until the drone REPORTS the new mode
@@ -261,9 +253,7 @@ class SingleFlightPage(QWidget):
         self.lbl_mode_cmd.setVisible(False)
         self.btn_stop_sending = QPushButton("STOP SENDING")
         self.btn_stop_sending.setVisible(False)
-        self.btn_stop_sending.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #ffffff; border: 2px solid #f59e0b; "
-            "border-radius: 6px; padding: 8px 12px; font-weight: bold; }")
+        theme.style(self.btn_stop_sending, "button", "text")
         self.btn_stop_sending.clicked.connect(
             lambda: self.hub.stop_mode_command(self.selected_did, "stopped by operator"))
         cmd_row.addWidget(self.lbl_mode_cmd, 1)
@@ -273,10 +263,7 @@ class SingleFlightPage(QWidget):
         self.lbl_link_alarm = QLabel("LINK ALARM: NO DATA FOR > 2.0 s!")
         self.lbl_link_alarm.setVisible(False)
         self.lbl_link_alarm.setAlignment(Qt.AlignCenter)
-        self.lbl_link_alarm.setStyleSheet(
-            "background-color: #7f1d1d; color: #ffffff; border: 2px solid #ef4444; "
-            "border-radius: 6px; padding: 8px; font-size: 14px; font-weight: bold;"
-        )
+        theme.style(self.lbl_link_alarm, "badge", "alarm", size="title")
         root.addWidget(self.lbl_link_alarm)
 
         # --- Middle Row: Flight Commands (Left) + HM30 & Telemetry (Right) ---
@@ -285,23 +272,22 @@ class SingleFlightPage(QWidget):
 
         # Left: Flight Actions
         act_box = QFrame()
-        act_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 8px;")
+        theme.style(act_box, "card")
         al = QVBoxLayout(act_box)
         al.setContentsMargins(12, 10, 12, 10)
         al.setSpacing(8)
 
         ahdr = QLabel("FLIGHT COMMANDS")
-        ahdr.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
+        theme.heading(ahdr, "text", "title")
         al.addWidget(ahdr)
 
         alt_row = QHBoxLayout()
         lbl_alt = QLabel("Take-off Height (m):")
-        lbl_alt.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        theme.style(lbl_alt, tone="muted")
         self.sp_alt = QDoubleSpinBox()
         self.sp_alt.setRange(sfl.MIN_TAKEOFF_M, sfl.MAX_TAKEOFF_M)
         self.sp_alt.setSingleStep(0.5)
         self.sp_alt.setValue(sfl.DEFAULT_TAKEOFF_M)
-        self.sp_alt.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; padding: 4px;")
         alt_row.addWidget(lbl_alt)
         alt_row.addWidget(self.sp_alt)
         al.addLayout(alt_row)
@@ -315,21 +301,10 @@ class SingleFlightPage(QWidget):
         self.btn_rtl = QPushButton("RETURN HOME DRONE 1")
         self.btn_disarm = QPushButton("DISARM DRONE 1")
 
-        btn_styles = {
-            self.btn_arm: "#0284c7",
-            self.btn_takeoff: "#059669",
-            self.btn_hold: "#7c3aed",
-            self.btn_land: "#d97706",
-            self.btn_rtl: "#ea580c",
-            self.btn_disarm: "#475569",
-        }
-        for b, col in btn_styles.items():
-            b.setMinimumHeight(38)
-            b.setStyleSheet(
-                f"QPushButton {{ background-color: {col}; color: #ffffff; border-radius: 6px; "
-                f"font-weight: bold; font-size: 12px; padding: 6px 10px; }}"
-                f"QPushButton:disabled {{ background-color: #1e293b; color: #64748b; }}"
-            )
+        for b, col in ((self.btn_arm, "info"), (self.btn_takeoff, "ready"), (self.btn_hold, "hold"),
+                       (self.btn_land, "check"), (self.btn_rtl, "check"), (self.btn_disarm, "text")):
+            b.setMinimumHeight(40)
+            theme.style(b, "button", col)
 
         grid.addWidget(self.btn_arm, 0, 0)
         grid.addWidget(self.btn_takeoff, 0, 1)
@@ -348,34 +323,29 @@ class SingleFlightPage(QWidget):
 
         self.lbl_action_status = QLabel("Ready.")
         self.lbl_action_status.setWordWrap(True)
-        self.lbl_action_status.setStyleSheet(
-            "background-color: #090d16; color: #94a3b8; border: 1px solid #1f2937; "
-            "border-radius: 5px; padding: 6px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
-        )
+        theme.style(self.lbl_action_status, "badge", "muted")
         al.addWidget(self.lbl_action_status)
         self.lbl_why = QLabel("")
         self.lbl_why.setWordWrap(True)
         self.lbl_why.setTextFormat(Qt.PlainText)
         self.lbl_why.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_why.setStyleSheet(
-            "background-color: #1c1407; color: #fde68a; border: 1px solid #f59e0b; "
-            "border-radius: 5px; padding: 6px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
-        )
+        theme.style(self.lbl_why, "badge", "check")
         self.lbl_why.setVisible(False)
         al.addWidget(self.lbl_why)
+        al.addStretch(1)
         mid.addWidget(act_box, 1)
 
         # Right: Unified LiveTelemetryPanel + HM30 Link Health
         hm_box = QFrame()
-        hm_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 8px;")
+        theme.style(hm_box, "card")
         hl = QVBoxLayout(hm_box)
         hl.setContentsMargins(8, 8, 8, 8)
         hl.setSpacing(6)
-        self.live_panel = LiveTelemetryPanel(1, "#38bdf8", collapsible=False)
+        self.live_panel = LiveTelemetryPanel(1, "info", collapsible=False)
         hl.addWidget(self.live_panel)
 
         hhdr = QLabel("HM30 RADIO LINK HEALTH")
-        hhdr.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: bold;")
+        theme.heading(hhdr, "text", "title")
         hl.addWidget(hhdr)
 
         hg = QGridLayout()
@@ -391,9 +361,9 @@ class SingleFlightPage(QWidget):
         )
         for r, (k, title) in enumerate(hm_fields):
             kl = QLabel(title + ":")
-            kl.setStyleSheet("color: #94a3b8; font-size: 10px;")
+            theme.style(kl, tone="muted")
             vl = QLabel("--")
-            vl.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+            theme.style(vl, tone="text")
             hg.addWidget(kl, r, 0)
             hg.addWidget(vl, r, 1)
             self.hm_vals[k] = vl
@@ -408,27 +378,27 @@ class SingleFlightPage(QWidget):
         bot.setSpacing(10)
 
         conf_box = QFrame()
-        conf_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 8px;")
+        theme.style(conf_box, "card")
         cl = QVBoxLayout(conf_box)
         cl.setContentsMargins(12, 10, 12, 10)
         cl.setSpacing(6)
         chdr = QLabel("PILOT TESTS (TODAY)")
-        chdr.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
+        theme.heading(chdr, "text", "title")
         cl.addWidget(chdr)
 
         self.lbl_sticks_ts, self.lbl_loiter_ts = QLabel(""), QLabel("")
         for lb in (self.lbl_sticks_ts, self.lbl_loiter_ts):
             lb.setWordWrap(True)
-            lb.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            theme.style(lb, tone="check")
             cl.addWidget(lb)
 
         self.lbl_backup_ts = QLabel("Full Parameter Backup: Not checked")
-        self.lbl_backup_ts.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_backup_ts, tone="muted")
         cl.addWidget(self.lbl_backup_ts)
 
         self.chk_expert = QCheckBox("EXPERT MODE: warnings do not block")
         self.chk_expert.setChecked(True)
-        self.chk_expert.setStyleSheet("color: #fbbf24; font-size: 11px; font-weight: bold;")
+        theme.style(self.chk_expert, tone="check")
         self.chk_expert.toggled.connect(lambda _on: self.refresh_ui())
         cl.addWidget(self.chk_expert)
         cl.addStretch(1)
@@ -436,16 +406,16 @@ class SingleFlightPage(QWidget):
         bot.addWidget(conf_box, 1)
 
         lock_box = QFrame()
-        lock_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 8px;")
+        theme.style(lock_box, "card")
         ll = QVBoxLayout(lock_box)
         ll.setContentsMargins(12, 10, 12, 10)
         ll.setSpacing(6)
         self.lbl_lock_hdr = QLabel("ARM / TAKE OFF GATE")
-        self.lbl_lock_hdr.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
+        theme.style(self.lbl_lock_hdr, tone="text", size="title")
         ll.addWidget(self.lbl_lock_hdr)
         self.lbl_missing = QLabel("")
         self.lbl_missing.setWordWrap(True)
-        self.lbl_missing.setStyleSheet("color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_missing, tone="blocked")
         ll.addWidget(self.lbl_missing)
         self.lock_rows = []                     # (frame, label, button), reused so that a click is never lost
         self._lock_lay = QVBoxLayout()
@@ -454,7 +424,7 @@ class SingleFlightPage(QWidget):
         self.lbl_warnings = QLabel("")
         self.lbl_warnings.setWordWrap(True)
         self.lbl_warnings.setTextFormat(Qt.PlainText)
-        self.lbl_warnings.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_warnings, tone="check")
         ll.addWidget(self.lbl_warnings)
         ll.addStretch(1)
         bot.addWidget(lock_box, 1)
@@ -463,12 +433,12 @@ class SingleFlightPage(QWidget):
 
         # --- Part B: Small Autonomous Mission (1-6 waypoints, real-drone upload allowed here) ---
         sm_box = QFrame()
-        sm_box.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 8px;")
+        theme.style(sm_box, "card")
         sl_lay = QVBoxLayout(sm_box)
         sl_lay.setContentsMargins(12, 10, 12, 10)
         sl_lay.setSpacing(6)
-        sm_hdr = QLabel("SMALL AUTONOMOUS MISSION (1-6 WAYPOINTS, LAND AT LAUNCH)")
-        sm_hdr.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold;")
+        sm_hdr = QLabel("SMALL AUTONOMOUS MISSION (LANDS AT ITS LAUNCH POINT)")
+        theme.style(sm_hdr, tone="info", size="title")
         sl_lay.addWidget(sm_hdr)
 
         sm_body = QHBoxLayout()
@@ -488,10 +458,7 @@ class SingleFlightPage(QWidget):
         self.btn_sm_clear = QPushButton("CLEAR")
         self.btn_sm_clear.clicked.connect(self._on_sm_clear)
         for b in (self.btn_sm_gps, self.btn_sm_undo, self.btn_sm_clear):
-            b.setStyleSheet(
-                "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #475569; "
-                "border-radius: 5px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
-            )
+            theme.style(b, "button", "text")
             sm_r1.addWidget(b)
         sm_ctrl.addLayout(sm_r1)
 
@@ -507,7 +474,7 @@ class SingleFlightPage(QWidget):
         self.sp_sm_spd.setSuffix(" m/s")
         self.sp_sm_spd.valueChanged.connect(lambda v: self._on_sm_value("spd", v))
         for sp in (self.sp_sm_alt, self.sp_sm_spd):
-            sp.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; padding: 4px;")
+            pass
         sm_r2.addWidget(QLabel("Height:"))
         sm_r2.addWidget(self.sp_sm_alt)
         sm_r2.addWidget(QLabel("Speed:"))
@@ -515,17 +482,11 @@ class SingleFlightPage(QWidget):
         sm_ctrl.addLayout(sm_r2)
 
         sm_r3 = QHBoxLayout()
-        self.btn_sm_upload = QPushButton("UPLOAD & VERIFY")
-        self.btn_sm_upload.setStyleSheet(
-            "QPushButton { background-color: #0284c7; color: #ffffff; border-radius: 5px; padding: 7px 12px; font-weight: bold; }"
-            "QPushButton:disabled { background-color: #1e293b; color: #64748b; }"
-        )
+        self.btn_sm_upload = QPushButton("UPLOAD && VERIFY")
+        theme.style(self.btn_sm_upload, "button", "info")
         self.btn_sm_upload.clicked.connect(self._on_sm_upload)
         self.btn_sm_start = QPushButton("START MISSION")
-        self.btn_sm_start.setStyleSheet(
-            "QPushButton { background-color: #059669; color: #ffffff; border-radius: 5px; padding: 7px 12px; font-weight: bold; }"
-            "QPushButton:disabled { background-color: #1e293b; color: #64748b; }"
-        )
+        theme.style(self.btn_sm_start, "button", "ready")
         self.btn_sm_start.clicked.connect(self._on_sm_start)
         sm_r3.addWidget(self.btn_sm_upload)
         sm_r3.addWidget(self.btn_sm_start)
@@ -533,12 +494,12 @@ class SingleFlightPage(QWidget):
 
         self.lbl_sm_info = QLabel("Click 'USE DRONE GPS', click 1-6 points on map, then UPLOAD & VERIFY.")
         self.lbl_sm_info.setWordWrap(True)
-        self.lbl_sm_info.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_sm_info, tone="muted")
         sm_ctrl.addWidget(self.lbl_sm_info)
 
         self.lbl_link_loss_behavior = QLabel("LINK LOST ACTION: --")
         self.lbl_link_loss_behavior.setWordWrap(True)
-        self.lbl_link_loss_behavior.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_link_loss_behavior, tone="check")
         sm_ctrl.addWidget(self.lbl_link_loss_behavior)
         sm_ctrl.addStretch(1)
 
@@ -552,12 +513,8 @@ class SingleFlightPage(QWidget):
         self.selected_did = 1 if did == 1 else 2
         self.lbl_active_drone.setText(f"SELECTED: DRONE {self.selected_did}")
         for x, btn in ((1, self.btn_d1), (2, self.btn_d2)):
-            active = (x == self.selected_did)
-            bg = "#0284c7" if active else "#1e293b"
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {bg}; color: #ffffff; border-radius: 5px; "
-                f"padding: 6px 14px; font-weight: bold; font-size: 12px; }}"
-            )
+            btn.setCheckable(True)
+            btn.setChecked(x == self.selected_did)
         dname = f"DRONE {self.selected_did}"
         self.btn_arm.setText(f"ARM {dname}")
         self.btn_takeoff.setText(f"TAKE OFF {dname}")
@@ -565,7 +522,7 @@ class SingleFlightPage(QWidget):
         self.btn_land.setText(f"LAND {dname}")
         self.btn_rtl.setText(f"RETURN HOME {dname}")
         self.btn_disarm.setText(f"DISARM {dname}")
-        self.btn_sm_upload.setText(f"UPLOAD & VERIFY {dname}")
+        self.btn_sm_upload.setText(f"UPLOAD && VERIFY {dname}")
         self.btn_sm_start.setText(f"START MISSION {dname}")
         for sp, k in ((self.sp_sm_alt, "alt"), (self.sp_sm_spd, "spd")):
             sp.blockSignals(True)          # each drone keeps its own height and speed
@@ -770,10 +727,7 @@ class SingleFlightPage(QWidget):
 
     def _on_action_status(self, did: int, text: str, col: str):
         self.lbl_action_status.setText(f"[DRONE {did}] {text}")
-        self.lbl_action_status.setStyleSheet(
-            f"background-color: #090d16; color: {col}; border: 1px solid #1f2937; "
-            "border-radius: 5px; padding: 6px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.lbl_action_status, "badge", col)
 
     def _load_backup(self, did: int) -> tuple:
         """(time, full, params) of the newest backup FILE. Read again whenever a newer file appears."""
@@ -1088,8 +1042,8 @@ class SingleFlightPage(QWidget):
         finally:
             self.hub.end_run(did, run)
 
-    def _on_hold_clicked(self):
-        did = self.selected_did
+    def _on_hold_clicked(self, did: int = None):
+        did = did or self.selected_did        # the bar on top of every page names the drone
         if not self._confirm_if_pilot(did, "HOLD (GUIDED)"):
             return
         self.hub.stop_mode_command(did, "HOLD pressed")
@@ -1144,14 +1098,14 @@ class SingleFlightPage(QWidget):
                 self.hub.end_run(did, run)
         threading.Thread(target=work, daemon=True, name=f"SFHold{did}").start()
 
-    def _on_land_clicked(self):
-        did = self.selected_did
+    def _on_land_clicked(self, did: int = None):
+        did = did or self.selected_did
         if self._confirm_if_pilot(did, "LAND"):
             self.hub.command_mode_until_confirmed(did, "LAND", "LAND pressed")
             self.action_status.emit(did, "LAND: sending until the drone reports it", "#fbbf24")
 
-    def _on_rtl_clicked(self):
-        did = self.selected_did
+    def _on_rtl_clicked(self, did: int = None):
+        did = did or self.selected_did
         if self._confirm_if_pilot(did, "RETURN HOME (RTL)"):
             self.hub.command_mode_until_confirmed(did, "RTL", "RETURN HOME pressed")
             self.action_status.emit(did, "RETURN HOME: sending until the drone reports it", "#fbbf24")
@@ -1172,16 +1126,15 @@ class SingleFlightPage(QWidget):
     def _show_lock_rows(self, blocks: list, medium: str, port: str):
         while len(self.lock_rows) < len(blocks):
             fr = QFrame()
-            fr.setStyleSheet("QFrame { border: 1px solid #7f1d1d; border-radius: 4px; }")
+            theme.style(fr, "card")
             lay = QHBoxLayout(fr)
             lay.setContentsMargins(6, 4, 6, 4)
             lb = QLabel("")
             lb.setWordWrap(True)
             lb.setTextFormat(Qt.PlainText)
-            lb.setStyleSheet("border: none; color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            theme.style(lb, tone="blocked")
             bt = QPushButton("")
-            bt.setStyleSheet("QPushButton { background-color: #0284c7; color: #ffffff; border: none; border-radius: 4px; "
-                             "padding: 4px 8px; font-weight: bold; font-size: 10px; }")
+            theme.style(bt, "button", "info")
             bt.clicked.connect(lambda _c=False, b=bt: self.goto_page.emit(b.property("page"), self.selected_did))
             lay.addWidget(lb, 1)
             lay.addWidget(bt, 0, Qt.AlignTop)
@@ -1250,20 +1203,11 @@ class SingleFlightPage(QWidget):
         ctrl = self._control_state_for(did)
         self.lbl_control_banner.setText(f"DRONE {did} CONTROL: {ctrl}")
         if ctrl != "GCS" and not ctrl.startswith("FAILSAFE"):
-            self.lbl_control_banner.setStyleSheet(
-                "background-color: #78350f; color: #fde68a; border: 2px solid #f59e0b; "
-                "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
-            )
+            theme.style(self.lbl_control_banner, "badge", "check", size="value")
         elif ctrl.startswith("FAILSAFE"):
-            self.lbl_control_banner.setStyleSheet(
-                "background-color: #7f1d1d; color: #fecaca; border: 2px solid #ef4444; "
-                "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
-            )
+            theme.style(self.lbl_control_banner, "badge", "alarm", size="value")
         else:
-            self.lbl_control_banner.setStyleSheet(
-                "background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; "
-                "border-radius: 6px; padding: 8px; font-size: 15px; font-weight: bold;"
-            )
+            theme.style(self.lbl_control_banner, "badge", "ready", size="value")
 
         # LAND / RETURN HOME / ABORT state (the other drone is shown too: it may be the one in trouble)
         txts, bad, active = [], False, False
@@ -1276,9 +1220,7 @@ class SingleFlightPage(QWidget):
         self.lbl_mode_cmd.setText("\n".join(txts))
         self.lbl_mode_cmd.setVisible(bool(txts))
         self.btn_stop_sending.setVisible(active)
-        self.lbl_mode_cmd.setStyleSheet(
-            f"background-color: {'#b91c1c' if bad else '#1e3a5f'}; color: #ffffff; border: 2px solid "
-            f"{'#ffffff' if bad else '#38bdf8'}; border-radius: 6px; padding: 8px; font-size: 16px; font-weight: bold;")
+        theme.style(self.lbl_mode_cmd, "badge", "alarm" if bad else "info", size="value")
         if bad and (now_m - self._last_alarm_mono) >= 2.5:
             self._last_alarm_mono = now_m
             sfl.play_alarm_sound_async()
@@ -1338,21 +1280,21 @@ class SingleFlightPage(QWidget):
         w_txt = f", {n_warn} warning(s)" if n_warn else ""
         if unlocked and not pilot_has:
             self.lbl_lock_hdr.setText(f"ARM / TAKE OFF GATE — DRONE {did}: UNLOCKED{w_txt}")
-            self.lbl_lock_hdr.setStyleSheet(f"color: {'#fbbf24' if n_warn else '#34d399'}; font-size: 13px; font-weight: bold;")
+            theme.style(self.lbl_lock_hdr, None, "check" if n_warn else "ready", size="title")
             self.lbl_missing.setText("Nothing blocks. The warnings below are asked once when you press a button."
                                      if n_warn else "All checks passed.")
-            self.lbl_missing.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            theme.style(self.lbl_missing, tone="ready")
         else:
             self.lbl_lock_hdr.setText(
                 f"ARM / TAKE OFF GATE — DRONE {did}: LOCKED ({len(blocks) + int(pilot_has)} to fix{w_txt})")
-            self.lbl_lock_hdr.setStyleSheet("color: #f87171; font-size: 13px; font-weight: bold;")
+            theme.style(self.lbl_lock_hdr, tone="blocked", size="title")
             head = ["ARM and TAKE OFF stay grey until every red line is fixed."]
             if pilot_has:
                 head.append(f"{ctrl}: the GCS does not take control back by itself.")
             if not self.hub.is_proven_sim(did):
                 head.append("For a bench test WITHOUT propellers use SERVICE > 4. Arm & Tests.")
             self.lbl_missing.setText("\n".join(head))
-            self.lbl_missing.setStyleSheet("color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            theme.style(self.lbl_missing, tone="blocked")
         self._show_lock_rows(blocks, cs.get("medium") or "", cs.get("port") or "")
         self.lbl_warnings.setText("\n".join(
             [f"WARNING: {w}" for w in warns] + [f"WARNING (TAKE OFF): {w}" for w in alt_w]

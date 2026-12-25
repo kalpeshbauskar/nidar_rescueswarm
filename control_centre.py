@@ -1705,7 +1705,7 @@ class VideoDisplayWidget(QWidget):
             p.setFont(QFont("DejaVu Sans", 14, QFont.Bold))
             p.drawText(self.rect(), Qt.AlignCenter, "NO VIDEO")
             p.setPen(QColor("#475569"))
-            p.setFont(QFont("DejaVu Sans Mono", 8))
+            p.setFont(QFont("DejaVu Sans Mono", 11))
             p.drawText(self.rect().adjusted(0, 36, 0, 0), Qt.AlignCenter,
                        f"DRONE {self.drone_id}  |  {self.status_text}")
 
@@ -1828,7 +1828,7 @@ class TacticalMapWidget(QWidget):
                 p.setPen(QPen(QColor("#052e16"), 1))
                 p.drawRect(int(hp.x() - 5), int(hp.y() - 5), 10, 10)
                 p.setPen(QColor("#86efac"))
-                p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+                p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
                 ox = -22 if did == 1 else 7
                 p.drawText(int(hp.x() + ox), int(hp.y() + 4), f"H{did}")
 
@@ -1845,7 +1845,7 @@ class TacticalMapWidget(QWidget):
                 p.setPen(QPen(QColor("#ef4444"), 1.6, Qt.DashLine))
                 p.drawEllipse(sp, 9.5, 9.5)
             p.setPen(col)
-            p.setFont(QFont("DejaVu Sans Mono", 7, QFont.Bold))
+            p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
             p.drawText(int(sp.x() + 9), int(sp.y() - 4), s["label"] + ("?" if is_dup else ""))
 
         # 7. Drones & trails
@@ -1868,7 +1868,7 @@ class TacticalMapWidget(QWidget):
                 p.setBrush(QBrush(col if snap["armed"] else QColor("#1e293b")))
                 p.setPen(QPen(col, 2))
                 p.drawEllipse(dp, 7.0, 7.0)
-                p.setFont(QFont("DejaVu Sans Mono", 9, QFont.Bold))
+                p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
                 p.setPen(col)
                 p.drawText(int(dp.x() + 10), int(dp.y() + 4), f"D{did}" if ok else f"D{did} (NO LINK)")
 
@@ -1880,7 +1880,7 @@ class TacticalMapWidget(QWidget):
         p.drawLine(bx, by, int(bx + nice_m * scale), by)
         p.drawLine(bx, by - 4, bx, by + 4)
         p.drawLine(int(bx + nice_m * scale), by - 4, int(bx + nice_m * scale), by + 4)
-        p.setFont(QFont("DejaVu Sans Mono", 8))
+        p.setFont(QFont("DejaVu Sans Mono", 11))
         p.drawText(bx, by - 7, f"{nice_m} m")
 
         nx, ny = w - 24, 48
@@ -1901,11 +1901,11 @@ class TacticalMapWidget(QWidget):
             ("#ef4444", "◌ Dup?"),
         ]
         lx = 12
-        p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+        p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
         for hex_c, txt in legend:
             p.setPen(QColor(hex_c))
             p.drawText(lx, 17, txt)
-            lx += len(txt) * 7 + 12
+            lx += p.fontMetrics().horizontalAdvance(txt) + 10
 
 
 def reconcile_kits(drone_id: int, snap: dict, surv_rows: list, kit_events: list):

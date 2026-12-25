@@ -19,14 +19,15 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 from gcs import flight_logic as fl
 from gcs import logic
 
 STATUS_COLORS = {
-    "green": "#34d399",
-    "red": "#f87171",
-    "yellow": "#fbbf24",
-    "grey": "#64748b",
+    "green": theme.READY,
+    "red": theme.BLOCKED,
+    "yellow": theme.CHECK,
+    "grey": theme.MUTED,
 }
 
 
@@ -39,33 +40,24 @@ class DroneCheckCard(QFrame):
         super().__init__(parent)
         self.did = drone_id
         self.setObjectName("CheckCard")
-        self.setStyleSheet("""
-            QFrame#CheckCard {
-                background-color: #111827;
-                border: 1px solid #1f2937;
-                border-radius: 8px;
-            }
-        """)
+        theme.style(self, "card")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(6)
 
         top = QHBoxLayout()
         hdr = QLabel(f"DRONE {drone_id}  (expected sysid {drone_id})")
-        hdr.setStyleSheet(f"color: {accent_hex}; font-weight: bold; font-size: 13px;")
+        theme.style(hdr, None, accent_hex, size="title")
         top.addWidget(hdr)
         top.addStretch(1)
         lbl_c = QLabel("Battery:")
-        lbl_c.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        theme.style(lbl_c, tone="muted")
         self.cmb_cells = QComboBox()
         for c in (3, 4, 5, 6, 7, 8, 10, 12):
             self.cmb_cells.addItem(f"{c}S", c)
         idx = self.cmb_cells.findData(int(initial_cells))
         if idx >= 0:
             self.cmb_cells.setCurrentIndex(idx)
-        self.cmb_cells.setStyleSheet(
-            "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; padding: 2px 6px; font-size: 11px;"
-        )
         self.cmb_cells.currentIndexChanged.connect(
             lambda _i: self.cells_changed.emit(self.did, int(self.cmb_cells.currentData() or fl.DEFAULT_CELL_COUNT))
         )
@@ -76,7 +68,6 @@ class DroneCheckCard(QFrame):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self._body = QWidget()
         self._body_lay = QVBoxLayout(self._body)
         self._body_lay.setContentsMargins(2, 2, 2, 2)
@@ -101,24 +92,24 @@ class DroneCheckCard(QFrame):
             self.vals.clear()
             for gname, rows in groups:
                 gf = QFrame()
-                gf.setStyleSheet("background-color: #090d16; border: 1px solid #1f2937; border-radius: 6px;")
+                theme.style(gf, "well")
                 gl = QVBoxLayout(gf)
                 gl.setContentsMargins(8, 6, 8, 6)
                 gl.setSpacing(3)
                 gh = QLabel(gname.upper())
-                gh.setStyleSheet("color: #38bdf8; font-size: 10px; font-weight: bold;")
+                theme.style(gh, tone="info")
                 gl.addWidget(gh)
                 grid = QGridLayout()
                 grid.setHorizontalSpacing(8)
                 grid.setVerticalSpacing(3)
                 for r, (k, title, _st, _det) in enumerate(rows):
                     dot = QLabel("●")
-                    dot.setFixedWidth(14)
+                    dot.setFixedWidth(18)
                     kl = QLabel(title)
-                    kl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+                    theme.style(kl, tone="muted")
                     vl = QLabel("--")
                     vl.setWordWrap(True)
-                    vl.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+                    theme.style(vl, tone="muted")
                     grid.addWidget(dot, r, 0)
                     grid.addWidget(kl, r, 1)
                     grid.addWidget(vl, r, 2)
@@ -131,14 +122,12 @@ class DroneCheckCard(QFrame):
 
         for _gname, rows in groups:
             for k, _lbl, st_word, det in rows:
-                col = fl.STATUS_HEX.get(st_word, "#64748b")
+                col = fl.STATUS_HEX.get(st_word, theme.MUTED)
                 if k in self.dots:
-                    self.dots[k].setStyleSheet(f"color: {col}; font-size: 12px;")
+                    theme.style(self.dots[k], None, col)
                 if k in self.vals:
                     self.vals[k].setText(det)
-                    self.vals[k].setStyleSheet(
-                        f"color: {col}; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
-                    )
+                    theme.style(self.vals[k], None, col)
 
     def apply_results(self, results: list):
         """Legacy flat results fallback when hub is None."""
@@ -177,10 +166,7 @@ class CheckPage(QWidget):
                 self.ed_port[did].setReadOnly(True)
             self.btn_connect.setText("SHARED LINK ACTIVE")
             self.btn_connect.setEnabled(False)
-            self.btn_connect.setStyleSheet(
-                "QPushButton { background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; "
-                "border-radius: 5px; padding: 6px 14px; font-weight: bold; font-size: 11px; }"
-            )
+            theme.style(self.btn_connect, "button", "ready")
             self.btn_refresh.setEnabled(True)
             self.btn_recheck.setEnabled(True)
 
@@ -189,12 +175,10 @@ class CheckPage(QWidget):
         self.timer.start(250)
 
     def _build_ui(self, port1: str, port2: str):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root = theme.scroll_layout(self)
 
         bar = QFrame()
-        bar.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        theme.style(bar, "card")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(8, 6, 8, 6)
         bl.setSpacing(8)
@@ -202,85 +186,63 @@ class CheckPage(QWidget):
         self.ed_port = {}
         for did, default_port in ((1, port1), (2, port2)):
             lbl = QLabel(f"D{did}:")
-            lbl.setStyleSheet(f"color: {'#38bdf8' if did == 1 else '#34d399'}; font-weight: bold;")
+            theme.style(lbl, None, "info")
             ed = QLineEdit(default_port)
-            ed.setStyleSheet(
-                "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 4px 6px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
-            )
             bl.addWidget(lbl)
             bl.addWidget(ed, stretch=1)
             self.ed_port[did] = ed
 
         self.btn_connect = QPushButton("CONNECT (READ-ONLY)")
-        self.btn_connect.setStyleSheet(
-            "QPushButton { background-color: #0284c7; color: #ffffff; border-radius: 5px; "
-            "padding: 5px 12px; font-weight: bold; font-size: 11px; }"
-        )
+        theme.style(self.btn_connect, "button", "info")
         self.btn_connect.clicked.connect(self._toggle_connect)
         bl.addWidget(self.btn_connect)
 
         self.btn_refresh = QPushButton("REFRESH PARAMS")
         self.btn_refresh.setEnabled(False)
-        self.btn_refresh.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
-            "border-radius: 5px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
-            "QPushButton:disabled { color: #475569; }"
-        )
+        theme.style(self.btn_refresh, "button", "text")
         self.btn_refresh.clicked.connect(self._on_refresh_params)
         bl.addWidget(self.btn_refresh)
 
         self.btn_recheck = QPushButton("RE-CHECK PRE-ARM")
         self.btn_recheck.setEnabled(False)
-        self.btn_recheck.setStyleSheet(
-            "QPushButton { background-color: #0284c7; color: #ffffff; border-radius: 5px; "
-            "padding: 5px 10px; font-weight: bold; font-size: 11px; }"
-            "QPushButton:disabled { background-color: #1e293b; color: #475569; }"
-        )
+        theme.style(self.btn_recheck, "button", "info")
         self.btn_recheck.clicked.connect(self._on_recheck_prearm)
         bl.addWidget(self.btn_recheck)
         root.addWidget(bar)
 
         self.lbl_plan_ref = QLabel("Planned reference: D1 25 m (RTL 15 m) | D2 32 m (RTL 20 m) | Speed 5.0 m/s  (grey = no data)")
-        self.lbl_plan_ref.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_plan_ref, tone="muted")
         root.addWidget(self.lbl_plan_ref)
 
         self.lbl_ready = QLabel("NOT READY  —  0 / 28 checks green")
         self.lbl_ready.setAlignment(Qt.AlignCenter)
-        self.lbl_ready.setStyleSheet(
-            "background-color: #1e293b; color: #94a3b8; border: 2px solid #475569; "
-            "border-radius: 8px; padding: 8px; font-size: 17px; font-weight: bold;"
-        )
+        theme.style(self.lbl_ready, "badge", "muted", size="value")
         root.addWidget(self.lbl_ready)
 
         reload_bar = QFrame()
-        reload_bar.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        theme.style(reload_bar, "card")
         rl = QHBoxLayout(reload_bar)
         rl.setContentsMargins(8, 5, 8, 5)
         self.lbl_reload = QLabel("Post-flight kit reload: not required yet.")
-        self.lbl_reload.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_reload, tone="muted")
         rl.addWidget(self.lbl_reload, stretch=1)
         self.btn_kits_reloaded = QPushButton("KITS RELOADED")
         self.btn_kits_reloaded.setEnabled(False)
-        self.btn_kits_reloaded.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #64748b; border: 1px solid #334155; "
-            "border-radius: 5px; padding: 4px 12px; font-weight: bold; font-size: 11px; }"
-            "QPushButton:enabled { background-color: #059669; color: #ffffff; border: 1px solid #34d399; }"
-        )
+        theme.style(self.btn_kits_reloaded, "button", "ready")
         self.btn_kits_reloaded.clicked.connect(self._on_kits_reloaded)
         rl.addWidget(self.btn_kits_reloaded)
         root.addWidget(reload_bar)
 
         rtk_bar = QFrame()
-        rtk_bar.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        theme.style(rtk_bar, "card")
         rkl = QHBoxLayout(rtk_bar)
         rkl.setContentsMargins(8, 5, 8, 5)
         self.chk_allow_no_rtk = QCheckBox("NO RTK BASE — accept flying WITHOUT RTK (before START only)")
-        self.chk_allow_no_rtk.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
+        theme.style(self.chk_allow_no_rtk, tone="check")
         self.chk_allow_no_rtk.toggled.connect(self._on_allow_no_rtk_toggled)
         rkl.addWidget(self.chk_allow_no_rtk)
         self.lbl_rtk_chk = QLabel("RTK Base: NO BASE")
-        self.lbl_rtk_chk.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_rtk_chk, tone="muted")
         rkl.addStretch(1)
         rkl.addWidget(self.lbl_rtk_chk)
         root.addWidget(rtk_bar)
@@ -288,8 +250,8 @@ class CheckPage(QWidget):
         cards_row = QHBoxLayout()
         cards_row.setSpacing(10)
         self.cards = {
-            1: DroneCheckCard(1, "#38bdf8", self._cells.get(1, fl.DEFAULT_CELL_COUNT)),
-            2: DroneCheckCard(2, "#34d399", self._cells.get(2, fl.DEFAULT_CELL_COUNT)),
+            1: DroneCheckCard(1, "info", self._cells.get(1, fl.DEFAULT_CELL_COUNT)),
+            2: DroneCheckCard(2, "info", self._cells.get(2, fl.DEFAULT_CELL_COUNT)),
         }
         for did in (1, 2):
             self.cards[did].cells_changed.connect(self._on_cells_changed)
@@ -328,14 +290,14 @@ class CheckPage(QWidget):
             self.btn_kits_reloaded.setEnabled(disarmed)
             if disarmed:
                 self.lbl_reload.setText("Post-flight: reload all 5 kit bays on both drones, then click KITS RELOADED.")
-                self.lbl_reload.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+                theme.style(self.lbl_reload, tone="check")
             else:
                 self.lbl_reload.setText("Post-flight: wait until BOTH drones are disarmed before confirming kit reload.")
-                self.lbl_reload.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+                theme.style(self.lbl_reload, tone="blocked")
         else:
             self.btn_kits_reloaded.setEnabled(False)
             self.lbl_reload.setText("Post-flight kit reload: confirmed / not required.")
-            self.lbl_reload.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            theme.style(self.lbl_reload, tone="ready")
 
     def _on_kits_reloaded(self):
         if not self._both_disarmed():
@@ -364,10 +326,7 @@ class CheckPage(QWidget):
         self.monitor = logic.CheckMonitor(self.states, ports)
         self.monitor.start()
         self.btn_connect.setText("DISCONNECT")
-        self.btn_connect.setStyleSheet(
-            "QPushButton { background-color: #b91c1c; color: #ffffff; border-radius: 5px; "
-            "padding: 5px 12px; font-weight: bold; font-size: 11px; }"
-        )
+        theme.style(self.btn_connect, "button", "blocked")
         self.btn_refresh.setEnabled(True)
 
     def disconnect_monitor(self):
@@ -375,10 +334,7 @@ class CheckPage(QWidget):
             self.monitor.stop()
             self.monitor = None
         self.btn_connect.setText("CONNECT (READ-ONLY)")
-        self.btn_connect.setStyleSheet(
-            "QPushButton { background-color: #0284c7; color: #ffffff; border-radius: 5px; "
-            "padding: 5px 12px; font-weight: bold; font-size: 11px; }"
-        )
+        theme.style(self.btn_connect, "button", "info")
         self.btn_refresh.setEnabled(False)
 
     def _on_refresh_params(self):
@@ -446,19 +402,10 @@ class CheckPage(QWidget):
             w_txt = f"  |  WATCH: {', '.join(watch)}" if watch else ""
             self.lbl_ready.setText(f"READY  —  {green_cnt} / {total_cnt} checks green{w_txt}")
             self.lbl_ready.setWordWrap(True)
-            self.lbl_ready.setStyleSheet(
-                "background-color: #064e3b; color: #6ee7b7; border: 2px solid #10b981; "
-                "border-radius: 8px; padding: 8px; font-size: 17px; font-weight: bold;"
-            )
+            theme.style(self.lbl_ready, "badge", "ready", size="value")
         else:
-            bg = "#450a0a" if has_red else "#1e293b"
-            fg = "#fca5a5" if has_red else "#94a3b8"
-            bd = "#ef4444" if has_red else "#475569"
             self.lbl_ready.setText(f"NOT READY  —  {green_cnt} / {total_cnt} checks green")
-            self.lbl_ready.setStyleSheet(
-                f"background-color: {bg}; color: {fg}; border: 2px solid {bd}; "
-                "border-radius: 8px; padding: 8px; font-size: 17px; font-weight: bold;"
-            )
+            theme.style(self.lbl_ready, "badge", "blocked" if has_red else "muted")
 
     def shutdown(self):
         self.timer.stop()

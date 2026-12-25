@@ -258,7 +258,7 @@ def g_streams(base):
     assert "TREAT AS REAL DRONE D1" in r.win.mode_badge.text()
     ports, hub.ports = hub.ports, {1: "/dev/ttyFAKE1", 2: hub.ports[2]}      # only the name is read for the sign
     r.pump(0.5)
-    assert "REAL DRONE D1" in r.win.mode_badge.text() and "#7c3aed" in r.win.mode_badge.styleSheet()
+    assert "REAL DRONE D1" in r.win.mode_badge.text() and r.win.mode_badge.property("t_tone") == "real"
     r.shot("4_real_drone")
     hub.ports, hub.is_proven_sim = ports, proof
     r.close()
@@ -275,7 +275,7 @@ def g_lost(base):
     assert r.pump(4, lambda: "VIDEO REC" not in r.sign(1)), r.sign(1)
     dt = time.monotonic() - t0
     r.pump(2.5)
-    assert r.sign(1) == "VIDEO 1 NOT SAVED: NO PICTURE" and "#b91c1c" in r.win.lbl_video_rec[1].styleSheet(), r.sign(1)
+    assert r.sign(1) == "VIDEO 1 NOT SAVED: NO PICTURE" and r.win.lbl_video_rec[1].property("t_tone") == "alarm", r.sign(1)
     assert "VIDEO REC 2" in r.sign(2), "drone 2 disturbed"
     r.shot("5_lost_stream")
     f1 = r.files(1)
@@ -316,7 +316,7 @@ def g_full(base):
     for _ in range(20):
         r.pump(0.1)
         assert "VIDEO REC" not in r.sign(1) or os.path.getsize(r.files(1)[-1]) > 0
-    assert "#b91c1c" in r.win.lbl_free.styleSheet() and "#b91c1c" in r.win.lbl_video_rec[1].styleSheet()
+    assert r.win.lbl_free.property("t_tone") == r.win.lbl_video_rec[1].property("t_tone") == "alarm"
     r.win.fly_page._on_snapshot_clicked(1)
     r.pump(1.5)
     txt = r.win.fly_page.lbl_snap[1].text()

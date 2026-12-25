@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 from gcs import flight_logic as fl
 from gcs import single_flight_logic as sfl
 
@@ -26,16 +27,14 @@ def _compass_cardinal(deg: float) -> str:
 class LiveTelemetryPanel(QFrame):
     """Unified live flight telemetry panel for one drone (used on FLY & SINGLE FLIGHT)."""
 
-    def __init__(self, did: int, accent_hex: str = "#38bdf8", collapsible: bool = True, parent=None):
+    def __init__(self, did: int, accent_hex: str = "info", collapsible: bool = True, parent=None):
         super().__init__(parent)
         self.did = did
         self.accent_hex = accent_hex
         self._collapsible = collapsible
         self._details_open = not collapsible
         self.setObjectName("LivePanel")
-        self.setStyleSheet(
-            "QFrame#LivePanel { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
-        )
+        theme.style(self, "card")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(7, 5, 7, 5)
         lay.setSpacing(3)
@@ -44,15 +43,15 @@ class LiveTelemetryPanel(QFrame):
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(6)
         self.lbl_title = QLabel(f"D{did}")
-        self.lbl_title.setStyleSheet(f"color: {accent_hex}; font-weight: bold; font-size: 13px;")
+        theme.style(self.lbl_title, None, accent_hex, size="title")
         self.lbl_link = QLabel("NO LINK")
-        self.lbl_link.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+        theme.style(self.lbl_link, tone="muted")
         self.lbl_mode = QLabel("--")
-        self.lbl_mode.setStyleSheet("color: #f8fafc; font-size: 13px; font-weight: bold;")
+        theme.style(self.lbl_mode, tone="text", size="value")
         self.lbl_armed = QLabel("--")
-        self.lbl_armed.setStyleSheet("color: #64748b; font-size: 11px; font-weight: bold;")
+        theme.style(self.lbl_armed, tone="muted")
         self.lbl_air = QLabel("--")
-        self.lbl_air.setStyleSheet("color: #64748b; font-size: 11px; font-weight: bold;")
+        theme.style(self.lbl_air, tone="muted")
         for w in (self.lbl_title, self.lbl_mode, self.lbl_armed, self.lbl_air):
             hdr_row.addWidget(w)
         hdr_row.addStretch(1)
@@ -66,9 +65,9 @@ class LiveTelemetryPanel(QFrame):
         self.lbl_spd = QLabel("Spd: --")
         self.lbl_batt = QLabel("Batt: --")
         for lbl in (self.lbl_alt, self.lbl_spd, self.lbl_batt):
-            lbl.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 12px; font-weight: bold;")
-            big_row.addWidget(lbl)
-        big_row.addStretch(1)
+            theme.style(lbl, tone="text", size="value")
+            big_row.addWidget(lbl, 1 if lbl is self.lbl_batt else 0)
+        self.lbl_batt.setWordWrap(True)
         lay.addLayout(big_row)
 
         # Normal row (grid)
@@ -86,9 +85,10 @@ class LiveTelemetryPanel(QFrame):
         for idx, (k, title) in enumerate(normal_keys):
             r, c = idx // 2, (idx % 2) * 2
             kl = QLabel(f"{title}:")
-            kl.setStyleSheet("color: #94a3b8; font-size: 9px;")
+            theme.style(kl, tone="muted")
             vl = QLabel("--")
-            vl.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            vl.setWordWrap(True)
+            theme.style(vl, tone="muted")
             ng.addWidget(kl, r, c)
             ng.addWidget(vl, r, c + 1)
             self.nvals[k] = vl
@@ -98,10 +98,7 @@ class LiveTelemetryPanel(QFrame):
 
         # Folding Details section (Vib, Fence, Motors, Wind)
         self.btn_more = QPushButton("▶ Details (Vib, Fence, Motors, Wind)")
-        self.btn_more.setStyleSheet(
-            "QPushButton { background-color: #090d16; color: #94a3b8; border: 1px solid #1f2937; "
-            "border-radius: 4px; padding: 2px 6px; font-size: 9px; text-align: left; }"
-        )
+        theme.style(self.btn_more, kind="link")
         self.btn_more.clicked.connect(self._toggle_details)
         lay.addWidget(self.btn_more)
 
@@ -118,10 +115,10 @@ class LiveTelemetryPanel(QFrame):
             ("wind", "Wind (est)"),
         )):
             kl = QLabel(f"{title}:")
-            kl.setStyleSheet("color: #94a3b8; font-size: 9px;")
+            theme.style(kl, tone="muted")
             vl = QLabel("--")
             vl.setWordWrap(True)
-            vl.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            theme.style(vl, tone="muted")
             dl.addWidget(kl, r, 0)
             dl.addWidget(vl, r, 1)
             self.dvals[k] = vl
@@ -141,11 +138,11 @@ class LiveTelemetryPanel(QFrame):
         self.btn_more.setText(("▼ " if self._details_open else "▶ ") + "Details (Vib, Fence, Motors, Wind)")
 
     def _set_val(self, lbl: QLabel, text: str, status_word: str):
-        col = fl.STATUS_HEX.get(status_word, "#64748b")
+        if status_word in (fl.STATUS_WATCH, fl.STATUS_ACT) and status_word not in text:
+            text = f"{status_word}: {text}"
         lbl.setText(text)
-        lbl.setStyleSheet(
-            f"color: {col}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-        )
+        good_word = status_word != fl.STATUS_GOOD or status_word in text
+        theme.style(lbl, None, fl.STATUS_HEX.get(status_word, "muted") if good_word else "text")
 
     def update_from_hub(self, hub, did: int = None, *, cells: int = 6, kits_left=None,
                         fence_poly: list = None, cruise_speed_ms: float = 5.0, failsafe_active: dict = None):
@@ -161,38 +158,35 @@ class LiveTelemetryPanel(QFrame):
         # Link
         if link_ok:
             self.lbl_link.setText("GOOD: LINK OK")
-            self.lbl_link.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+            theme.style(self.lbl_link, tone="ready")
         else:
             self.lbl_link.setText("ACT NOW: NO LINK" if hub.get_conn_snapshot(x).get("connected_requested") else "NO DATA: --")
-            self.lbl_link.setStyleSheet(
-                f"color: {'#f87171' if hub.get_conn_snapshot(x).get('connected_requested') else '#64748b'}; "
-                "font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
-            )
+            theme.style(self.lbl_link, None, "blocked" if hub.get_conn_snapshot(x).get('connected_requested') else "muted")
 
         hb_ok = fl.is_msg_fresh(msg_ts, "heartbeat", now, link_ok)
         self.lbl_mode.setText(tel.get("mode") or "--" if hb_ok else "--")
         if hb_ok:
             self.lbl_armed.setText("ARMED" if armed else "DISARMED")
-            self.lbl_armed.setStyleSheet(f"color: {'#f87171' if armed else '#34d399'}; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_armed, None, "blocked" if armed else "ready")
         else:
             self.lbl_armed.setText("--")
-            self.lbl_armed.setStyleSheet("color: #64748b; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_armed, tone="muted")
 
         ls_ok = fl.is_msg_fresh(msg_ts, "landed_state", now, link_ok)
         ls = ss.get("landed_state")
         if ls_ok and ls in (1, 2, 3, 4):
             self.lbl_air.setText("ON GROUND" if ls == 1 else "IN AIR")
-            self.lbl_air.setStyleSheet(f"color: {'#94a3b8' if ls == 1 else '#38bdf8'}; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_air, None, "muted" if ls == 1 else "info")
         elif hb_ok and not armed:
             self.lbl_air.setText("ON GROUND")
-            self.lbl_air.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_air, tone="muted")
         elif hb_ok and fl.is_msg_fresh(msg_ts, "position", now, link_ok) and tel.get("rel_alt_m") is not None:
             in_air = armed and float(tel["rel_alt_m"]) > 0.5
             self.lbl_air.setText("IN AIR" if in_air else "ON GROUND")
-            self.lbl_air.setStyleSheet(f"color: {'#38bdf8' if in_air else '#94a3b8'}; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_air, None, "info" if in_air else "muted")
         else:
             self.lbl_air.setText("--")
-            self.lbl_air.setStyleSheet("color: #64748b; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_air, tone="muted")
 
         pos_ok = fl.is_msg_fresh(msg_ts, "position", now, link_ok)
         vfr_ok = fl.is_msg_fresh(msg_ts, "vfr_hud", now, link_ok)
@@ -205,11 +199,11 @@ class LiveTelemetryPanel(QFrame):
         # Large Alt / Speed / Battery
         alt_v = tel.get("rel_alt_m")
         self.lbl_alt.setText(f"Alt: {alt_v:.1f} m" if (pos_ok and alt_v is not None) else "Alt: --")
-        self.lbl_alt.setStyleSheet(f"color: {'#e2e8f0' if pos_ok else '#64748b'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 12px; font-weight: bold;")
+        theme.style(self.lbl_alt, None, "text" if pos_ok else "muted", size="value")
 
         spd_v = tel.get("speed_h")
         self.lbl_spd.setText(f"Spd: {spd_v:.1f} m/s" if ((pos_ok or vfr_ok) and spd_v is not None) else "Spd: --")
-        self.lbl_spd.setStyleSheet(f"color: {'#e2e8f0' if (pos_ok or vfr_ok) else '#64748b'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 12px; font-weight: bold;")
+        theme.style(self.lbl_spd, None, "text" if pos_ok or vfr_ok else "muted", size="value")
 
         batt_ev = fl.evaluate_battery_safety(
             voltage_v=tel.get("battery_v"), pct=tel.get("battery_pct"),
@@ -217,10 +211,7 @@ class LiveTelemetryPanel(QFrame):
             batt_low_volt_param=params.get("BATT_LOW_VOLT"), batt_ok_fresh=batt_ok,
         )
         self.lbl_batt.setText(f"Batt: {batt_ev['detail']}")
-        self.lbl_batt.setStyleSheet(
-            f"color: {fl.STATUS_HEX.get(batt_ev['status'], '#64748b')}; "
-            "font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.lbl_batt, None, fl.STATUS_HEX.get(batt_ev['status'], "muted"), size="value")
 
         # Normal telemetry
         hdg = tel.get("heading_deg")

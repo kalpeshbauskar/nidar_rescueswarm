@@ -105,7 +105,7 @@ def test_warn_a_everything_together():
         try:
             assert pump(8, lambda: "RTL_ALT" in str(r.page._checks_for(1)[1]) and "HDOP" in str(r.page._checks_for(1)[1]))
             r.page.refresh_ui()
-            assert "Satellites 5" in r.page.lbl_warnings.text() and "#fbbf24" in r.page.lbl_warnings.styleSheet()
+            assert "Satellites 5" in r.page.lbl_warnings.text() and r.page.lbl_warnings.property("t_tone") == "check"
             assert r.page.btn_arm.isEnabled() and r.page.btn_takeoff.isEnabled()
             fly_with(r, FENCE_TEXT, n=0)
             text = popups()[0][1]

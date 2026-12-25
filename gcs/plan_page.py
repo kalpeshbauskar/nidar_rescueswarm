@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 from gcs import logic
 import nidar_core as nc
 
@@ -104,7 +105,7 @@ class PlanMapWidget(QWidget):
 
         if not pts:
             self._transform = None
-            p.setPen(QColor("#64748b"))
+            p.setPen(QColor(theme.MUTED))
             p.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
             p.drawText(self.rect(), Qt.AlignCenter, "LOAD AN AREA FILE (.kml, .kmz, .txt)")
             return
@@ -193,7 +194,7 @@ class PlanMapWidget(QWidget):
             p.setPen(QPen(QColor("#0f172a"), 1.2))
             p.drawEllipse(hp, 5.0, 5.0)
             p.setPen(col)
-            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
             p.drawText(int(hp.x() + (-20 if did == 1 else 7)), int(hp.y() + 4), f"H{did}")
 
         # 6b. D2 ABORT rally point (R2)
@@ -208,7 +209,7 @@ class PlanMapWidget(QWidget):
                 QPointF(rp.x(), rp.y() + d), QPointF(rp.x() - d, rp.y()),
             ]))
             p.setPen(rcol)
-            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
             p.drawText(int(rp.x() + 9), int(rp.y() + 4), "R2")
 
         # 6c. Pre-planned pad wait points (W1 cyan, W2 emerald)
@@ -220,7 +221,7 @@ class PlanMapWidget(QWidget):
             p.setBrush(QBrush(QColor(wc.red(), wc.green(), wc.blue(), 60)))
             p.setPen(QPen(wc, 1.8))
             p.drawRect(int(wp_px.x() - 5), int(wp_px.y() - 5), 10, 10)
-            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
             p.drawText(int(wp_px.x() + 8), int(wp_px.y() + 4), f"W{did}")
 
         # 6d. Live drone GPS markers (D1, D2)
@@ -237,18 +238,18 @@ class PlanMapWidget(QWidget):
                 QPointF(dp.x() - 5, dp.y() + 5),
             ]))
             p.setPen(dc)
-            p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+            p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
             p.drawText(int(dp.x() + 7), int(dp.y() - 3), f"D{did}")
 
         # 7. Scale bar, North arrow, Legend
         raw_m = 90.0 / max(scale, 1e-6)
         nice_m = next((c for c in (10, 20, 25, 50, 100, 200, 500, 1000) if c >= raw_m * 0.6), 1000)
         bx, by = 18, h - 18
-        p.setPen(QPen(QColor("#e2e8f0"), 2))
+        p.setPen(QPen(QColor(theme.TEXT), 2))
         p.drawLine(bx, by, int(bx + nice_m * scale), by)
         p.drawLine(bx, by - 4, bx, by + 4)
         p.drawLine(int(bx + nice_m * scale), by - 4, int(bx + nice_m * scale), by + 4)
-        p.setFont(QFont("DejaVu Sans Mono", 8))
+        p.setFont(QFont("DejaVu Sans Mono", 11))
         p.drawText(bx, by - 7, f"{nice_m} m")
 
         nx, ny = w - 24, 48
@@ -267,11 +268,11 @@ class PlanMapWidget(QWidget):
             ("#facc15", "● Overlap"),
         ]
         lx = 12
-        p.setFont(QFont("DejaVu Sans Mono", 8, QFont.Bold))
+        p.setFont(QFont("DejaVu Sans Mono", 11, QFont.Bold))
         for hex_c, txt in legend:
             p.setPen(QColor(hex_c))
             p.drawText(lx, 17, txt)
-            lx += len(txt) * 7 + 12
+            lx += p.fontMetrics().horizontalAdvance(txt) + 14
 
 
 class PlanPage(QWidget):
@@ -324,14 +325,12 @@ class PlanPage(QWidget):
     def _card(self, title: str):
         box = QFrame()
         box.setObjectName("PlanCard")
-        box.setStyleSheet(
-            "QFrame#PlanCard { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
-        )
+        theme.style(box, "card")
         lay = QVBoxLayout(box)
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(5)
         lbl = QLabel(title)
-        lbl.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px;")
+        theme.heading(lbl)
         lay.addWidget(lbl)
         return box, lay
 
@@ -356,21 +355,18 @@ class PlanPage(QWidget):
         self.lbl_lock = QLabel("LOCKED: Mission in progress — editing and uploads disabled until both drones land.")
         self.lbl_lock.setVisible(False)
         self.lbl_lock.setWordWrap(True)
-        self.lbl_lock.setStyleSheet(
-            "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
-            "border-radius: 5px; padding: 6px 8px; font-weight: bold; font-size: 10px;"
-        )
+        theme.style(self.lbl_lock, "badge", "blocked")
         r_lay.addWidget(self.lbl_lock)
 
         # 1. Load Area
         c1, l1 = self._card("1. LOAD AREA (KML / KMZ / TXT)")
         self.btn_load = QPushButton("LOAD AREA")
-        self.btn_load.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 5px; padding: 5px; font-weight: bold;")
+        theme.style(self.btn_load, "button", "info")
         self.btn_load.clicked.connect(self._on_browse_area)
         l1.addWidget(self.btn_load)
         self.lbl_area = QLabel("No area loaded.")
         self.lbl_area.setWordWrap(True)
-        self.lbl_area.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_area, tone="muted")
         l1.addWidget(self.lbl_area)
         r_lay.addWidget(c1)
 
@@ -378,31 +374,24 @@ class PlanPage(QWidget):
         c2, l2 = self._card("2. LAUNCH (USE DRONE GPS / MANUAL) & NO-FLY ZONES")
         gps_row = QHBoxLayout()
         self.btn_use_gps = QPushButton("USE DRONE GPS (10s AVG)")
-        self.btn_use_gps.setStyleSheet(
-            "QPushButton { background-color: #059669; color: #ffffff; border-radius: 4px; "
-            "padding: 4px 10px; font-weight: bold; font-size: 10px; }"
-            "QPushButton:disabled { background-color: #1e293b; color: #64748b; }"
-        )
+        theme.style(self.btn_use_gps, "button", "ready")
         self.btn_use_gps.clicked.connect(lambda: self.start_use_drone_gps())
         gps_row.addWidget(self.btn_use_gps)
         self.lbl_gps_status = QLabel("GPS: idle (click to average 10 s)")
         self.lbl_gps_status.setWordWrap(True)
-        self.lbl_gps_status.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        theme.style(self.lbl_gps_status, tone="muted")
         gps_row.addWidget(self.lbl_gps_status, stretch=1)
         l2.addLayout(gps_row)
 
         self.lbl_live_sep = QLabel("Live drones: --")
         self.lbl_live_sep.setWordWrap(True)
-        self.lbl_live_sep.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        theme.style(self.lbl_live_sep, tone="muted")
         l2.addWidget(self.lbl_live_sep)
 
         self.lbl_drift = QLabel("")
         self.lbl_drift.setVisible(False)
         self.lbl_drift.setWordWrap(True)
-        self.lbl_drift.setStyleSheet(
-            "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
-            "border-radius: 4px; padding: 3px 6px; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-        )
+        theme.style(self.lbl_drift, "badge", "blocked")
         l2.addWidget(self.lbl_drift)
 
         h_home = QHBoxLayout()
@@ -410,13 +399,8 @@ class PlanPage(QWidget):
         self.ed_lat.setPlaceholderText("D1 Latitude")
         self.ed_lon = QLineEdit()
         self.ed_lon.setPlaceholderText("D1 Longitude")
-        for ed in (self.ed_lat, self.ed_lon):
-            ed.setStyleSheet(
-                "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 3px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
-            )
         self.btn_set_home = QPushButton("SET")
-        self.btn_set_home.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-weight: bold;")
+        theme.style(self.btn_set_home, "button", "text")
         self.btn_set_home.clicked.connect(self._on_set_typed_home)
         h_home.addWidget(self.ed_lat)
         h_home.addWidget(self.ed_lon)
@@ -424,48 +408,42 @@ class PlanPage(QWidget):
         l2.addLayout(h_home)
         self.lbl_home = QLabel("Launch points: --")
         self.lbl_home.setWordWrap(True)
-        self.lbl_home.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_home, tone="muted")
         l2.addWidget(self.lbl_home)
 
         nfz_row = QHBoxLayout()
         self.btn_draw_nfz = QPushButton("DRAW NO-FLY")
         self.btn_draw_nfz.setCheckable(True)
-        self.btn_draw_nfz.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #fb7185; border: 1px solid #9f1239; border-radius: 4px; padding: 4px 8px; font-weight: bold; font-size: 10px; }"
-            "QPushButton:checked { background-color: #be123c; color: #ffffff; }"
-        )
+        theme.style(self.btn_draw_nfz, "button", "text")
         self.btn_draw_nfz.toggled.connect(self._on_toggle_nfz)
         self.btn_finish_nfz = QPushButton("FINISH NFZ")
-        self.btn_finish_nfz.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px; font-weight: bold;")
+        theme.style(self.btn_finish_nfz, "button", "text")
         self.btn_finish_nfz.clicked.connect(self._on_finish_nfz)
         self.btn_clear_nfz = QPushButton("CLEAR NFZ")
-        self.btn_clear_nfz.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 10px;")
+        theme.style(self.btn_clear_nfz, "button", "text")
         self.btn_clear_nfz.clicked.connect(self._on_clear_nfz)
         nfz_row.addWidget(self.btn_draw_nfz)
         nfz_row.addWidget(self.btn_finish_nfz)
         nfz_row.addWidget(self.btn_clear_nfz)
         l2.addLayout(nfz_row)
         self.lbl_nfz = QLabel("No-fly zones: 0")
-        self.lbl_nfz.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_nfz, tone="muted")
         l2.addWidget(self.lbl_nfz)
 
         # D2 ABORT Rally Point (Item 1)
         r_row = QHBoxLayout()
         self.btn_pick_rally = QPushButton("PICK D2 RALLY")
         self.btn_pick_rally.setCheckable(True)
-        self.btn_pick_rally.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #e879f9; border: 1px solid #a21caf; border-radius: 4px; padding: 4px 8px; font-weight: bold; font-size: 10px; }"
-            "QPushButton:checked { background-color: #86198f; color: #ffffff; }"
-        )
+        theme.style(self.btn_pick_rally, "button", "text")
         self.btn_pick_rally.toggled.connect(self._on_toggle_pick_rally)
         self.lbl_rally = QLabel("D2 ABORT rally: auto-suggested on Make Routes")
         self.lbl_rally.setWordWrap(True)
-        self.lbl_rally.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        theme.style(self.lbl_rally, tone="muted")
         r_row.addWidget(self.btn_pick_rally)
         r_row.addWidget(self.lbl_rally, stretch=1)
         l2.addLayout(r_row)
         self.chk_rally_clear = QCheckBox("D2 ABORT spot ground confirmed clear")
-        self.chk_rally_clear.setStyleSheet("color: #94a3b8; font-size: 9px;")
+        theme.style(self.chk_rally_clear, tone="muted")
         self.chk_rally_clear.toggled.connect(self._on_rally_clear_toggled)
         l2.addWidget(self.chk_rally_clear)
         r_lay.addWidget(c2)
@@ -482,10 +460,6 @@ class PlanPage(QWidget):
         self.spin_margin = self._make_spin(logic.MIN_FENCE_DIST_NO_RTK, logic.LIMITS["margin"][1], 5.0, " m", 0.5)
         self.ed_obstacle = QLineEdit()
         self.ed_obstacle.setPlaceholderText("required (m)")
-        self.ed_obstacle.setStyleSheet(
-            "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 2px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
-        )
         self.ed_obstacle.textChanged.connect(self._on_obstacle_changed)
         for row, (label, widget) in enumerate([
             ("D1 height:", self.spin_alt1), ("D2 height:", self.spin_alt2),
@@ -494,16 +468,16 @@ class PlanPage(QWidget):
             ("Highest obstacle (m):", self.ed_obstacle),
         ]):
             kl = QLabel(label)
-            kl.setStyleSheet("color: #cbd5e1; font-size: 10px;")
+            theme.style(kl, tone="muted")
             g3.addWidget(kl, row, 0)
             g3.addWidget(widget, row, 1)
         l3.addLayout(g3)
         self.lbl_obs_warn = QLabel("Enter highest obstacle (m) — RTL_ALT 15 m / 20 m need >= 5 m clearance.")
         self.lbl_obs_warn.setWordWrap(True)
-        self.lbl_obs_warn.setStyleSheet("color: #fbbf24; font-size: 9px;")
+        theme.style(self.lbl_obs_warn, tone="check")
         l3.addWidget(self.lbl_obs_warn)
         self.chk_rtk = QCheckBox("RTK FIXED on both drones (allows 3 m from fence)")
-        self.chk_rtk.setStyleSheet("color: #94a3b8; font-size: 9px;")
+        theme.style(self.chk_rtk, tone="muted")
         self.chk_rtk.toggled.connect(self._on_rtk_toggled)
         l3.addWidget(self.chk_rtk)
         r_lay.addWidget(c3)
@@ -511,14 +485,14 @@ class PlanPage(QWidget):
         # 4. Make Routes
         c4, l4 = self._card("4. MAKE ROUTES (angle every 5° + split + 1m mine() check)")
         self.btn_make = QPushButton("MAKE ROUTES")
-        self.btn_make.setStyleSheet("background-color: #059669; color: #ffffff; border-radius: 5px; padding: 5px; font-weight: bold;")
+        theme.style(self.btn_make, "button", "ready")
         self.btn_make.clicked.connect(self._on_make_routes)
         l4.addWidget(self.btn_make)
         self.lbl_routes = QLabel("No routes generated yet.")
         self.lbl_routes.setWordWrap(True)
         self.lbl_routes.setMinimumHeight(88)
         self.lbl_routes.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.lbl_routes.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        theme.style(self.lbl_routes, tone="muted")
         l4.addWidget(self.lbl_routes)
         r_lay.addWidget(c4)
 
@@ -528,18 +502,13 @@ class PlanPage(QWidget):
         for did, default_port in ((1, port1), (2, port2)):
             row = QHBoxLayout()
             tag = QLabel(f"D{did}:")
-            tag.setStyleSheet(f"color: {'#38bdf8' if did == 1 else '#34d399'}; font-weight: bold;")
+            theme.style(tag, None, "info")
             ed = QLineEdit(self.hub.ports[did] if self.hub is not None else default_port)
             if self.hub is not None:
                 ed.setReadOnly(True)
-            ed.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 3px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
             btn = QPushButton(f"UPLOAD D{did}")
             btn.setEnabled(False)
-            btn.setStyleSheet(
-                "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; font-weight: bold; font-size: 10px; }"
-                "QPushButton:enabled { background-color: #0369a1; color: #ffffff; }"
-                "QPushButton:disabled { color: #475569; }"
-            )
+            theme.style(btn, "button", "text")
             btn.clicked.connect(lambda _, d=did: self._on_upload_clicked(d))
             row.addWidget(tag)
             row.addWidget(ed, stretch=1)
@@ -547,12 +516,12 @@ class PlanPage(QWidget):
             l5.addLayout(row)
             pb = QProgressBar()
             pb.setRange(0, 100)
-            pb.setFixedHeight(8)
-            pb.setTextVisible(False)
+            pb.setFixedHeight(20)
+            pb.setTextVisible(True)
             l5.addWidget(pb)
             st_lbl = QLabel("Idle")
             st_lbl.setWordWrap(True)
-            st_lbl.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+            theme.style(st_lbl, tone="muted")
             l5.addWidget(st_lbl)
             self.ed_port[did], self.btn_upload[did], self.prog_upload[did], self.lbl_upload[did] = ed, btn, pb, st_lbl
 
@@ -561,7 +530,6 @@ class PlanPage(QWidget):
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.NoFrame)
-        right_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         right_scroll.setWidget(right)
         split.addWidget(right_scroll)
         split.setStretchFactor(0, 58)
@@ -576,21 +544,17 @@ class PlanPage(QWidget):
         sb.setSingleStep(step)
         sb.setDecimals(1)
         sb.setSuffix(suffix)
-        sb.setStyleSheet(
-            "background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 2px 5px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
-        )
         return sb
 
     def _on_rtk_toggled(self, checked: bool):
         if checked:
             self.spin_margin.setMinimum(logic.MIN_FENCE_DIST_RTK)
-            self.chk_rtk.setStyleSheet("color: #34d399; font-size: 9px; font-weight: bold;")
+            theme.style(self.chk_rtk, tone="ready")
         else:
             if self.spin_margin.value() < logic.MIN_FENCE_DIST_NO_RTK:
                 self.spin_margin.setValue(logic.MIN_FENCE_DIST_NO_RTK)
             self.spin_margin.setMinimum(logic.MIN_FENCE_DIST_NO_RTK)
-            self.chk_rtk.setStyleSheet("color: #94a3b8; font-size: 9px;")
+            theme.style(self.chk_rtk, tone="muted")
 
     def current_settings(self) -> logic.PlanSettings:
         return logic.PlanSettings(
@@ -619,9 +583,9 @@ class PlanPage(QWidget):
 
     def _on_rally_clear_toggled(self, checked: bool):
         if checked:
-            self.chk_rally_clear.setStyleSheet("color: #34d399; font-size: 9px; font-weight: bold;")
+            theme.style(self.chk_rally_clear, tone="ready")
         else:
-            self.chk_rally_clear.setStyleSheet("color: #94a3b8; font-size: 9px;")
+            theme.style(self.chk_rally_clear, tone="muted")
         if self.hub is not None:
             with self.hub.check_states[2].lock:
                 self.hub.check_states[2].rally_clear_confirmed = bool(checked)
@@ -639,17 +603,17 @@ class PlanPage(QWidget):
                 val = None
         if val is None:
             self.lbl_obs_warn.setText("Enter highest obstacle (m) — CHECK stays RED until entered.")
-            self.lbl_obs_warn.setStyleSheet("color: #f87171; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_obs_warn, tone="blocked")
         elif val + logic.MIN_OBSTACLE_CLEAR_M > logic.EXPECTED_RTL_ALT_CM[1] / 100.0:
             self.lbl_obs_warn.setText(
                 f"WARNING: Obstacle {val:.1f} m + 5 m > D1 RTL_ALT 15 m — this layer design CANNOT be used!"
             )
-            self.lbl_obs_warn.setStyleSheet("color: #f87171; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_obs_warn, tone="blocked")
         else:
             self.lbl_obs_warn.setText(
                 f"OK: {val:.1f} m obstacle (D1 RTL 15 m clears +{15 - val:.1f} m; D2 RTL 20 m clears +{20 - val:.1f} m)."
             )
-            self.lbl_obs_warn.setStyleSheet("color: #34d399; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_obs_warn, tone="ready")
         if self.hub is not None:
             for did in (1, 2):
                 with self.hub.check_states[did].lock:
@@ -678,9 +642,7 @@ class PlanPage(QWidget):
         self.map_widget.rally_ok = ok
         self.map_widget.update()
         self.lbl_rally.setText(f"R2 ({lat:.5f}, {lon:.5f}, {alt:.0f} m): {msg}")
-        self.lbl_rally.setStyleSheet(
-            f"color: {'#e879f9' if ok else '#f87171'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-        )
+        theme.style(self.lbl_rally, None, "hold" if ok else "blocked")
         if self.hub is not None:
             with self.hub.check_states[2].lock:
                 self.hub.check_states[2].rally_dist_m = d_pad
@@ -734,14 +696,14 @@ class PlanPage(QWidget):
             self.map_widget.clear_routes()
             self._update_upload_buttons()
             self.lbl_area.setText(f"ERROR: {e}")
-            self.lbl_area.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+            theme.style(self.lbl_area, tone="blocked")
             return False
         self.plans, self.infos, self.any_bad = {}, {}, False
         self.lbl_area.setText(
             f"{os.path.basename(self.area['path'])}\n"
             f"Size: {self.area['area_ha']:.2f} ha ({self.area['width_m']:.0f}×{self.area['height_m']:.0f} m, {self.area['corners']} corners)"
         )
-        self.lbl_area.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+        theme.style(self.lbl_area, tone="ready")
         self.map_widget.boundary = self.area["boundary"]
         self.map_widget.clear_routes()
         if self.home1 is not None:
@@ -755,7 +717,7 @@ class PlanPage(QWidget):
             lat, lon = float(self.ed_lat.text().strip()), float(self.ed_lon.text().strip())
         except ValueError:
             self.lbl_home.setText("ERROR: Enter valid numeric latitude and longitude.")
-            self.lbl_home.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+            theme.style(self.lbl_home, tone="blocked")
             return
         self.set_launch_point(lat, lon)
 
@@ -786,11 +748,11 @@ class PlanPage(QWidget):
         if self.home_ok:
             tag = f"GPS {sep_m:.1f} m apart" if measured else f"{sep_m:.1f} m apart"
             self.lbl_home.setText(f"OK ({tag}): D1 {d1:.1f} m in | D2 {d2:.1f} m in")
-            self.lbl_home.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+            theme.style(self.lbl_home, tone="ready")
         else:
             who = "D1 & D2" if (not ok1 and not ok2) else ("D1" if not ok1 else "D2")
             self.lbl_home.setText(f"OUTSIDE / IN NFZ: {who} must be inside area!")
-            self.lbl_home.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+            theme.style(self.lbl_home, tone="blocked")
             self.plans, self.infos, self.any_bad = {}, {}, False
             self.map_widget.clear_routes()
             self._update_upload_buttons()
@@ -805,7 +767,7 @@ class PlanPage(QWidget):
         self._sampling_gps = True
         self.btn_use_gps.setEnabled(False)
         self.lbl_gps_status.setText(f"Sampling both drones' GPS for {sample_s:.0f} s...")
-        self.lbl_gps_status.setStyleSheet("color: #38bdf8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        theme.style(self.lbl_gps_status, tone="info")
 
         def worker():
             samples = {1: [], 2: []}
@@ -844,7 +806,7 @@ class PlanPage(QWidget):
         self.btn_use_gps.setEnabled(not self._locked)
         if not avg_by_drone:
             self.lbl_gps_status.setText(f"NO GPS FIX - go outside ({summary})")
-            self.lbl_gps_status.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_gps_status, tone="blocked")
             return
         h1 = (avg_by_drone[1]["lat"], avg_by_drone[1]["lon"]) if 1 in avg_by_drone else self.home1
         h2 = (avg_by_drone[2]["lat"], avg_by_drone[2]["lon"]) if 2 in avg_by_drone else self.home2
@@ -852,9 +814,7 @@ class PlanPage(QWidget):
             self.set_launch_points_measured(h1, h2, measured=(1 in avg_by_drone and 2 in avg_by_drone))
         ok_all = (1 in avg_by_drone and 2 in avg_by_drone)
         self.lbl_gps_status.setText(summary)
-        self.lbl_gps_status.setStyleSheet(
-            f"color: {'#34d399' if ok_all else '#fbbf24'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-        )
+        theme.style(self.lbl_gps_status, None, "ready" if ok_all else "check")
 
     def _poll_live_drones(self):
         if self.hub is None:
@@ -895,16 +855,14 @@ class PlanPage(QWidget):
             approx = " (approx, no RTK)" if no_rtk else " (RTK)"
             txt = f"Live separation: {d_sep:.1f} m{approx}" + (" — WARN: " + ", ".join(warns) if warns else "")
             self.lbl_live_sep.setText(txt)
-            self.lbl_live_sep.setStyleSheet(
-                f"color: {'#fbbf24' if warns else '#34d399'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-            )
+            theme.style(self.lbl_live_sep, None, "check" if warns else "ready")
         elif live_pos:
             did = next(iter(live_pos))
             self.lbl_live_sep.setText(f"Live: only D{did} has GPS position")
-            self.lbl_live_sep.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+            theme.style(self.lbl_live_sep, tone="muted")
         else:
             self.lbl_live_sep.setText("Live drones: no GPS positions")
-            self.lbl_live_sep.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+            theme.style(self.lbl_live_sep, tone="muted")
 
         # Check > 2 m launch drift after Make Routes
         if self.planned_homes:
@@ -922,7 +880,7 @@ class PlanPage(QWidget):
             return
         if not self.area or not self.home1 or not self.home_ok:
             self.lbl_routes.setText("ERROR: Load a valid area and set launch point inside it first.")
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+            theme.style(self.lbl_routes, tone="blocked")
             return
         settings = self.current_settings()
         swarns = logic.check_plan_settings_warnings(settings)
@@ -939,7 +897,7 @@ class PlanPage(QWidget):
         self._making = True
         self.btn_make.setEnabled(False)
         self.lbl_routes.setText("Optimizing lane angle (every 5°) and split...")
-        self.lbl_routes.setStyleSheet("color: #38bdf8; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+        theme.style(self.lbl_routes, tone="info")
         settings = self.current_settings()
         boundary = list(self.area["boundary"])
         h1, h2 = self.home1, self.home2
@@ -978,7 +936,7 @@ class PlanPage(QWidget):
             self.plans, self.infos, self.any_bad = {}, {}, True
             self.map_widget.clear_routes()
             self.lbl_routes.setText(f"ERROR: {err}")
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_routes, tone="blocked")
             self._update_upload_buttons()
             return
 
@@ -1017,9 +975,7 @@ class PlanPage(QWidget):
                 self.lbl_rally.setText(
                     "NO VALID D2 RALLY SPOT: none is >= 20 m from D1's way home & >= 5 m inside fence!"
                 )
-                self.lbl_rally.setStyleSheet(
-                    "color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-                )
+                theme.style(self.lbl_rally, tone="blocked")
         else:
             self.set_d2_rally_point(self.d2_rally[0], self.d2_rally[1], logic.D2_RALLY_ALT_M)
 
@@ -1071,13 +1027,13 @@ class PlanPage(QWidget):
             lines.append("WARN: " + "; ".join(res["warnings"]))
         if res["block_reasons"]:
             lines.append("BLOCKED: " + "; ".join(res["block_reasons"]))
-            self.lbl_routes.setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_routes, tone="blocked")
         elif res["warnings"]:
             lines.append("UPLOAD ALLOWED (with warning)")
-            self.lbl_routes.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+            theme.style(self.lbl_routes, tone="check")
         else:
             lines.append(f"OK — ready to upload (saved to {self.out_dir})")
-            self.lbl_routes.setStyleSheet("color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px;")
+            theme.style(self.lbl_routes, tone="ready")
         self.lbl_routes.setText("\n".join(lines))
         self._update_upload_buttons()
         self.plans_updated.emit(self.plans, self.infos, self.current_settings())
@@ -1115,7 +1071,7 @@ class PlanPage(QWidget):
         if did == 2:
             if not (self.d2_rally and self.rally_ok and self.chk_rally_clear.isChecked()):
                 self.lbl_upload[2].setText("BLOCKED: Pick valid D2 rally point & confirm ground clear.")
-                self.lbl_upload[2].setStyleSheet("color: #f87171; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;")
+                theme.style(self.lbl_upload[2], tone="blocked")
                 return
             rally_pt = self.d2_rally
         self._uploading[did] = True
@@ -1148,6 +1104,4 @@ class PlanPage(QWidget):
         self._update_upload_buttons()
         self.prog_upload[did].setValue(100 if ok else 0)
         self.lbl_upload[did].setText(message)
-        self.lbl_upload[did].setStyleSheet(
-            f"color: {'#34d399' if ok else '#f87171'}; font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; font-weight: bold;"
-        )
+        theme.style(self.lbl_upload[did], None, "ready" if ok else "blocked")

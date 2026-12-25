@@ -41,6 +41,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 import control_centre as cc
 from gcs.check_page import CheckPage
 from gcs.connect_page import ConnectPage
@@ -65,17 +66,6 @@ class GcsMainWindow(QMainWindow):
         self.setWindowTitle("NIDAR Ground Station // Connect · Plan · Check · Fly · Report · Service")
         self.resize(1366, 768)
         self.setMinimumSize(1024, 680)
-        self.setStyleSheet("""
-            QMainWindow { background-color: #0b101b; }
-            QLabel { color: #e2e8f0; font-family: 'DejaVu Sans', 'Ubuntu', sans-serif; }
-            QTabWidget::pane { border: 1px solid #1f2937; background-color: #0b101b; }
-            QTabBar::tab {
-                background-color: #111827; color: #94a3b8;
-                padding: 8px 28px; font-weight: bold; font-size: 12px;
-                border: 1px solid #1f2937; border-bottom: none; margin-right: 3px;
-            }
-            QTabBar::tab:selected { background-color: #0284c7; color: #ffffff; }
-        """)
 
         self._event_lock = threading.Lock()
         self._event_queue = []
@@ -133,66 +123,30 @@ class GcsMainWindow(QMainWindow):
         # ── Always-visible top bar (every page): mode, 5-min setup timer, ABORT ──
         hdr = QFrame()
         hdr.setObjectName("GlobalHeader")
-        hdr.setStyleSheet(
-            "QFrame#GlobalHeader { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
-        )
+        theme.style(hdr, "card")
         hl = QHBoxLayout(hdr)
         hl.setContentsMargins(8, 5, 8, 5)
         hl.setSpacing(8)
 
-        title = QLabel("NIDAR GCS")
-        title.setStyleSheet("color: #f8fafc; font-weight: bold; font-size: 13px; letter-spacing: 0.4px;")
-        hl.addWidget(title)
-
         # 5-minute Setup Timer (hidden after START MISSION)
         self.lbl_setup_timer = QLabel("SETUP: 05:00")
-        self.lbl_setup_timer.setStyleSheet(
-            "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 3px 8px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.lbl_setup_timer, "badge", "muted")
         hl.addWidget(self.lbl_setup_timer)
 
         # Large Mission Time (Req E1-E5 & Change 8: Bonus <=15m, Limit only after 15m)
         self.lbl_mission_timer = QLabel("MISSION: --:--")
-        self.lbl_mission_timer.setStyleSheet(
-            "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 13px; font-weight: bold;"
-        )
+        theme.style(self.lbl_mission_timer, "badge", "muted", size="title")
         hl.addWidget(self.lbl_mission_timer)
 
         self.lbl_mission_sub = QLabel("15m Bonus: 15:00 left")
-        self.lbl_mission_sub.setStyleSheet(
-            "color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
-        )
+        theme.style(self.lbl_mission_sub, tone="muted")
         hl.addWidget(self.lbl_mission_sub)
 
         self.lbl_rtk_hdr = QLabel("RTK: NO BASE")
-        self.lbl_rtk_hdr.setStyleSheet(
-            "background-color: #090d16; color: #94a3b8; border: 1px solid #334155; "
-            "border-radius: 4px; padding: 3px 7px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 10px; font-weight: bold;"
-        )
+        theme.style(self.lbl_rtk_hdr, "badge", "muted")
         hl.addWidget(self.lbl_rtk_hdr)
 
         hl.addStretch(1)
-
-        self.lbl_abort_state = QLabel("ABORT: READY")
-        self.lbl_abort_state.setStyleSheet(
-            "color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
-        )
-        hl.addWidget(self.lbl_abort_state)
-
-        self.btn_abort = QPushButton("ABORT ALL / RETURN HOME")
-        self.btn_abort.setMinimumHeight(32)
-        self.btn_abort.setStyleSheet(
-            "QPushButton { background-color: #b91c1c; color: #ffffff; border: 2px solid #ef4444; "
-            "border-radius: 6px; padding: 4px 12px; font-weight: bold; font-size: 11px; }"
-            "QPushButton:hover { background-color: #dc2626; }"
-        )
-        self.btn_abort.clicked.connect(self._on_abort_clicked)
-        hl.addWidget(self.btn_abort)
         # ── Second bar on every page: SIMULATOR / REAL DRONE, and what is really being saved ──
         self._central = central
         central.setObjectName("Central")
@@ -205,27 +159,23 @@ class GcsMainWindow(QMainWindow):
         bar.addWidget(self.mode_badge, 1)
         for w in (self.lbl_data_rec, self.lbl_video_rec[1], self.lbl_video_rec[2], self.lbl_free):
             bar.addWidget(w)
-        self._sign_state = {}
         root.addLayout(bar)
         root.addWidget(hdr)
+        root.addWidget(self._build_command_bar())
+        root.addWidget(self.lbl_abort_state)
 
         # ── Global FAILSAFE BANNER on every page (stays until operator confirms) ──
         self.failsafe_frame = QFrame()
         self.failsafe_frame.setVisible(False)
-        self.failsafe_frame.setStyleSheet(
-            "QFrame { background-color: #7f1d1d; border: 2px solid #ef4444; border-radius: 6px; }"
-        )
+        theme.style(self.failsafe_frame, "alarm")
         fsl = QHBoxLayout(self.failsafe_frame)
         fsl.setContentsMargins(10, 5, 10, 5)
         fsl.setSpacing(10)
         self.lbl_failsafe_banner = QLabel("")
         self.lbl_failsafe_banner.setWordWrap(True)
-        self.lbl_failsafe_banner.setStyleSheet("color: #ffffff; font-weight: bold; font-size: 12px; border: none;")
+        theme.style(self.lbl_failsafe_banner, tone="text")
         self.btn_failsafe_confirm = QPushButton("CONFIRM / CLEAR")
-        self.btn_failsafe_confirm.setStyleSheet(
-            "QPushButton { background-color: #ffffff; color: #7f1d1d; border-radius: 4px; "
-            "padding: 4px 10px; font-weight: bold; font-size: 11px; }"
-        )
+        theme.style(self.btn_failsafe_confirm, "button", "text")
         self.btn_failsafe_confirm.clicked.connect(self._on_confirm_failsafe)
         fsl.addWidget(self.lbl_failsafe_banner, 1)
         fsl.addWidget(self.btn_failsafe_confirm)
@@ -258,6 +208,10 @@ class GcsMainWindow(QMainWindow):
         self.check_page.kits_reloaded_confirmed.connect(self._on_kits_reloaded)
 
         self.single_flight_page.goto_page.connect(self._goto_page)
+        for x, (hold, land, home) in self.cmd_buttons.items():
+            hold.clicked.connect(lambda _c=False, d=x: self.single_flight_page._on_hold_clicked(d))
+            land.clicked.connect(lambda _c=False, d=x: self.single_flight_page._on_land_clicked(d))
+            home.clicked.connect(lambda _c=False, d=x: self.single_flight_page._on_rtl_clicked(d))
         self.tabs.addTab(self.connect_page, "CONNECT")
         self.tabs.addTab(self.plan_page, "PLAN")
         self.tabs.addTab(self.check_page, "CHECK")
@@ -268,6 +222,49 @@ class GcsMainWindow(QMainWindow):
         root.addWidget(self.tabs, stretch=1)
 
         self.setCentralWidget(central)
+
+    def _build_command_bar(self) -> QFrame:
+        """ABORT, HOLD, LAND and RETURN HOME stay visible on every page and never scroll away."""
+        bar = QFrame()
+        theme.style(bar, "card")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(6)
+        self.btn_abort = QPushButton("ABORT ALL / RETURN HOME")
+        theme.style(self.btn_abort, "button", "alarm")
+        self.btn_abort.clicked.connect(self._on_abort_clicked)
+        lay.addWidget(self.btn_abort)
+        self.cmd_buttons = {}
+        for x in (1, 2):
+            lay.addSpacing(10)
+            row = []
+            for text, t_tone in ((f"HOLD D{x}", "hold"), (f"LAND D{x}", "check"), (f"RETURN HOME D{x}", "check")):
+                b = QPushButton(text)
+                theme.style(b, "button", t_tone)
+                lay.addWidget(b)
+                row.append(b)
+            self.cmd_buttons[x] = row
+        lay.addStretch(1)
+        self.lbl_abort_state = QLabel("ABORT: READY")      # own line, so that it is never cut off
+        self.lbl_abort_state.setWordWrap(True)
+        self.lbl_abort_state.setVisible(False)
+        return bar
+
+    def _refresh_command_state(self, s1: dict, s2: dict):
+        """What became of the last ABORT, LAND or RETURN HOME: also visible when another page is open."""
+        parts, bad = [], False
+        if s1["abort_triggered"] or s2["abort_triggered"]:
+            parts.append(f"ABORT: D1 {s1['abort_status']} | D2 {s2['abort_status']}")
+        for x in (1, 2):
+            t, b, _active = self.hub.mode_command_text(x)
+            if t:
+                parts.append(t.replace("DRONE ", "D"))
+                bad = bad or b
+        text = "  ".join(parts) or "ABORT: READY"
+        if self.lbl_abort_state.text() != text:
+            self.lbl_abort_state.setText(text)
+        self.lbl_abort_state.setVisible(bool(parts))
+        theme.style(self.lbl_abort_state, "badge", "alarm" if bad else "check")
 
     def _goto_page(self, name: str, did: int):
         """A button in the SINGLE FLIGHT checklist opens the page where that line can be fixed."""
@@ -387,28 +384,16 @@ class GcsMainWindow(QMainWindow):
             if rem > 60:
                 mm, ss = int(rem) // 60, int(rem) % 60
                 self.lbl_setup_timer.setText(f"SETUP: {mm:02d}:{ss:02d}")
-                self.lbl_setup_timer.setStyleSheet(
-                    "background-color: #090d16; color: #34d399; border: 1px solid #10b981; "
-                    "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-                    "font-size: 12px; font-weight: bold;"
-                )
+                theme.style(self.lbl_setup_timer, "badge", "ready")
             elif rem > 0:
                 mm, ss = int(rem) // 60, int(rem) % 60
                 self.lbl_setup_timer.setText(f"SETUP: {mm:02d}:{ss:02d}  (< 1m)")
-                self.lbl_setup_timer.setStyleSheet(
-                    "background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; "
-                    "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-                    "font-size: 12px; font-weight: bold;"
-                )
+                theme.style(self.lbl_setup_timer, "badge", "check")
             else:
                 over = abs(int(rem))
                 mm, ss = over // 60, over % 60
                 self.lbl_setup_timer.setText(f"SETUP: OVER +{mm:02d}:{ss:02d}")
-                self.lbl_setup_timer.setStyleSheet(
-                    "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
-                    "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-                    "font-size: 12px; font-weight: bold;"
-                )
+                theme.style(self.lbl_setup_timer, "badge", "blocked")
 
         # Shared telemetry snapshots -> ALL pages stay updated even while hidden
         s1 = self.hub.drones[1].snapshot()
@@ -417,13 +402,7 @@ class GcsMainWindow(QMainWindow):
         kit_events = self.hub.survivors.kits_snapshot()
 
         self._refresh_mode_badge()
-        if s1["abort_triggered"] or s2["abort_triggered"]:
-            self.lbl_abort_state.setText(
-                f"ABORT: D1 {s1['abort_status']} | D2 {s2['abort_status']}"
-            )
-            self.lbl_abort_state.setStyleSheet(
-                "color: #fca5a5; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
-            )
+        self._refresh_command_state(s1, s2)
 
         id_err, _ = self.hub.has_identity_error()
         usb_conn = self.hub.has_usb_connection()
@@ -436,17 +415,17 @@ class GcsMainWindow(QMainWindow):
         rst = rs["status"]
         if rst == "READY":
             self.lbl_rtk_hdr.setText(f"RTK: READY ({rs['bytes_per_sec']:.0f} B/s)")
-            self.lbl_rtk_hdr.setStyleSheet("background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_rtk_hdr, "badge", "ready")
         elif rst == "CORRECTIONS LOST":
             self.lbl_rtk_hdr.setText("RTK: CORRECTIONS LOST")
-            self.lbl_rtk_hdr.setStyleSheet("background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_rtk_hdr, "badge", "blocked")
         elif rst == "SURVEYING":
             acc_t = f" {rs['base_acc_m']:.1f}m" if rs["base_acc_m"] is not None else ""
             self.lbl_rtk_hdr.setText(f"RTK: SURVEY{acc_t}")
-            self.lbl_rtk_hdr.setStyleSheet("background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_rtk_hdr, "badge", "check")
         else:
             self.lbl_rtk_hdr.setText("RTK: NO BASE")
-            self.lbl_rtk_hdr.setStyleSheet("background-color: #090d16; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;")
+            theme.style(self.lbl_rtk_hdr, "badge", "muted")
         # Part B: Global FAILSAFE BANNER check (real mode, stays until confirmed)
         prox = getattr(self.hub, "proximity_alert", None)
         fs_by_drone = {}
@@ -518,22 +497,18 @@ class GcsMainWindow(QMainWindow):
                 to_txt = f" | T/O {tm:02d}:{ts:02d}"
             self.lbl_mission_timer.setText(f"MISSION: {mm:02d}:{ss:02d}{to_txt}")
             if el >= fl.TIMER_RED_S:
-                col, bg, bd = "#fca5a5", "#450a0a", "#ef4444"
+                t_tone = "blocked"
                 if not self._mission_sound_27_fired:
                     self._mission_sound_27_fired = True
                     sfl.play_alarm_sound_async()
             elif el >= fl.TIMER_YELLOW_S:
-                col, bg, bd = "#fbbf24", "#451a03", "#f59e0b"
+                t_tone = "check"
                 if not self._mission_sound_13_fired:
                     self._mission_sound_13_fired = True
                     sfl.play_alarm_sound_async()
             else:
-                col, bg, bd = "#34d399", "#064e3b", "#10b981"
-            self.lbl_mission_timer.setStyleSheet(
-                f"background-color: {bg}; color: {col}; border: 1px solid {bd}; "
-                "border-radius: 4px; padding: 3px 9px; font-family: 'DejaVu Sans Mono', monospace; "
-                "font-size: 13px; font-weight: bold;"
-            )
+                t_tone = "ready"
+            theme.style(self.lbl_mission_timer, "badge", t_tone)
             if el < fl.BONUS_LIMIT_S:
                 rem_b = max(0, int(fl.BONUS_LIMIT_S - el))
                 bm, bs = divmod(rem_b, 60)
@@ -572,11 +547,8 @@ class GcsMainWindow(QMainWindow):
                 self.fly_page.set_needs_kit_reload(True)
                 self._post_event("LOCK", "Both drones landed — PLAN unlocked; START locked until KITS RELOADED")
 
-    def _sign(self, lbl: QLabel, text: str, style: str):
-        """Change a sign only when it changed (style sheets are slow)."""
-        if self._sign_state.get(lbl) != style:
-            self._sign_state[lbl] = style
-            lbl.setStyleSheet(style)
+    def _sign(self, lbl: QLabel, text: str, tone: str):
+        theme.style(lbl, "badge", tone)
         if lbl.text() != text:
             lbl.setText(text)
 
@@ -593,7 +565,7 @@ class GcsMainWindow(QMainWindow):
             else:
                 real.append(f"D{x}")
         if real or unproven:
-            col, bg, text = "#ffffff", "#7c3aed", []
+            t_tone, text = "real", []
             if real:
                 text.append(f"REAL DRONE {' + '.join(real)}")
             if unproven:
@@ -602,23 +574,14 @@ class GcsMainWindow(QMainWindow):
                 text.append(f"simulator {' + '.join(sim)}")
             text = "  |  ".join(text)
         elif sim:
-            col, bg, text = "#000000", "#facc15", f"SIMULATOR  {' + '.join(sim)}  -  NOT REAL"
+            t_tone, text = "sim", f"SIMULATOR  {' + '.join(sim)}  -  NOT REAL"
         else:
-            col, bg, text = "#cbd5e1", "#334155", "NO DRONE CONNECTED"
-        self._sign(self.mode_badge, text,
-                   f"background-color: {bg}; color: {col}; border-radius: 4px; padding: 5px 8px; "
-                   "font-size: 15px; font-weight: bold;")
-        frame = f"QWidget#Central {{ border: 4px solid {bg}; }}"        # the same colour around the whole window
-        if self._sign_state.get("frame") != frame:
-            self._sign_state["frame"] = frame
-            self._central.setStyleSheet(frame)
+            t_tone, text = "muted", "NO DRONE CONNECTED"
+        self._sign(self.mode_badge, text, t_tone)
+        theme.style(self._central, tone=t_tone)       # the same colour around the whole window
 
     def _refresh_rec_signs(self, s1: dict, s2: dict):
-        base = ("border-radius: 4px; padding: 5px 7px; font-family: 'DejaVu Sans Mono', monospace; "
-                "font-size: 11px; font-weight: bold; ")
-        red = base + "background-color: #b91c1c; color: #ffffff;"
-        green = base + "background-color: #065f46; color: #ffffff;"
-        grey = base + "background-color: #1e293b; color: #94a3b8;"
+        red, green, grey = "alarm", "ready", "muted"
 
         def clock(sec):
             return "%02d:%02d" % divmod(int(sec), 60)
@@ -719,6 +682,7 @@ def main():
               file=sys.stderr, flush=True)
         sys.exit(2)
     app = QApplication(sys.argv)
+    theme.apply(app)
     win = GcsMainWindow(args)
 
     # Fix 7: Clean shutdown on Ctrl+C (SIGINT) / SIGTERM inside Qt event loop

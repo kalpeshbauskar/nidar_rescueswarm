@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QTabWidget,
@@ -27,6 +28,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 import control_centre as cc
 from gcs import flight_logic as fl
 from gcs.live_panel import LiveTelemetryPanel
@@ -159,9 +161,7 @@ class FlyPage(QWidget):
         # ── Top KPI & Simulator Launch strip ──
         top = QFrame()
         top.setObjectName("FlyTop")
-        top.setStyleSheet(
-            "QFrame#FlyTop { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
-        )
+        theme.style(top, "card")
         tl = QHBoxLayout(top)
         tl.setContentsMargins(10, 6, 10, 6)
         tl.setSpacing(10)
@@ -180,7 +180,7 @@ class FlyPage(QWidget):
         timer_col = QVBoxLayout()
         timer_col.setSpacing(2)
         self.lbl_timer = QLabel("MISSION: --:--:--  (15m bonus | 30m limit)")
-        self.lbl_timer.setStyleSheet("color: #cbd5e1; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;")
+        theme.style(self.lbl_timer, tone="muted")
         self.timer_bar = cc.TimerBarWidget()
         timer_col.addWidget(self.lbl_timer)
         timer_col.addWidget(self.timer_bar)
@@ -189,7 +189,7 @@ class FlyPage(QWidget):
         # START MISSION button (simulator-only, 127.0.0.1 only)
         self.btn_start = QPushButton("START MISSION")
         self.btn_start.setMinimumWidth(168)
-        self.btn_start.setMinimumHeight(34)
+        self.btn_start.setMinimumHeight(theme.BUTTON_PX)
         self.btn_start.clicked.connect(self._on_start_clicked)
         tl.addWidget(self.btn_start)
         self._refresh_start_button(False, False)
@@ -200,21 +200,14 @@ class FlyPage(QWidget):
         self._launch_idle = True          # no launch step shown yet
         self._show_idle_launch_text()
         self.lbl_launch_step.setWordWrap(True)
-        self.lbl_launch_step.setStyleSheet(
-            "background-color: #090d16; color: #94a3b8; border: 1px solid #1f2937; "
-            "border-radius: 5px; padding: 5px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;"
-        )
+        theme.style(self.lbl_launch_step, "badge", "muted")
         root.addWidget(self.lbl_launch_step)
 
         # D4: Red proximity warning banner (shown only when < 15 m horiz AND < 4 m vert)
         self.lbl_proximity = QLabel("")
         self.lbl_proximity.setVisible(False)
         self.lbl_proximity.setAlignment(Qt.AlignCenter)
-        self.lbl_proximity.setStyleSheet(
-            "background-color: #7f1d1d; color: #ffffff; border: 2px solid #ef4444; "
-            "border-radius: 5px; padding: 6px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 12px; font-weight: bold;"
-        )
+        theme.style(self.lbl_proximity, "badge", "alarm")
         root.addWidget(self.lbl_proximity)
 
         # ── Main split: Left (Telemetry + Video), Right (Map + Survivors/Events) ──
@@ -227,39 +220,39 @@ class FlyPage(QWidget):
         ll.setSpacing(6)
 
         self.tel_panels = {
-            1: LiveTelemetryPanel(1, "#38bdf8", collapsible=True),
-            2: LiveTelemetryPanel(2, "#34d399", collapsible=True),
+            1: LiveTelemetryPanel(1, "info", collapsible=True),
+            2: LiveTelemetryPanel(2, "info", collapsible=True),
         }
         self.video_widgets = {
             1: cc.VideoDisplayWidget(1),
             2: cc.VideoDisplayWidget(2),
         }
         self.btn_rec, self.btn_snap, self.lbl_snap = {}, {}, {}
+        ll.addWidget(self.tel_panels[1])
+        ll.addWidget(self.tel_panels[2])
+        videos = QHBoxLayout()
+        videos.setSpacing(6)
         for did in (1, 2):
-            row_w = QWidget()
-            rl = QHBoxLayout(row_w)
-            rl.setContentsMargins(0, 0, 0, 0)
-            rl.setSpacing(6)
-            rl.addWidget(self.tel_panels[did], stretch=55)
-            rl.addLayout(self._video_column(did), stretch=45)
-            ll.addWidget(row_w, stretch=1)
-        main_split.addWidget(left_w)
+            self.video_widgets[did].setMinimumHeight(190)
+            videos.addLayout(self._video_column(did), 1)
+        ll.addLayout(videos, 1)
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left_w)
+        left_scroll.setMinimumWidth(655)
+        main_split.addWidget(left_scroll)
 
         # Right column: Map (largest item) + Tabs (Survivors, Events Log) under it
         right_split = QSplitter(Qt.Vertical)
         self.map_widget = cc.TacticalMapWidget(self.hub.drones, self.plans, self.hub.survivors)
-        self.map_widget.setMinimumHeight(280)
+        self.map_widget.setMinimumHeight(190)
         right_split.addWidget(self.map_widget)
 
         bottom_tabs = QTabWidget()
-        bottom_tabs.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #1f2937; background-color: #111827; }"
-            "QTabBar::tab { background-color: #090d16; color: #94a3b8; padding: 4px 12px; font-weight: bold; font-size: 10px; }"
-            "QTabBar::tab:selected { background-color: #1e293b; color: #f8fafc; }"
-        )
 
         surv_box = QFrame()
-        surv_box.setStyleSheet("background-color: #111827; border: none;")
         sl = QVBoxLayout(surv_box)
         sl.setContentsMargins(4, 4, 4, 4)
         sl.setSpacing(2)
@@ -270,35 +263,27 @@ class FlyPage(QWidget):
         self.surv_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.surv_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.surv_table.verticalHeader().setVisible(False)
-        self.surv_table.setStyleSheet(
-            "QTableWidget { background-color: #090d16; color: #e2e8f0; border: 1px solid #1f2937; "
-            "font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; gridline-color: #1e293b; }"
-            "QHeaderView::section { background-color: #1e293b; color: #94a3b8; font-weight: bold; "
-            "font-size: 9px; border: 1px solid #0f172a; padding: 2px; }"
-        )
         sl.addWidget(self.surv_table)
         bottom_tabs.addTab(surv_box, "SURVIVORS (0)")
 
         ev_box = QFrame()
-        ev_box.setStyleSheet("background-color: #111827; border: none;")
         el = QVBoxLayout(ev_box)
         el.setContentsMargins(4, 4, 4, 4)
         el.setSpacing(2)
         self.events_log = QPlainTextEdit()
         self.events_log.setReadOnly(True)
         self.events_log.setMaximumBlockCount(400)
-        self.events_log.setStyleSheet(
-            "QPlainTextEdit { background-color: #090d16; color: #cbd5e1; border: 1px solid #1f2937; "
-            "font-family: 'DejaVu Sans Mono', monospace; font-size: 9px; }"
-        )
         el.addWidget(self.events_log)
-        bottom_tabs.addTab(ev_box, "EVENTS & LAUNCH LOG")
+        bottom_tabs.addTab(ev_box, "EVENTS && LAUNCH LOG")
         self._bottom_tabs = bottom_tabs
+        bottom_tabs.setMinimumHeight(120)
         right_split.addWidget(bottom_tabs)
+        right_split.setChildrenCollapsible(False)
         right_split.setStretchFactor(0, 68)
         right_split.setStretchFactor(1, 32)
 
         main_split.addWidget(right_split)
+        main_split.setSizes([665, 670])
         main_split.setStretchFactor(0, 46)
         main_split.setStretchFactor(1, 54)
         root.addWidget(main_split, stretch=1)
@@ -319,16 +304,14 @@ class FlyPage(QWidget):
         self.btn_rec[did] = QPushButton("RECORD")
         self.btn_rec[did].clicked.connect(lambda _=False, x=did: self._on_record_clicked(x))
         self.btn_snap[did] = QPushButton("SNAPSHOT")
-        self.btn_snap[did].setStyleSheet(
-            "QPushButton { background-color: #0369a1; color: #ffffff; border-radius: 4px; padding: 5px 4px; "
-            "font-weight: bold; font-size: 10px; } QPushButton:disabled { background-color: #1e293b; color: #64748b; }")
+        theme.style(self.btn_snap[did], "button", "info")
         self.btn_snap[did].clicked.connect(lambda _=False, x=did: self._on_snapshot_clicked(x))
         row.addWidget(self.btn_rec[did], 1)
         row.addWidget(self.btn_snap[did], 1)
         col.addLayout(row)
         self.lbl_snap[did] = QLabel("")
         self.lbl_snap[did].setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.lbl_snap[did].setStyleSheet("color: #94a3b8; font-size: 9px;")
+        theme.style(self.lbl_snap[did], tone="muted")
         col.addWidget(self.lbl_snap[did])
         return col
 
@@ -348,10 +331,7 @@ class FlyPage(QWidget):
             txt = f"STOP {did}" if st["wanted"] else f"RECORD {did}"
             if b.text() != txt:
                 b.setText(txt)
-                b.setStyleSheet(
-                    f"QPushButton {{ background-color: {'#475569' if st['wanted'] else '#b45309'}; color: #ffffff; "
-                    "border-radius: 4px; padding: 5px 4px; font-weight: bold; font-size: 10px; }"
-                    "QPushButton:disabled { background-color: #1e293b; color: #64748b; }")
+                theme.style(b, "button", "text" if st["wanted"] else "check")
 
     def _on_snapshot_clicked(self, did: int):
         tel = self.hub.drones[did].snapshot()
@@ -371,17 +351,13 @@ class FlyPage(QWidget):
     def _on_snapshot_done(self, did: int, ok: bool, text: str):
         self.lbl_snap[did].setText(f"Saved {os.path.basename(text)}" if ok else f"SNAPSHOT NOT SAVED: {text}")
         self.lbl_snap[did].setToolTip(text)
-        self.lbl_snap[did].setStyleSheet(f"color: {'#34d399' if ok else '#f87171'}; font-size: 9px;")
+        theme.style(self.lbl_snap[did], None, "ready" if ok else "blocked")
         self.append_event(f"SNAPSHOT{did}", self.lbl_snap[did].text())
 
     @staticmethod
     def _pill(text: str, color: str) -> QLabel:
         lbl = QLabel(text)
-        lbl.setStyleSheet(
-            f"background-color: #090d16; color: {color}; border: 1px solid #1f2937; "
-            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 11px; font-weight: bold;"
-        )
+        theme.style(lbl, "badge", color)
         return lbl
 
     def set_plans(self, plans_dict: dict):
@@ -409,40 +385,24 @@ class FlyPage(QWidget):
         if not self.launcher.is_allowed():
             self.btn_start.setEnabled(False)
             self.btn_start.setText("Pilot launch only")
-            self.btn_start.setStyleSheet(
-                "QPushButton { background-color: #1e293b; color: #64748b; border: 1px solid #334155; "
-                "border-radius: 6px; font-weight: bold; font-size: 12px; padding: 6px 14px; }"
-            )
+            theme.style(self.btn_start, "button", "text")
             return
         if self._needs_kit_reload:
             self.btn_start.setEnabled(False)
             self.btn_start.setText("MISSION DONE - RELOAD KITS")
-            self.btn_start.setStyleSheet(
-                "QPushButton { background-color: #451a03; color: #fbbf24; border: 2px solid #f59e0b; "
-                "border-radius: 6px; font-weight: bold; font-size: 10px; padding: 6px 10px; }"
-            )
+            theme.style(self.btn_start, "button", "check")
             return
         can = self._check_ready and (not armed_any) and (not running)
         self.btn_start.setEnabled(can)
         if running:
             self.btn_start.setText("LAUNCHING...")
-            self.btn_start.setStyleSheet(
-                "QPushButton { background-color: #b45309; color: #ffffff; border: 1px solid #f59e0b; "
-                "border-radius: 6px; font-weight: bold; font-size: 12px; padding: 6px 14px; }"
-            )
+            theme.style(self.btn_start, "button", "check")
         elif can:
             self.btn_start.setText("START MISSION")
-            self.btn_start.setStyleSheet(
-                "QPushButton { background-color: #059669; color: #ffffff; border: 2px solid #34d399; "
-                "border-radius: 6px; font-weight: bold; font-size: 12px; padding: 6px 14px; }"
-                "QPushButton:hover { background-color: #10b981; }"
-            )
+            theme.style(self.btn_start, "button", "ready")
         else:
             self.btn_start.setText("START MISSION")
-            self.btn_start.setStyleSheet(
-                "QPushButton { background-color: #1e293b; color: #64748b; border: 1px solid #334155; "
-                "border-radius: 6px; font-weight: bold; font-size: 12px; padding: 6px 14px; }"
-            )
+            theme.style(self.btn_start, "button", "text")
 
     def _on_start_clicked(self):
         if not self.launcher.is_allowed():
@@ -470,11 +430,7 @@ class FlyPage(QWidget):
         self._launch_idle = False
         col = "#f87171" if level == "ERR" else ("#34d399" if level == "OK" else "#38bdf8")
         self.lbl_launch_step.setText(f"Launch status: {text}")
-        self.lbl_launch_step.setStyleSheet(
-            f"background-color: #090d16; color: {col}; border: 1px solid {col}; "
-            "border-radius: 5px; padding: 5px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 10px; font-weight: bold;"
-        )
+        theme.style(self.lbl_launch_step, "badge", col)
 
     def _on_launch_finished_ui(self, ok: bool, summary: str):
         self._on_launch_status_ui(summary, "OK" if ok else "ERR")
@@ -509,21 +465,13 @@ class FlyPage(QWidget):
                   "RETURNING": "#fbbf24", "LANDED": "#94a3b8",
                   "ABORTED": "#ef4444", "ABORTED, LANDED": "#f87171"}.get(st_word, "#94a3b8")
         self.kpi_status.setText(f"STATUS: {st_word}")
-        self.kpi_status.setStyleSheet(
-            f"background-color: #090d16; color: {st_col}; border: 1px solid {st_col}; "
-            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.kpi_status, "badge", st_col)
 
         # G11: Who has the pad?
         po = getattr(self.hub, "pad_owner", None)
         self.kpi_pad.setText(f"PAD: D{po}" if po else "PAD: FREE")
         pcol = "#f59e0b" if po else "#34d399"
-        self.kpi_pad.setStyleSheet(
-            f"background-color: #090d16; color: {pcol}; border: 1px solid {pcol}; "
-            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; "
-            "font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.kpi_pad, "badge", pcol)
 
         # D4: Proximity warning banner
         prox = getattr(self.hub, "proximity_alert", None)
@@ -565,7 +513,7 @@ class FlyPage(QWidget):
             self.timer_bar.set_progress(elapsed, col)
         else:
             self.lbl_timer.setText("MISSION: --:--:--  (15m bonus | 30m limit)")
-            self.timer_bar.set_progress(0.0, "#334155")
+            self.timer_bar.set_progress(0.0, theme.BORDER)
 
         self._refresh_record_buttons()
 
@@ -587,7 +535,7 @@ class FlyPage(QWidget):
             self._last_surv_sig = sig
             self.surv_table.setRowCount(len(surv_rows))
             for row, r in enumerate(surv_rows):
-                col = QColor(cc.SURV_COLORS.get(r["status"], "#e2e8f0"))
+                col = QColor(cc.SURV_COLORS.get(r["status"], theme.TEXT))
                 vals = [
                     r["label"],
                     r["drone"],
@@ -599,9 +547,9 @@ class FlyPage(QWidget):
                     it = QTableWidgetItem(v)
                     if c in (0, 2):
                         it.setForeground(col)
-                        it.setFont(QFont("DejaVu Sans Mono", 9, QFont.Bold))
+                        it.setFont(QFont("DejaVu Sans", 11, QFont.Bold))
                     if c == 4 and v:
-                        it.setForeground(QColor("#facc15"))
+                        it.setForeground(QColor(theme.CHECK))
                     self.surv_table.setItem(row, c, it)
 
         self.map_widget.update()

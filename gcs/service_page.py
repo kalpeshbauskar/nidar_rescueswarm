@@ -33,6 +33,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 from gcs import error_help
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
@@ -42,7 +43,6 @@ def _scrollable(widget: QWidget) -> QScrollArea:
     sc = QScrollArea()
     sc.setWidgetResizable(True)
     sc.setFrameShape(QFrame.NoFrame)
-    sc.setStyleSheet("QScrollArea { background: transparent; border: none; }")
     sc.setWidget(widget)
     return sc
 
@@ -50,14 +50,12 @@ def _scrollable(widget: QWidget) -> QScrollArea:
 def _card(title: str):
     box = QFrame()
     box.setObjectName("SvcCard")
-    box.setStyleSheet(
-        "QFrame#SvcCard { background-color: #111827; border: 1px solid #1f2937; border-radius: 6px; }"
-    )
+    theme.style(box, "card")
     lay = QVBoxLayout(box)
     lay.setContentsMargins(10, 8, 10, 8)
     lay.setSpacing(6)
     lbl = QLabel(title)
-    lbl.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;")
+    theme.heading(lbl)
     lay.addWidget(lbl)
     return box, lay
 
@@ -119,68 +117,50 @@ class ServicePage(QWidget):
 
         # ── Top Bar: Large Drone Selector + Lock/Disconnected + Always-visible DISARM & STOP ──
         top = QFrame()
-        top.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        theme.style(top, "card")
         tl = QHBoxLayout(top)
         tl.setContentsMargins(10, 6, 10, 6)
         tl.setSpacing(8)
 
         self.btn_sel = {}
-        for did, col in ((1, "#38bdf8"), (2, "#34d399")):
+        for did in (1, 2):
             b = QPushButton(f"DRONE {did}")
             b.setCheckable(True)
             b.setChecked(did == 1)
-            b.setMinimumHeight(32)
+            b.setMinimumHeight(theme.BUTTON_PX)
             b.clicked.connect(lambda _, d=did: self.select_drone(d))
             self.btn_sel[did] = b
             tl.addWidget(b)
 
         self.lbl_selected = QLabel("SELECTED: DRONE 1")
-        self.lbl_selected.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: bold; padding: 0 8px;")
+        theme.style(self.lbl_selected, tone="info", size="value")
         tl.addWidget(self.lbl_selected)
 
         self.lbl_conn_state = QLabel("DISCONNECTED")
-        self.lbl_conn_state.setStyleSheet(
-            "background-color: #1e293b; color: #94a3b8; border: 1px solid #475569; "
-            "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.lbl_conn_state, "badge", "muted")
         tl.addWidget(self.lbl_conn_state)
         tl.addStretch(1)
 
         self.btn_motor_stop = QPushButton("MOTOR STOP")
-        self.btn_motor_stop.setMinimumHeight(32)
-        self.btn_motor_stop.setStyleSheet(
-            "QPushButton { background-color: #991b1b; color: #ffffff; border: 1px solid #ef4444; "
-            "border-radius: 5px; padding: 4px 12px; font-weight: bold; font-size: 11px; }"
-        )
+        self.btn_motor_stop.setMinimumHeight(theme.BUTTON_PX)
+        theme.style(self.btn_motor_stop, "button", "blocked")
         self.btn_motor_stop.clicked.connect(self._on_motor_stop)
         tl.addWidget(self.btn_motor_stop)
 
         self.btn_disarm = QPushButton("DISARM DRONE 1")
-        self.btn_disarm.setMinimumHeight(32)
-        self.btn_disarm.setStyleSheet(
-            "QPushButton { background-color: #b91c1c; color: #ffffff; border: 2px solid #f87171; "
-            "border-radius: 5px; padding: 4px 14px; font-weight: bold; font-size: 12px; }"
-            "QPushButton:disabled { background-color: #1e293b; color: #475569; border-color: #334155; }"
-        )
+        self.btn_disarm.setMinimumHeight(theme.BUTTON_PX)
+        theme.style(self.btn_disarm, "button", "blocked")
         self.btn_disarm.clicked.connect(self._on_disarm_clicked)
         tl.addWidget(self.btn_disarm)
         root.addWidget(top)
 
         self.lbl_reply = QLabel("Ready — select a connected drone.")
         self.lbl_reply.setWordWrap(True)
-        self.lbl_reply.setStyleSheet(
-            "background-color: #090d16; color: #cbd5e1; border: 1px solid #1f2937; "
-            "border-radius: 4px; padding: 4px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;"
-        )
+        theme.style(self.lbl_reply, "badge", "muted")
         root.addWidget(self.lbl_reply)
 
         # ── 6 Sub-Tabs in Exact Order ──
         self.subtabs = QTabWidget()
-        self.subtabs.setStyleSheet("""
-            QTabBar::tab { padding: 6px 14px; font-size: 11px; }
-            QTableWidget { background-color: #090d16; color: #e2e8f0; gridline-color: #1f2937; border: 1px solid #1f2937; font-size: 11px; }
-            QHeaderView::section { background-color: #111827; color: #38bdf8; border: 1px solid #1f2937; padding: 4px; font-weight: bold; }
-        """)
         self.subtabs.addTab(_scrollable(self._build_sensors_tab()), "1. Sensors && Health")
         self.subtabs.addTab(_scrollable(self._build_params_tab()), "2. Parameters && Backup")
         self.subtabs.addTab(_scrollable(self._build_cal_tab()), "3. Calibration")
@@ -191,17 +171,10 @@ class ServicePage(QWidget):
         self._update_selector_styles()
 
     def _update_selector_styles(self):
-        for did, col in ((1, "#0284c7"), (2, "#059669")):
-            sel = (did == self.selected_did)
-            self.btn_sel[did].setChecked(sel)
-            self.btn_sel[did].setStyleSheet(
-                f"QPushButton {{ background-color: {col if sel else '#1e293b'}; color: #ffffff; "
-                f"border: 1px solid {col if sel else '#334155'}; border-radius: 5px; "
-                "padding: 5px 14px; font-weight: bold; font-size: 12px; }"
-            )
-        txt_col = "#38bdf8" if self.selected_did == 1 else "#34d399"
+        for did, b in self.btn_sel.items():
+            b.setChecked(did == self.selected_did)
         self.lbl_selected.setText(f"SELECTED: DRONE {self.selected_did}")
-        self.lbl_selected.setStyleSheet(f"color: {txt_col}; font-size: 16px; font-weight: bold; padding: 0 8px;")
+        theme.style(self.lbl_selected, None, "info", size="value")
         self.btn_disarm.setText(f"DISARM DRONE {self.selected_did}")
 
     def select_drone(self, did: int):
@@ -224,10 +197,7 @@ class ServicePage(QWidget):
 
     def _set_reply(self, txt: str, color: str = "#cbd5e1"):
         self.lbl_reply.setText(txt)
-        self.lbl_reply.setStyleSheet(
-            f"background-color: #090d16; color: {color}; border: 1px solid #1f2937; "
-            "border-radius: 4px; padding: 4px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-        )
+        theme.style(self.lbl_reply, "badge", color)
 
     # ---------------------------------------------------------- Tab 1: Sensors & Health
     def _build_sensors_tab(self) -> QWidget:
@@ -237,15 +207,17 @@ class ServicePage(QWidget):
 
         c_pre, l_pre = _card("PRE-ARM & STATUS MESSAGES (PLAIN ENGLISH)")
         self.lbl_prearm = QLabel("No pre-arm messages yet.")
+        self.lbl_prearm.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.lbl_prearm.setWordWrap(True)
-        self.lbl_prearm.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_prearm, tone="text")
         l_pre.addWidget(self.lbl_prearm)
         grid.addWidget(c_pre, 0, 0, 1, 2)
 
         c_hlth, l_hlth = _card("SENSORS, BATTERY & VIBRATION")
         self.lbl_sensors = QLabel("--")
+        self.lbl_sensors.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.lbl_sensors.setWordWrap(True)
-        self.lbl_sensors.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_sensors, tone="text")
         l_hlth.addWidget(self.lbl_sensors)
         grid.addWidget(c_hlth, 1, 0)
 
@@ -255,14 +227,14 @@ class ServicePage(QWidget):
         self.rc_vals = []
         for i in range(8):
             kl = QLabel(f"Ch {i + 1}:")
-            kl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            theme.style(kl, tone="muted")
             pb = QProgressBar()
             pb.setRange(900, 2100)
             pb.setValue(1500)
-            pb.setFixedHeight(12)
+            pb.setFixedHeight(22)
             pb.setTextVisible(False)
             vl = QLabel("--")
-            vl.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+            theme.style(vl, tone="text")
             rc_grid.addWidget(kl, i, 0)
             rc_grid.addWidget(pb, i, 1)
             rc_grid.addWidget(vl, i, 2)
@@ -284,36 +256,32 @@ class ServicePage(QWidget):
         self.lbl_param_warn = QLabel("")
         self.lbl_param_warn.setVisible(False)
         self.lbl_param_warn.setWordWrap(True)
-        self.lbl_param_warn.setStyleSheet(
-            "background-color: #451a03; color: #fbbf24; border: 1px solid #f59e0b; "
-            "border-radius: 5px; padding: 6px 10px; font-weight: bold; font-size: 11px;"
-        )
+        theme.style(self.lbl_param_warn, "badge", "check")
         lay.addWidget(self.lbl_param_warn)
 
         bar = QHBoxLayout()
         self.btn_read_params = QPushButton("READ ALL PARAMS")
-        self.btn_read_params.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_read_params, "button", "info")
         self.btn_read_params.clicked.connect(self._on_read_all_params)
         bar.addWidget(self.btn_read_params)
 
         self.ed_param_search = QLineEdit()
         self.ed_param_search.setPlaceholderText("Search parameter (e.g. RTL_ALT, WPNAV)...")
-        self.ed_param_search.setStyleSheet("background-color: #090d16; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 6px;")
         self.ed_param_search.textChanged.connect(self._refresh_param_tables)
         bar.addWidget(self.ed_param_search, stretch=1)
 
         self.btn_edit_param = QPushButton("EDIT SELECTED")
-        self.btn_edit_param.setStyleSheet("background-color: #059669; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_edit_param, "button", "ready")
         self.btn_edit_param.clicked.connect(self._on_edit_param)
         bar.addWidget(self.btn_edit_param)
 
         self.btn_save_params = QPushButton("SAVE FILE")
-        self.btn_save_params.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_save_params, "button", "text")
         self.btn_save_params.clicked.connect(self._on_save_param_file)
         bar.addWidget(self.btn_save_params)
 
         self.btn_load_params = QPushButton("LOAD FILE")
-        self.btn_load_params.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_load_params, "button", "text")
         self.btn_load_params.clicked.connect(self._on_load_param_file)
         bar.addWidget(self.btn_load_params)
         lay.addLayout(bar)
@@ -348,15 +316,15 @@ class ServicePage(QWidget):
         c_chg, l_chg = _card("CHANGES SINCE LAST BACKUP & RESTORE")
         ch_bar = QHBoxLayout()
         self.lbl_backup_info = QLabel("No backup yet (auto-saved before 1st write).")
-        self.lbl_backup_info.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        theme.style(self.lbl_backup_info, tone="muted")
         ch_bar.addWidget(self.lbl_backup_info, stretch=1)
         self.btn_backup_now = QPushButton("BACKUP NOW")
-        self.btn_backup_now.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 4px 10px; font-weight: bold;")
+        theme.style(self.btn_backup_now, "button", "info")
         self.btn_backup_now.setToolTip("Reads every parameter again and saves them. Changes nothing on the drone.")
         self.btn_backup_now.clicked.connect(self._on_backup_now)
         ch_bar.addWidget(self.btn_backup_now)
         self.btn_restore_backup = QPushButton("RESTORE BACKUP")
-        self.btn_restore_backup.setStyleSheet("background-color: #b45309; color: #ffffff; border-radius: 4px; padding: 4px 10px; font-weight: bold;")
+        theme.style(self.btn_restore_backup, "button", "check")
         self.btn_restore_backup.clicked.connect(self._on_restore_backup)
         ch_bar.addWidget(self.btn_restore_backup)
         l_chg.addLayout(ch_bar)
@@ -386,7 +354,7 @@ class ServicePage(QWidget):
         self.btn_cal_level.clicked.connect(lambda: self._send_cal_cmd("Level Cal", sl.MAV_CMD_PREFLIGHT_CALIBRATION, p5=2))
         self.btn_cal_baro.clicked.connect(lambda: self._send_cal_cmd("Baro Cal", sl.MAV_CMD_PREFLIGHT_CALIBRATION, p3=1))
         for b in (self.btn_cal_gyro, self.btn_cal_level, self.btn_cal_baro):
-            b.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+            theme.style(b, "button", "info")
             b_row.addWidget(b)
         l_imu.addLayout(b_row)
 
@@ -396,7 +364,7 @@ class ServicePage(QWidget):
         self.btn_cal_accel_pos = QPushButton("NEXT ACCEL POSITION")
         self.btn_cal_accel_pos.clicked.connect(self._on_next_accel_pos)
         for b in (self.btn_cal_accel, self.btn_cal_accel_pos):
-            b.setStyleSheet("background-color: #0369a1; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+            theme.style(b, "button", "info")
             acc_row.addWidget(b)
         l_imu.addLayout(acc_row)
 
@@ -408,18 +376,18 @@ class ServicePage(QWidget):
         self.btn_mag_acc.clicked.connect(lambda: self._send_cal_cmd("Compass Accept", sl.MAV_CMD_DO_ACCEPT_MAG_CAL, p1=0))
         self.btn_mag_can.clicked.connect(lambda: self._send_cal_cmd("Compass Cancel", sl.MAV_CMD_DO_CANCEL_MAG_CAL, p1=0))
         for b in (self.btn_mag_start, self.btn_mag_acc, self.btn_mag_can):
-            b.setStyleSheet("background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+            theme.style(b, "button", "text")
             mag_row.addWidget(b)
         l_imu.addLayout(mag_row)
 
         self.lbl_cal_reply = QLabel("Drone calibration reply: --")
         self.lbl_cal_reply.setWordWrap(True)
-        self.lbl_cal_reply.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_cal_reply, tone="check")
         l_imu.addWidget(self.lbl_cal_reply)
 
         self.btn_reboot = QPushButton("REBOOT NEEDED — REBOOT AUTOPILOT")
         self.btn_reboot.setVisible(False)
-        self.btn_reboot.setStyleSheet("background-color: #b45309; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_reboot, "button", "check")
         self.btn_reboot.clicked.connect(lambda: self._send_cal_cmd("Reboot Autopilot", sl.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, p1=1))
         l_imu.addWidget(self.btn_reboot)
         grid.addWidget(c_imu, 0, 0)
@@ -429,8 +397,8 @@ class ServicePage(QWidget):
         bg = QGridLayout()
         self.ed_mm_v = QLineEdit(); self.ed_mm_v.setPlaceholderText("Multimeter V")
         self.ed_mm_a = QLineEdit(); self.ed_mm_a.setPlaceholderText("Multimeter A (opt)")
-        self.btn_batt_suggest = QPushButton("SUGGEST & WRITE BATT CAL")
-        self.btn_batt_suggest.setStyleSheet("background-color: #059669; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        self.btn_batt_suggest = QPushButton("SUGGEST && WRITE BATT CAL")
+        theme.style(self.btn_batt_suggest, "button", "ready")
         self.btn_batt_suggest.clicked.connect(self._on_batt_cal)
         bg.addWidget(QLabel("Measured Voltage:"), 0, 0); bg.addWidget(self.ed_mm_v, 0, 1)
         bg.addWidget(QLabel("Measured Current:"), 1, 0); bg.addWidget(self.ed_mm_a, 1, 1)
@@ -445,12 +413,12 @@ class ServicePage(QWidget):
         self.btn_rc_trim.clicked.connect(self._on_rc_cal_capture_trim)
         self.btn_rc_save.clicked.connect(self._on_rc_cal_save)
         for b in (self.btn_rc_start, self.btn_rc_trim, self.btn_rc_save):
-            b.setStyleSheet("background-color: #0369a1; color: #ffffff; border-radius: 4px; padding: 5px 8px; font-weight: bold;")
+            theme.style(b, "button", "info")
             rc_row.addWidget(b)
         l_batt.addLayout(rc_row)
         self.lbl_rc_cal = QLabel("RC calibration: idle")
         self.lbl_rc_cal.setWordWrap(True)
-        self.lbl_rc_cal.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_rc_cal, tone="muted")
         l_batt.addWidget(self.lbl_rc_cal)
         grid.addWidget(c_batt, 0, 1)
         return w
@@ -464,17 +432,17 @@ class ServicePage(QWidget):
         # Arm & Motor Test
         c_arm, l_arm = _card("BENCH ARM & MOTOR TEST (NO TAKEOFF BUTTON)")
         self.chk_props_off = QCheckBox("PROPELLERS ARE REMOVED (cleared on disconnect or reboot)")
-        self.chk_props_off.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
+        theme.style(self.chk_props_off, tone="check")
         self.chk_props_off.toggled.connect(self._on_props_toggled)
         l_arm.addWidget(self.chk_props_off)
 
         a_row = QHBoxLayout()
         self.btn_arm = QPushButton("ARM (BENCH ONLY, 30s AUTO-DISARM)")
-        self.btn_arm.setStyleSheet("background-color: #b45309; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_arm, "button", "check")
         self.btn_arm.clicked.connect(self._on_arm_clicked)
         a_row.addWidget(self.btn_arm)
         self.lbl_arm_live = QLabel("Disarmed | Outputs: --")
-        self.lbl_arm_live.setStyleSheet("color: #cbd5e1; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_arm_live, tone="muted")
         a_row.addWidget(self.lbl_arm_live, stretch=1)
         l_arm.addLayout(a_row)
 
@@ -483,7 +451,7 @@ class ServicePage(QWidget):
         self.sp_motor_thr = QDoubleSpinBox(); self.sp_motor_thr.setRange(1.0, 100.0); self.sp_motor_thr.setValue(15.0); self.sp_motor_thr.setSuffix(" %")
         self.sp_motor_dur = QDoubleSpinBox(); self.sp_motor_dur.setRange(0.1, 30.0); self.sp_motor_dur.setValue(1.5); self.sp_motor_dur.setSuffix(" s")
         self.btn_motor_test = QPushButton("RUN MOTOR TEST")
-        self.btn_motor_test.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 5px 10px; font-weight: bold;")
+        theme.style(self.btn_motor_test, "button", "info")
         self.btn_motor_test.clicked.connect(self._on_motor_test)
         for widget in (self.sp_motor_idx, self.sp_motor_thr, self.sp_motor_dur, self.btn_motor_test):
             m_row.addWidget(widget)
@@ -507,7 +475,7 @@ class ServicePage(QWidget):
         self.btn_rc_fs.setToolTip("TX OFF while disarmed")
         self.btn_rc_fs.clicked.connect(self._on_rc_failsafe_check)
         self.btn_export_rec = QPushButton("SAVE RECORD")
-        self.btn_export_rec.setStyleSheet("background-color: #059669; color: #ffffff; border-radius: 4px; padding: 4px 8px; font-weight: bold;")
+        theme.style(self.btn_export_rec, "button", "ready")
         self.btn_export_rec.clicked.connect(self._on_export_test_record)
         fs_row.addWidget(self.btn_rc_fs); fs_row.addWidget(self.btn_export_rec)
         l_kit.addLayout(fs_row)
@@ -519,11 +487,11 @@ class ServicePage(QWidget):
         c_cam, l_cam = _card("CAMERA & RADIO / MODE TEST")
         cam_row = QHBoxLayout()
         self.lbl_cam_preview = QLabel("NO VIDEO")
-        self.lbl_cam_preview.setFixedSize(220, 124)
+        self.lbl_cam_preview.setFixedSize(320, 180)
         self.lbl_cam_preview.setAlignment(Qt.AlignCenter)
-        self.lbl_cam_preview.setStyleSheet("background-color: #090d16; border: 1px solid #334155; color: #64748b;")
+        theme.style(self.lbl_cam_preview, "badge", "muted")
         self.lbl_cam_stats = QLabel("Camera FPS: -- | Detector: --\nMode: --")
-        self.lbl_cam_stats.setStyleSheet("color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        theme.style(self.lbl_cam_stats, tone="text")
         cam_row.addWidget(self.lbl_cam_preview)
         cam_row.addWidget(self.lbl_cam_stats, stretch=1)
         l_cam.addLayout(cam_row)
@@ -536,10 +504,10 @@ class ServicePage(QWidget):
         lay = QVBoxLayout(w)
         bar = QHBoxLayout()
         self.btn_list_logs = QPushButton("LIST LOGS")
-        self.btn_list_logs.setStyleSheet("background-color: #0284c7; color: #ffffff; border-radius: 4px; padding: 5px 12px; font-weight: bold;")
+        theme.style(self.btn_list_logs, "button", "info")
         self.btn_list_logs.clicked.connect(self._on_list_logs)
         self.btn_dl_log = QPushButton("DOWNLOAD SELECTED")
-        self.btn_dl_log.setStyleSheet("background-color: #059669; color: #ffffff; border-radius: 4px; padding: 5px 12px; font-weight: bold;")
+        theme.style(self.btn_dl_log, "button", "ready")
         self.btn_dl_log.clicked.connect(self._on_download_log)
         self.prog_log = QProgressBar(); self.prog_log.setRange(0, 100); self.prog_log.setFixedWidth(180)
         bar.addWidget(self.btn_list_logs); bar.addWidget(self.btn_dl_log); bar.addWidget(self.prog_log); bar.addStretch(1)
@@ -1262,22 +1230,13 @@ class ServicePage(QWidget):
 
         if not lk["connected"]:
             self.lbl_conn_state.setText("DISCONNECTED (old values greyed)")
-            self.lbl_conn_state.setStyleSheet(
-                "background-color: #1e293b; color: #94a3b8; border: 1px solid #475569; "
-                "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-            )
+            theme.style(self.lbl_conn_state, "badge", "muted")
         elif lk["page_locked"]:
             self.lbl_conn_state.setText(f"LOCKED ({lk['lock_reason']})")
-            self.lbl_conn_state.setStyleSheet(
-                "background-color: #450a0a; color: #fca5a5; border: 1px solid #ef4444; "
-                "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-            )
+            theme.style(self.lbl_conn_state, "badge", "blocked")
         else:
             self.lbl_conn_state.setText("CONNECTED (READY)")
-            self.lbl_conn_state.setStyleSheet(
-                "background-color: #064e3b; color: #6ee7b7; border: 1px solid #10b981; "
-                "border-radius: 4px; padding: 4px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
-            )
+            theme.style(self.lbl_conn_state, "badge", "ready")
 
         # Addition 7: DISARM always available when connected; writes locked when disconnected or armed/mission
         self.btn_disarm.setEnabled(lk["disarm_enabled"])
@@ -1294,9 +1253,9 @@ class ServicePage(QWidget):
         self.btn_backup_now.setEnabled(lk["writes_enabled"] and not self._backup_busy[did])
 
         # Grey out sensor text when disconnected (Addition 6)
-        txt_col = "#e2e8f0" if lk["connected"] else "#64748b"
-        self.lbl_sensors.setStyleSheet(f"color: {txt_col}; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
-        self.lbl_prearm.setStyleSheet(f"color: {txt_col}; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        txt_col = "text" if lk["connected"] else "muted"
+        theme.style(self.lbl_sensors, None, txt_col)
+        theme.style(self.lbl_prearm, None, txt_col)
 
         tel = snap["telemetry"]
         pre = list(snap["prearm_messages"])

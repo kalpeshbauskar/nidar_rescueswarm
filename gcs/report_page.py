@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import theme
 import control_centre as cc
 
 
@@ -100,46 +101,38 @@ class ReportPage(QWidget):
         self._build_ui()
 
     def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root = theme.scroll_layout(self)
 
         # Header + Save button
         bar = QFrame()
-        bar.setStyleSheet("background-color: #111827; border: 1px solid #1f2937; border-radius: 6px;")
+        theme.style(bar, "card")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(12, 8, 12, 8)
         bl.setSpacing(12)
 
         self.lbl_summary = QLabel("MISSION SUMMARY  —  No flight recorded yet")
-        self.lbl_summary.setStyleSheet(
-            "color: #e2e8f0; font-family: 'DejaVu Sans Mono', monospace; font-size: 12px; font-weight: bold;"
-        )
+        theme.style(self.lbl_summary, tone="text")
         bl.addWidget(self.lbl_summary, stretch=1)
 
         self.lbl_saved = QLabel("Not saved yet")
-        self.lbl_saved.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_saved, tone="muted")
         bl.addWidget(self.lbl_saved)
 
         self.btn_save = QPushButton("SAVE REPORT")
-        self.btn_save.setStyleSheet(
-            "QPushButton { background-color: #0284c7; color: #ffffff; border-radius: 5px; "
-            "padding: 6px 14px; font-weight: bold; font-size: 11px; }"
-            "QPushButton:hover { background-color: #0ea5e9; }"
-        )
+        theme.style(self.btn_save, "button", "info")
         self.btn_save.clicked.connect(self.save_now)
         bl.addWidget(self.btn_save)
         root.addWidget(bar)
 
         # Per-drone summary table
         d_hdr = QLabel("PER-DRONE FLIGHT SUMMARY")
-        d_hdr.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;")
+        theme.style(d_hdr, tone="info")
         root.addWidget(d_hdr)
         self.drone_table = self._make_table(
             ["DRONE", "STATUS", "FLIGHT TIME", "MAX ALT", "MIN BATT", "PLAN OK", "BAYS CLOSED", "SURVIVORS", "KITS"]
         )
         self.drone_table.setRowCount(2)
-        self.drone_table.setFixedHeight(92)
+        self.drone_table.setFixedHeight(120)
         root.addWidget(self.drone_table)
 
         # Survivors + Kits side by side
@@ -148,7 +141,7 @@ class ReportPage(QWidget):
 
         sc = QVBoxLayout()
         sh = QLabel("SURVIVORS")
-        sh.setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 11px;")
+        theme.style(sh, tone="check")
         sc.addWidget(sh)
         self.surv_table = self._make_table(["ID", "DRONE", "STATUS", "LAT, LON", "DUP?"])
         sc.addWidget(self.surv_table)
@@ -156,7 +149,7 @@ class ReportPage(QWidget):
 
         kc = QVBoxLayout()
         kh = QLabel("KITS DELIVERED (reconciled)")
-        kh.setStyleSheet("color: #a78bfa; font-weight: bold; font-size: 11px;")
+        theme.style(kh, tone="hold")
         kc.addWidget(kh)
         self.kit_table = self._make_table(["DRONE", "KIT #", "SURVIVOR", "DROP TIME (UTC)"])
         kc.addWidget(self.kit_table)
@@ -172,12 +165,6 @@ class ReportPage(QWidget):
         tbl.setEditTriggers(QTableWidget.NoEditTriggers)
         tbl.setSelectionBehavior(QTableWidget.SelectRows)
         tbl.verticalHeader().setVisible(False)
-        tbl.setStyleSheet(
-            "QTableWidget { background-color: #090d16; color: #e2e8f0; border: 1px solid #1f2937; "
-            "font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; gridline-color: #1e293b; }"
-            "QHeaderView::section { background-color: #1e293b; color: #94a3b8; font-weight: bold; "
-            "font-size: 10px; border: 1px solid #0f172a; padding: 4px; }"
-        )
         return tbl
 
     def reset_for_new_flight(self):
@@ -185,7 +172,7 @@ class ReportPage(QWidget):
         self.saved_path = None
         self._auto_saved = False
         self.lbl_saved.setText("Not saved yet")
-        self.lbl_saved.setStyleSheet("color: #64748b; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px;")
+        theme.style(self.lbl_saved, tone="muted")
 
     def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
                    first_takeoff_wall, mission_started_wall=None, mission_stopped_wall=None):
@@ -233,13 +220,13 @@ class ReportPage(QWidget):
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 if c == 0:
-                    it.setForeground(QColor("#38bdf8" if row == 0 else "#34d399"))
-                    it.setFont(QFont("DejaVu Sans Mono", 10, QFont.Bold))
+                    it.setForeground(QColor(theme.INFO))
+                    it.setFont(QFont("DejaVu Sans", 11, QFont.Bold))
                 self.drone_table.setItem(row, c, it)
 
         self.surv_table.setRowCount(len(surv_rows))
         for row, r in enumerate(surv_rows):
-            col = QColor(cc.SURV_COLORS.get(r["status"], "#e2e8f0"))
+            col = QColor(cc.SURV_COLORS.get(r["status"], theme.TEXT))
             vals = [
                 r["label"],
                 r["drone"],
@@ -251,7 +238,7 @@ class ReportPage(QWidget):
                 it = QTableWidgetItem(v)
                 if c in (0, 2):
                     it.setForeground(col)
-                    it.setFont(QFont("DejaVu Sans Mono", 10, QFont.Bold))
+                    it.setFont(QFont("DejaVu Sans", 11, QFont.Bold))
                 self.surv_table.setItem(row, c, it)
 
         kits = report["kits_delivered"]
@@ -266,7 +253,7 @@ class ReportPage(QWidget):
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 if c == 3 and v == "time not received":
-                    it.setForeground(QColor("#fbbf24"))
+                    it.setForeground(QColor(theme.CHECK))
                 self.kit_table.setItem(row, c, it)
 
         # Auto-save once both drones finish (actually landed/disarmed) after flying
@@ -294,9 +281,7 @@ class ReportPage(QWidget):
         path = self.logger.save_final_report(report, text)
         self.saved_path = path
         self.lbl_saved.setText(f"Saved: {path}")
-        self.lbl_saved.setStyleSheet(
-            "color: #34d399; font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: bold;"
-        )
+        theme.style(self.lbl_saved, tone="ready")
         if self.event_cb:
             self.event_cb("REPORT", f"Final report saved to {path}")
         return path
