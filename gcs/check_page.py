@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 )
 
 from gcs import theme
+from gcs import before_flight
 from gcs import flight_logic as fl
 from gcs import logic
 from gcs import motor_test as mt
@@ -66,6 +67,20 @@ class DroneCheckCard(QFrame):
         top.addWidget(self.cmb_cells)
         lay.addLayout(top)
 
+        well = QFrame()
+        theme.style(well, "well")
+        bl = QGridLayout(well)
+        bl.setContentsMargins(8, 4, 8, 4)
+        bl.setVerticalSpacing(2)
+        self.lbl_before = QLabel("BEFORE FLIGHT")
+        theme.style(self.lbl_before, tone="check")
+        bl.addWidget(self.lbl_before, 0, 0)
+        self.before = {}
+        for i, (key, text) in enumerate(before_flight.ITEMS, 1):
+            self.before[key] = QCheckBox(text)
+            bl.addWidget(self.before[key], i // 2, i % 2)
+        lay.addWidget(well)
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -79,6 +94,16 @@ class DroneCheckCard(QFrame):
         self.dots = {}
         self.vals = {}
         self._group_widgets = {}
+
+    def show_before_flight(self, done: set):
+        for key, box in self.before.items():
+            if box.isChecked() != (key in done):
+                box.blockSignals(True)
+                box.setChecked(key in done)
+                box.blockSignals(False)
+        ready = not before_flight.warning(done)
+        self.lbl_before.setText("BEFORE FLIGHT: " + ("READY" if ready else "CHECK"))
+        theme.style(self.lbl_before, tone="ready" if ready else "check")
 
     def apply_grouped_results(self, groups: list):
         """Render grouped [(group_title, [(key, label, status_word, detail)])]."""
@@ -256,9 +281,18 @@ class CheckPage(QWidget):
         }
         for did in (1, 2):
             self.cards[did].cells_changed.connect(self._on_cells_changed)
+            for key, box in self.cards[did].before.items():
+                box.setEnabled(self.hub is not None)
+                box.clicked.connect(lambda on, d=did, k=key: self._on_before_flight(d, k, on))
         cards_row.addWidget(self.cards[1])
         cards_row.addWidget(self.cards[2])
         root.addLayout(cards_row, stretch=1)
+
+    def _on_before_flight(self, did: int, key: str, on: bool):
+        done = self.hub.before_flight[did]
+        (done.add if on else done.discard)(key)
+        self.hub.logger.log_command("BEFORE_FLIGHT", did, "TICKED" if on else "UNTICKED", key)
+        self.cards[did].show_before_flight(done)
 
     def _on_cells_changed(self, did: int, cells: int):
         self._cells[did] = int(cells)
@@ -381,6 +415,7 @@ class CheckPage(QWidget):
             for did, grp in ((1, grp1), (2, grp2)):         # a warning: it never changes READY
                 st, det = mt.check_row(did)
                 grp.append(("Motor Test", [("motor_test", "Motors on the bench", st, f"{st}: {det}")]))
+                self.cards[did].show_before_flight(self.hub.before_flight[did])
             self.cards[1].apply_grouped_results(grp1)
             self.cards[2].apply_grouped_results(grp2)
             ready = bool(ready and ok1 and ok2)

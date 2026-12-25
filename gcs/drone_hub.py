@@ -209,6 +209,8 @@ class SharedDroneHub:
         self._d2_hold_started = None
         self._d2_last_extend = 0.0
         self.pad_wait_points = {1: None, 2: None}
+        self._flew = {1: False, 2: False}                      # in the air since the last ARM
+        self.before_flight = {1: set(), 2: set()}               # ticks of the CHECK page, see before_flight.py
         self.gps_choice = {1: GpsChoice(), 2: GpsChoice()}      # used by the receiver thread of each drone
         self.arm_origin = {1: None, 2: None}   # None, 'service', 'single_flight', 'fly', 'pilot'
         self.pads = {1: None, 2: None}
@@ -384,6 +386,10 @@ class SharedDroneHub:
             self.event_cb(f"D{did}_LINK", "Disconnected")
             self.logger.log_message(f"D{did}_LINK", "Disconnected by operator", drone_id=did)
 
+    def _landed(self, did: int):
+        self._flew[did] = False
+        self.before_flight[did].clear()
+
     def _on_gps(self, did: int, unit: int, msg, now: float):
         """Fix, satellites and HDOP everywhere in the GCS are those of the GPS that the drone uses."""
         eph = int(getattr(msg, "eph", 65535))
@@ -419,6 +425,8 @@ class SharedDroneHub:
         """New connection or rebooted flight controller: nothing received before may look live."""
         d, cst = self.drones[did], self.check_states[did]
         self.pilot_tests[did].reset()
+        if self._flew[did]:
+            self._landed(did)                       # a reboot after a crash: nobody saw it disarm
         self.gps_choice[did].reset()
         with d.lock:
             d.lat = d.lon = d.rel_alt_m = d.speed_h = d.climb_rate = d.heading_deg = None
@@ -920,6 +928,8 @@ class SharedDroneHub:
                     self.ctrl[did].heartbeat(mode_now, new_armed, now)
                     self.record.heartbeat(did, mode_now, new_armed, self.ctrl[did].label(), now)
                     self.pilot_tests[did].mode(mode_now, now, not new_armed, self.ctrl[did].commanded_at)
+                    if not new_armed and self._flew[did]:
+                        self._landed(did)
                     if disarmed_now:
                         self._on_drone_disarmed(did)
                     with cst.lock:
@@ -987,7 +997,7 @@ class SharedDroneHub:
                         if not drone.trail or cc.geo_dist_m(drone.trail[-1], (lat, lon)) >= 0.5:
                             drone.trail.append((lat, lon))
                         if drone.armed and rel_alt > 1.0:
-                            drone.had_flight = True
+                            drone.had_flight = self._flew[did] = True
                             if drone.took_off_at is None:
                                 drone.took_off_at = now_wall
                                 took_off_now = True

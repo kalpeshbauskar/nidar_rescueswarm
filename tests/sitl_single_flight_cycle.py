@@ -151,6 +151,7 @@ def run_group(name):
     import control_centre as cc
     from gcs import service_logic as sl
     from gcs import single_flight_logic as sfl
+    from gcs.before_flight import ITEMS
     from gcs.drone_hub import SharedDroneHub
     from gcs.single_flight_page import SingleFlightPage
     app = QApplication.instance() or QApplication(sys.argv)
@@ -262,6 +263,7 @@ def run_group(name):
             pilot.ch[4] = pilot.LOITER
             assert pump(6, lambda: hub.pilot_tests[1].loiter_ts and hub.pilot_tests[1].sticks_ts), hub.pilot_tests[1].moves()
             say("PASS stick and Loiter switch tests seen by themselves (RC data from ArduCopter)")
+            hub.before_flight[1].update(k for k, _t in ITEMS)
             assert pump(90, lambda: page._checks_for(1) == ([], [])), page._checks_for(1)
             say(f"PASS full real-drone lock opens: backup of {len(ss['params'])} parameters, 60 s link")
             takeoff()

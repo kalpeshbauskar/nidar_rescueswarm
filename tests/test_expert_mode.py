@@ -53,6 +53,7 @@ def ready(**kw):
 def land(r):
     r.page._on_land_clicked()
     assert pump(12, lambda: not r.d.armed and not r.hub.drones[1].armed and not r.hub.active_run(1)), r.status[-3:]
+    r.tick_before_flight()              # cleared by the landing
 
 
 def fly_with(r, word, n=1):
@@ -458,6 +459,7 @@ def test_auto_jetson_bridge_opens_the_real_lock():
         _serial_map[port] = port                                  # the guard refuses every address not named here
         r.hub.connect_drone(1, port)
         assert pump(15, lambda: r.hub.drones[1].is_link_ok()), "no data over the bridge"
+        r.tick_before_flight()
         r.backup()
         r.pilot_tests()
         r.page.sp_alt.setValue(5.0)

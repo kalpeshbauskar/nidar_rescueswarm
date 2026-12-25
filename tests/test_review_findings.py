@@ -21,6 +21,7 @@ sys.path.insert(0, REPO_ROOT)
 sys.path.insert(0, os.path.join(REPO_ROOT, "tests"))
 
 from fake_copter import FakeCopter, SAFE_PARAMS, map_fake_serial
+from gcs.before_flight import ITEMS
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
 import control_centre as cc
@@ -114,11 +115,16 @@ class Rig:
 
     def make_ready(self):
         if self.real:
+            self.tick_before_flight()
             self.backup()
             pump(0.6)
             self.pilot_tests()
         ok = pump(8, lambda: self.page._is_lock_open_for(1)[0])
         assert ok, f"lock never opened: {self.page._is_lock_open_for(1)[1]}"
+
+    def tick_before_flight(self):
+        for did in (1, 2):
+            self.hub.before_flight[did].update(k for k, _t in ITEMS)
 
     def pilot_tests(self):
         t = self.hub.pilot_tests[1]

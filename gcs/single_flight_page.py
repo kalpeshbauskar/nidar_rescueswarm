@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (
 
 from gcs import theme
 from gcs.mission_record import warning_text
+from gcs import before_flight
 from gcs import error_help
 from gcs.fence_dialog import FenceDialog
 from gcs import flight_logic as fl
@@ -768,6 +769,9 @@ class SingleFlightPage(QWidget):
     def _checks_for(self, did: int, what: str = "") -> tuple:
         """(blockers, warnings) now. what = 'TAKE OFF' or 'START MISSION' adds the warnings of that action."""
         blocks, warns = self._basic_checks(did)
+        if not self.hub.is_proven_sim(did):
+            todo = before_flight.warning(self.hub.before_flight[did])
+            warns = ([todo] if todo else []) + warns
         warns = mt.flight_warnings(did) + warns + self._action_warnings(did, what)
         if not self.chk_expert.isChecked():
             blocks, warns = blocks + [f"{w} (EXPERT MODE is off)" for w in warns], []
