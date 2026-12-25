@@ -416,23 +416,11 @@ class SingleFlightPage(QWidget):
         chdr.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
         cl.addWidget(chdr)
 
-        r1 = QHBoxLayout()
-        self.btn_conf_sticks = QPushButton("CONFIRM STICKS MOVED TODAY")
-        self.btn_conf_sticks.clicked.connect(self._on_confirm_sticks)
-        self.lbl_sticks_ts = QLabel("Not confirmed")
-        self.lbl_sticks_ts.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
-        r1.addWidget(self.btn_conf_sticks)
-        r1.addWidget(self.lbl_sticks_ts, 1)
-        cl.addLayout(r1)
-
-        r2 = QHBoxLayout()
-        self.btn_conf_loiter = QPushButton("CONFIRM LOITER SWITCH TESTED TODAY")
-        self.btn_conf_loiter.clicked.connect(self._on_confirm_loiter)
-        self.lbl_loiter_ts = QLabel("Not confirmed")
-        self.lbl_loiter_ts.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
-        r2.addWidget(self.btn_conf_loiter)
-        r2.addWidget(self.lbl_loiter_ts, 1)
-        cl.addLayout(r2)
+        self.lbl_sticks_ts, self.lbl_loiter_ts = QLabel(""), QLabel("")
+        for lb in (self.lbl_sticks_ts, self.lbl_loiter_ts):
+            lb.setWordWrap(True)
+            lb.setStyleSheet("color: #fbbf24; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+            cl.addWidget(lb)
 
         self.lbl_backup_ts = QLabel("Full Parameter Backup: Not checked")
         self.lbl_backup_ts.setStyleSheet("color: #94a3b8; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
@@ -445,11 +433,6 @@ class SingleFlightPage(QWidget):
         cl.addWidget(self.chk_expert)
         cl.addStretch(1)
 
-        for b in (self.btn_conf_sticks, self.btn_conf_loiter):
-            b.setStyleSheet(
-                "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #475569; "
-                "border-radius: 5px; padding: 5px 10px; font-weight: bold; font-size: 11px; }"
-            )
         bot.addWidget(conf_box, 1)
 
         lock_box = QFrame()
@@ -625,25 +608,45 @@ class SingleFlightPage(QWidget):
         if sent is not None and tel.get("lat") is not None:
             d = sfl.geo_dist_m(sent["home"], (tel["lat"], tel["lon"]))
             if d > sfl.SMALL_MISSION_MAX_MOVED_M:
-                warns.append(f"Drone is {d:.0f} m from the uploaded launch point: the mission LANDS there, not here")
+                (hl, ho), dl, do = sent["home"], tel["lat"], tel["lon"]
+                warns.append(f"Drone is {d:.0f} m from the uploaded launch point. The mission LANDS at {hl:.6f}, {ho:.6f}: "
+                             f"{d:.0f} m {sfl.compass_word(dl, do, hl, ho)} of the drone, not where it stands now")
         return warns
+
+    def _moved_from_launch(self, did: int) -> bool:
+        sent, tel = self._sm_sent[did], self.hub.drones[did].snapshot()
+        return (sent is not None and tel.get("lat") is not None
+                and sfl.geo_dist_m(sent["home"], (tel["lat"], tel["lon"])) > sfl.SMALL_MISSION_MAX_MOVED_M)
+
+    def _reupload_from_here(self, did: int):
+        """New launch and landing point = where the drone stands. Fence and waypoints are checked again before the
+        upload and shown after it. It never starts by itself: the operator reads them and presses START again."""
+        if not self._set_launch_from_drone(did):
+            return
+        self.refresh_ui()
+        self._sm_upload_for(did, reread_fence=True)
 
     def _on_sm_use_gps(self):
         did = self.selected_did
+        if not self._set_launch_from_drone(did):
+            return
+
+        def fetch_f():
+            self._sm_fence[did] = self.hub.fetch_drone_fence(did)
+        threading.Thread(target=fetch_f, daemon=True, name=f"FetchFence{did}").start()
+        self.refresh_ui()
+
+    def _set_launch_from_drone(self, did: int) -> bool:
         tel = self.hub.drones[did].snapshot()
         gf = (tel.get("gps_fix") or "").upper()
         lat, lon = tel.get("lat"), tel.get("lon")
         if not tel.get("link_ok") or self.hub.data_age(did, "position") > 2.0 or gf not in sfl.GOOD_GPS_FIXES or lat is None or lon is None or (abs(lat) < 1e-5 and abs(lon) < 1e-5):
             QMessageBox.warning(self, f"No GPS Fix — DRONE {did}", "Need fresh 3D FIX (or better) GPS from the drone.")
-            return
+            return False
         self._sm_home[did] = (float(lat), float(lon))
         self._invalidate_sm_upload(did)
-
-        def fetch_f():
-            self._sm_fence[did] = self.hub.fetch_drone_fence(did)
-        threading.Thread(target=fetch_f, daemon=True, name=f"FetchFence{did}").start()
         self.action_status.emit(did, f"Launch set from drone GPS ({lat:.6f}, {lon:.6f})", "#34d399")
-        self.refresh_ui()
+        return True
 
     def _on_sm_map_click(self, lat: float, lon: float):
         did = self.selected_did
@@ -665,7 +668,9 @@ class SingleFlightPage(QWidget):
         self.refresh_ui()
 
     def _on_sm_upload(self):
-        did = self.selected_did
+        self._sm_upload_for(self.selected_did)
+
+    def _sm_upload_for(self, did: int, reread_fence: bool = False):
         ok, missing = self._is_lock_open_for(did)
         if not ok:
             return QMessageBox.warning(self, f"UPLOAD LOCKED — DRONE {did}", "\n".join(missing))
@@ -689,12 +694,24 @@ class SingleFlightPage(QWidget):
         epoch = ss["conn_epoch"]
 
         def work():
+            if reread_fence:
+                self.action_status.emit(did, "Reading the drone's fence again...", "#38bdf8")
+                self._sm_fence[did] = self.hub.fetch_drone_fence(did)
+                bad, _w = sfl.validate_small_mission(
+                    home[0], home[1], wps, alt_m, spd_ms, params=self.hub.service_snapshot(did).get("params") or {},
+                    fence_poly=self._sm_fence[did], require_fence_param=not self.hub.is_proven_sim(did))
+                if bad:
+                    return self.action_status.emit(did, "NOT UPLOADED: " + "; ".join(bad), "#f87171")
             self.action_status.emit(did, "Uploading & reading back small mission...", "#38bdf8")
             u_ok, msg = self.hub.upload_small_mission(did, items)
             if u_ok and self._sm_rev[did] != rev:
                 u_ok, msg = False, "Mission was CHANGED during the upload: upload again."
             if u_ok:
                 self._sm_sent[did] = {"rev": rev, "home": home, "alt": alt_m, "items": items, "epoch": epoch}
+            if u_ok and reread_fence:
+                left = self._sm_warnings(did)
+                msg = (f"RE-UPLOADED: lands at {home[0]:.6f}, {home[1]:.6f}, where the drone stands. Fence and waypoints checked again: "
+                       + ("; ".join(left) if left else "no warnings") + ". Press START MISSION again.")
             self.action_status.emit(did, msg, "#34d399" if u_ok else "#f87171")
         threading.Thread(target=work, daemon=True, name=f"SMUpload{did}").start()
 
@@ -757,16 +774,6 @@ class SingleFlightPage(QWidget):
             f"background-color: #090d16; color: {col}; border: 1px solid #1f2937; "
             "border-radius: 5px; padding: 6px 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: bold;"
         )
-
-    def _on_confirm_sticks(self):
-        did = self.selected_did
-        self._conf[did].sticks_ts = sfl.now_timestamp_str()
-        self.refresh_ui()
-
-    def _on_confirm_loiter(self):
-        did = self.selected_did
-        self._conf[did].loiter_ts = sfl.now_timestamp_str()
-        self.refresh_ui()
 
     def _load_backup(self, did: int) -> tuple:
         """(time, full, params) of the newest backup FILE. Read again whenever a newer file appears."""
@@ -879,23 +886,34 @@ class SingleFlightPage(QWidget):
         warns = self._checks_for(did, what)[1]
         if not warns:
             return True
-        if not self._ask_fly_anyway(did, what, warns):
+        moved = what == "START MISSION" and self._moved_from_launch(did)
+        answer = self._ask_fly_anyway(did, what, warns, moved)
+        if answer == "RE-UPLOAD":
+            if self._nothing_blocks(did, what):
+                self._reupload_from_here(did)
+            return False
+        if not answer:
             return False
         self.hub.logger.log_command("FLY_ANYWAY", did, "CONFIRMED",
                                     f"{what} at {sfl.now_timestamp_str()} | warnings shown: " + " | ".join(warns))
         # The box can stay open for minutes: check again. Blockers stop it, and there is no second question.
         return self._nothing_blocks(did, what)
 
-    def _ask_fly_anyway(self, did: int, what: str, warns: list) -> bool:
+    def _ask_fly_anyway(self, did: int, what: str, warns: list, offer_reupload: bool = False):
+        """True = FLY ANYWAY, False = CANCEL, "RE-UPLOAD" = RE-UPLOAD FROM HERE."""
         box = QMessageBox(QMessageBox.Warning, f"{what} WARNINGS — DRONE {did}",
                           f"{what} DRONE {did} with {len(warns)} warning(s):\n\n" + "\n".join(f"- {w}" for w in warns),
                           parent=self)
         box.setTextFormat(Qt.PlainText)
-        fly = box.addButton("FLY ANYWAY", QMessageBox.AcceptRole)
-        cancel = box.addButton("CANCEL", QMessageBox.RejectRole)
-        box.setDefaultButton(cancel)
+        # One role for all, so that every desktop keeps this order
+        again = box.addButton("RE-UPLOAD FROM HERE", QMessageBox.ActionRole) if offer_reupload else None
+        fly = box.addButton("FLY ANYWAY", QMessageBox.ActionRole)
+        cancel = box.addButton("CANCEL", QMessageBox.ActionRole)
+        box.setDefaultButton(again or cancel)
         box.setEscapeButton(cancel)
         box.exec_()
+        if again is not None and box.clickedButton() is again:
+            return "RE-UPLOAD"
         return box.clickedButton() is fly
 
     def _nothing_blocks(self, did: int, what: str) -> bool:
@@ -1204,8 +1222,12 @@ class SingleFlightPage(QWidget):
                 had_flight=bool(tel_x.get("had_flight")),
                 param_changed=p_changed,
             )
+            if reset_why == "parameter changed":
+                self.hub.pilot_tests[x].reset()          # it may be a channel or failsafe setting: test again
+            self._conf[x].sticks_ts = self.hub.pilot_tests[x].sticks_ts
+            self._conf[x].loiter_ts = self.hub.pilot_tests[x].loiter_ts
             if reset_why and x == self.selected_did:
-                self._on_action_status(x, f"Confirmations cleared ({reset_why})", "#fbbf24")
+                self._on_action_status(x, f"Pilot tests cleared ({reset_why})", "#fbbf24")
             # To compare with the backup, ALL parameters must be read again after each connection
             backup = self._load_backup(x)[2]
             if (cs_x.get("link_ok") and tel_x.get("armed") is False and not self.hub.is_proven_sim(x)
@@ -1292,8 +1314,12 @@ class SingleFlightPage(QWidget):
         self.hm_vals["age"].setText(f"{age:.1f} s" if age is not None else "--")
 
         # Confirmation timestamps
-        self.lbl_sticks_ts.setText(conf.sticks_ts if conf.sticks_ts else "Not confirmed")
-        self.lbl_loiter_ts.setText(conf.loiter_ts if conf.loiter_ts else "Not confirmed")
+        need = sfl.PilotTests.MIN_MOVE
+        moves = ", ".join(f"ch{i} {min(m, need)}/{need}" for i, m in enumerate(self.hub.pilot_tests[did].moves(), 1))
+        for lb, name, ts, how in (
+                (self.lbl_sticks_ts, "Sticks", conf.sticks_ts, f"move all sticks while disarmed ({moves})"),
+                (self.lbl_loiter_ts, "Loiter switch", conf.loiter_ts, "move the mode switch away and back to LOITER while disarmed")):
+            lb.setText(f"{name}: READY, seen {ts}" if ts else f"{name}: CHECK, {how}")
         b_ts, b_full, _ = self._load_backup(did)
         self.lbl_backup_ts.setText(
             f"Full Parameter Backup: {b_ts}" if (b_ts and b_full) else "Full Parameter Backup: MISSING (SERVICE page: BACKUP NOW)"

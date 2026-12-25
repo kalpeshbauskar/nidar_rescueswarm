@@ -11,7 +11,7 @@ import tempfile
 import time
 
 if __name__ == "__main__" and len(sys.argv) == 1:
-    names = ("warn_a", "warn_b", "mission", "block", "popup", "logic")
+    names = ("warn_a", "warn_b", "mission", "block", "popup", "logic", "auto", "moved")
     ps = [subprocess.Popen([sys.executable, os.path.abspath(__file__), n], env=dict(
         os.environ, HOME=tempfile.mkdtemp(prefix="expert_"), RF_PORT=str(15600 + 100 * i),
         PYTHONUSERBASE=os.environ.get("PYTHONUSERBASE") or os.path.expanduser("~/.local"))) for i, n in enumerate(names)]
@@ -98,7 +98,7 @@ def test_warn_a_everything_together():
         r.d.volts, r.d.pct, r.d.sats, r.d.eph = 22.0, 30, 5, 300
         r.d.params["RTL_ALT"] = 2500.0
         r.hub.refresh_params(1)
-        r.page._conf[1].reset()
+        r.hub.pilot_tests[1].reset()
         r.hub.set_port_usb_meta(1, "CP2102 USB to UART Bridge", "USB VID:PID=10C4:EA60", hm30_confirmed=False)
         r.page.sp_alt.setValue(60.0)
         old, sfl.LINK_GOOD_MIN_S = sfl.LINK_GOOD_MIN_S, 9999.0
@@ -128,10 +128,13 @@ def test_warn_b_link_backup_confirmations_height():
         fly_with(r, "HM30")
         r.hub.set_port_usb_meta(1, "CP2102 USB to UART Bridge", "USB VID:PID=10C4:EA60", hm30_confirmed=True)
         for name, word in (("sticks_ts", "stick"), ("loiter_ts", "Loiter")):
-            keep = getattr(r.page._conf[1], name)
-            setattr(r.page._conf[1], name, None)
+            keep = getattr(r.hub.pilot_tests[1], name)
+            r.hub.pilot_tests[1]._clear_moves()
+            setattr(r.hub.pilot_tests[1], name, None)
+            pump(0.5)
             fly_with(r, word)
-            setattr(r.page._conf[1], name, keep)
+            setattr(r.hub.pilot_tests[1], name, keep)
+            pump(0.5)
         for alt, word in ((15.0, "outside normal range"), (1.0, "outside normal range")):
             r.page.sp_alt.setValue(alt)
             fly_with(r, word)
@@ -147,7 +150,7 @@ def test_warn_b_changed_parameter_and_backup():
         r.hub.refresh_params(1)
         assert pump(6, lambda: "RTL_ALT" in str(r.page._checks_for(1)[1]))
         assert pump(6, lambda: r.page._conf[1].sticks_ts is None)
-        r.page._on_confirm_sticks(); r.page._on_confirm_loiter()       # a changed parameter clears these two
+        r.pilot_tests()                                                # a changed parameter clears these two
         fly_with(r, "RTL_ALT")
         for f in os.listdir(sl.DEFAULT_BACKUP_DIR):
             os.remove(os.path.join(sl.DEFAULT_BACKUP_DIR, f))
@@ -365,6 +368,168 @@ def test_popup_never_takes_control_from_the_pilot():
         r.page._on_arm_clicked(); r.page._on_takeoff_clicked()
         pump(2)
         assert r.d.flight_cmds(after=t) == [] and popups() == [], (r.d.flight_cmds(after=t), popups())
+    finally:
+        r.close()
+
+
+# ---------------------------------------------------------------- tests that the GCS sees by itself
+def test_auto_sticks_and_loiter():
+    r = Rig(ready=False)
+    t = r.hub.pilot_tests[1]
+    try:
+        good = list(r.d.rc)
+        assert not hasattr(r.page, "btn_conf_sticks") and not hasattr(r.page, "btn_conf_loiter")
+        r.d.rc = [1300, 1300, 1300, 1400] + good[4:]; pump(1.2)
+        r.d.rc = [1700, 1700, 1700, 1690] + good[4:]; pump(1.2)
+        assert t.sticks_ts is None and "ch4" in r.page.lbl_sticks_ts.text(), (t.moves(), r.page.lbl_sticks_ts.text())
+        r.d.rc = [1700, 1700, 1700, 1700] + good[4:]
+        assert pump(3, lambda: t.sticks_ts), t.moves()
+        assert pump(2, lambda: "stick" not in str(r.page._checks_for(1)[1]))
+        # LOITER without a switch movement (another program) is no test
+        r.d.mode = 2; pump(1.5); r.d.mode = 5; pump(4)
+        assert t.loiter_ts is None
+        # The switch moves, but this GCS sent the mode
+        r.d.mode = 2; pump(1.5)
+        r.hub.ctrl[1].command("LOITER")
+        r.d.rc = good[:4] + [1100] + good[5:]; r.d.mode = 5; pump(2)
+        assert t.loiter_ts is None, "a mode sent by this GCS was accepted"
+        r.hub.ctrl[1].reset(); r.hub.ctrl[1].commanded_at = None
+        # The switch leaves LOITER: no test. It comes back to LOITER: passed
+        pump(4)
+        r.d.rc = good[:4] + [1500] + good[5:]; pump(1); r.d.mode = 2; pump(3)
+        assert t.loiter_ts is None, "leaving LOITER was accepted"
+        r.d.rc = good; r.d.mode = 5
+        assert pump(3, lambda: t.loiter_ts)
+        r.d.reboot(silent_streams=False)
+        assert pump(6, lambda: t.sticks_ts is None and t.loiter_ts is None), "tests survived a reboot"
+    finally:
+        r.close()
+
+
+def test_auto_ignores_armed_flight_and_lost_transmitter():
+    p = sfl.PilotTests()
+    lo, hi = [1100] * 4 + [1100], [1900] * 4 + [1100]
+    for ch in (lo, hi):
+        p.rc(ch, 1.0, False, True)                     # armed
+    assert p.sticks_ts is None and p.moves() == [0] * 4
+    p.rc([1500] * 5, 2.0, True, True)
+    p.rc(lo, 2.1, True, False)                         # receiver reports failsafe
+    p.rc([1500] * 5, 2.2, True, True)
+    assert p.sticks_ts is None and p.moves() == [0] * 4
+    p.rc(lo, 3.0, True, True); p.rc(hi, 3.1, True, True)
+    assert p.sticks_ts
+    p.mode("STABILIZE", 4.0, True); p.mode("LOITER", 5.0, True)      # mode report first, RC data 1 s later
+    p.rc(hi[:4] + [1900], 6.0, True, True)
+    assert p.loiter_ts
+
+
+def test_auto_jetson_bridge_opens_the_real_lock():
+    """The whole real-drone lock over udpout to a 192.168.144.x address, as the Jetson bridge uses it."""
+    import socket
+    import threading
+    from fake_copter import FakeCopter, _serial_map
+    if [n for _i, n in socket.if_nameindex() if n != "lo"]:
+        print("SKIPPED test_auto_jetson_bridge: it needs its own network, run it with 'unshare -rn'", flush=True)
+        return
+    subprocess.run(["ip", "addr", "add", "192.168.144.50/32", "dev", "lo"], check=True)
+    r = Rig(ready=False)
+    run = True
+    try:
+        r.d.stop()
+        rf._port[0] += 1
+        drone_side, gcs_side = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        drone_side.bind(("127.0.0.1", rf._port[0]))
+        gcs_side.bind(("192.168.144.50", 14555))
+        peer = {}
+
+        def bridge(src, dst, me, other):
+            src.settimeout(0.2)
+            while run:
+                try:
+                    data, peer[me] = src.recvfrom(4096)
+                    if other in peer:
+                        dst.sendto(data, peer[other])
+                except OSError:
+                    pass
+        for a in ((drone_side, gcs_side, "d", "g"), (gcs_side, drone_side, "g", "d")):
+            threading.Thread(target=bridge, args=a, daemon=True).start()
+        r.d = r.drones[1] = FakeCopter(rf._port[0], 1, simulator=False)
+        port = "udpout:192.168.144.50:14555"
+        _serial_map[port] = port                                  # the guard refuses every address not named here
+        r.hub.connect_drone(1, port)
+        assert pump(15, lambda: r.hub.drones[1].is_link_ok()), "no data over the bridge"
+        r.backup()
+        r.pilot_tests()
+        r.page.sp_alt.setValue(5.0)
+        assert pump(10, lambda: r.page._checks_for(1)[0] == [] and len(r.page._checks_for(1)[1]) == 1), r.page._checks_for(1)
+        assert "HM30" in r.page._checks_for(1)[1][0] and r.hub.conn_info[1]["medium"] == "network"
+        r.hub.set_port_usb_meta(1, hm30_confirmed=True)           # the tick on the CONNECT page
+        assert pump(5, lambda: r.page._checks_for(1) == ([], [])), r.page._checks_for(1)
+        t = time.monotonic()
+        BOXES.clear()
+        r.page._on_takeoff_clicked()
+        assert pump(10, lambda: took_off(r, t)) and BOXES == [], (BOXES, r.status[-3:])
+        land(r)
+    finally:
+        run = False
+        r.close()
+
+
+# ---------------------------------------------------------------- the drone was carried away from its launch point
+def test_moved_reupload_is_offered_first():
+    r = ready()
+    p, shown = r.page, []
+
+    def click(name):
+        def go():
+            box = QApplication.activeModalWidget()
+            bs = sorted(box.buttons(), key=lambda b: b.mapToGlobal(b.rect().topLeft()).x())
+            shown.append((box.text(), [b.text() for b in bs], box.defaultButton().text()))
+            next(b for b in bs if b.text() == name).click()
+        QTimer.singleShot(400, go)
+    fake, SingleFlightPage._ask_fly_anyway = SingleFlightPage._ask_fly_anyway, SingleFlightPage._rf_real_ask
+    try:
+        upload_mission(r)
+        old = p._sm_sent[1]["home"]
+        r.d.lat += 20 / 111320.0
+        pump(1.5)
+        t = time.monotonic()
+        click("CANCEL"); p._on_sm_start(); pump(1)
+        assert r.d.flight_cmds(after=t) == [] and p._sm_sent[1]["home"] == old
+        text, names, default = shown[0]
+        assert names == ["RE-UPLOAD FROM HERE", "FLY ANYWAY", "CANCEL"] and default == names[0], (names, default)
+        assert f"LANDS at {old[0]:.6f}, {old[1]:.6f}: 20 m SOUTH of the drone" in text, text
+        # RE-UPLOAD: fence read again, new mission on the drone, nothing starts by itself
+        fences = []
+        real = r.hub.fetch_drone_fence
+        r.hub.fetch_drone_fence = lambda did: fences.append(did) or real(did)
+        click("RE-UPLOAD FROM HERE"); p._on_sm_start()
+        assert pump(12, lambda: any("RE-UPLOADED" in s for s in r.status)), r.status[-4:]
+        assert fences == [1] and abs(p._sm_sent[1]["home"][0] - r.d.lat) < 1e-6
+        assert abs(r.d.mission[-1].x / 1e7 - r.d.lat) < 1e-6 or any(abs(m.x / 1e7 - r.d.lat) < 1e-6 for m in r.d.mission)
+        assert "checked again" in r.status[-1] and r.d.flight_cmds(after=t) == [], r.status[-1]
+        BOXES.clear(); p._on_sm_start()                 # now without any question
+        assert pump(12, lambda: took_off(r, t)) and BOXES == [], (BOXES, r.status[-3:])
+        land(r)
+    finally:
+        SingleFlightPage._ask_fly_anyway = fake
+        r.close()
+
+
+def test_moved_reupload_checks_fence_and_waypoints():
+    r = ready()
+    try:
+        upload_mission(r)
+        p = r.page
+        r.d.lat -= 160 / 111320.0                       # now the waypoints are outside FENCE_RADIUS 150
+        pump(1.5)
+        p._reupload_from_here(1)
+        assert pump(12, lambda: any("RE-UPLOADED" in s for s in r.status)), r.status[-4:]
+        assert "outside FENCE_RADIUS" in r.status[-1], r.status[-1]
+        r.d.params["FENCE_ENABLE"] = 0.0; r.hub.refresh_params(1); pump(1.5)
+        n = len(r.status); m = list(r.d.mission)
+        p._reupload_from_here(1); pump(3)
+        assert not any("RE-UPLOADED" in s for s in r.status[n:]) and r.d.mission == m, r.status[n:]
     finally:
         r.close()
 

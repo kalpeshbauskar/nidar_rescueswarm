@@ -100,6 +100,20 @@ class FakeCopter:
         self.target_alt = None
         self.pilot_took_at = time.monotonic()
 
+    def pilot_tests(self):
+        """What a pilot does while disarmed: all sticks, then the mode switch away from and back to Loiter."""
+        def go():
+            keep = list(self.rc)
+            for v in (1300, 1700):
+                self.rc = [v] * 4 + keep[4:]
+                time.sleep(0.5)
+            self.rc = keep[:4] + [1100] + keep[5:]
+            self.mode = 2
+            time.sleep(1.1)
+            self.rc = keep
+            self.mode = 5
+        threading.Thread(target=go, daemon=True).start()
+
     def reboot(self, silent_streams=True):
         self.boot = time.monotonic()
         self.rate = {} if silent_streams else self.rate

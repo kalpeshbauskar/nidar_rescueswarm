@@ -214,6 +214,7 @@ class SharedDroneHub:
 
         # Who controls each drone, and the one action running per drone
         self.ctrl = {1: sfl.ControlTracker(), 2: sfl.ControlTracker()}
+        self.pilot_tests = {1: sfl.PilotTests(), 2: sfl.PilotTests()}
         self.run_locks = {1: threading.RLock(), 2: threading.RLock()}
         self._runs = {1: None, 2: None}
         self._mode_token = {1: 0, 2: 0}
@@ -379,6 +380,7 @@ class SharedDroneHub:
     def _forget_live_data(self, did: int):
         """New connection or rebooted flight controller: nothing received before may look live."""
         d, cst = self.drones[did], self.check_states[did]
+        self.pilot_tests[did].reset()
         with d.lock:
             d.lat = d.lon = d.rel_alt_m = d.speed_h = d.climb_rate = d.heading_deg = None
             d.battery_v = d.battery_a = d.battery_pct = None
@@ -875,6 +877,7 @@ class SharedDroneHub:
                         conn.target_component = 1
                         mode_now = drone.mode
                     self.ctrl[did].heartbeat(mode_now, new_armed, now)
+                    self.pilot_tests[did].mode(mode_now, now, not new_armed, self.ctrl[did].commanded_at)
                     if disarmed_now:
                         self._on_drone_disarmed(did)
                     with cst.lock:
@@ -1050,6 +1053,11 @@ class SharedDroneHub:
                         sd = self.service_data[did]
                         sd["msg_ts"]["rc"] = now
                         sd["rc_channels"] = chans
+                        rx = 1 << 16                 # MAV_SYS_STATUS_SENSOR_RC_RECEIVER
+                        rx_ok = not (sd["sensors_enabled"] & rx) or bool(sd["sensors_health"] & rx)
+                    with cst.lock:
+                        sw_ch = int(cst.params.get("FLTMODE_CH") or 5)
+                    self.pilot_tests[did].rc(chans, now, drone.armed is False, rx_ok, sw_ch, self.ctrl[did].commanded_at)
 
                 elif mtype == "SERVO_OUTPUT_RAW":
                     servos = [int(getattr(msg, f"servo{i}_raw", 0)) for i in range(1, 17)]
@@ -1292,9 +1300,9 @@ class SharedDroneHub:
 
     def _request_streams(self, conn, did: int, sysid: int, M):
         # Per-drone 57600 HM30 link stream rates: keep position 5 Hz, landed_state 2 Hz,
-        # attitude 3 Hz, vfr_hud 2 Hz, wind/battery_status 0.5 Hz, others 1 Hz.
+        # attitude 3 Hz, RC 4 Hz (quick stick moves), vfr_hud 2 Hz, wind/battery_status 0.5 Hz, others 1 Hz.
         for msg_id, hz in ((30, 3), (33, 5), (24, 1), (124, 1), (1, 1), (42, 1), (74, 2), (242, 0.2),
-                           (65, 1), (36, 1), (241, 1), (193, 1), (245, 2), (147, 0.5), (168, 0.5), (162, 1)):
+                           (65, 4), (36, 1), (241, 1), (193, 1), (245, 2), (147, 0.5), (168, 0.5), (162, 1)):
             try:
                 with self.send_locks[did]:
                     conn.mav.command_long_send(

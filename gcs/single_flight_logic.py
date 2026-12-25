@@ -89,6 +89,7 @@ class ControlTracker:
 
     def __init__(self):
         self.lock = threading.RLock()
+        self.commanded_at = None                 # last time this GCS sent any mode
         self.mode, self.armed, self.last_hb, self.changed_at = "", None, None, None
         self.fs_at, self.fs_latched = None, False
         self.gap_before_change, self.fs_cleared_at = 0.0, None
@@ -109,6 +110,7 @@ class ControlTracker:
     def command(self, mode: str):
         """Call just BEFORE sending a mode command."""
         with self.lock:
+            self.commanded_at = time.monotonic()
             self._prev = (self.owner, self.expected, self.before, self.confirmed)
             self.owner, self.expected, self.before, self.confirmed = "GCS", mode, self.mode, False
 
@@ -182,6 +184,73 @@ class ControlTracker:
             if self.mode in ("RTL", "SMART_RTL", "LAND", "BRAKE"):
                 return f"PILOT HAS CONTROL (OR FAILSAFE: {self.mode})"
             return "PILOT HAS CONTROL"
+
+
+class PilotTests:
+    """Stick and Loiter switch tests, seen by themselves while the drone is DISARMED.
+
+    Sticks: channels 1-4 each moved at least 300. Loiter: the mode-switch channel moved, the drone then changed
+    to LOITER, and this GCS sent no mode. Fed from the hub's reader thread, so that no quick move is missed."""
+    MIN_MOVE, SWITCH_MOVE, REPORT_S, GCS_QUIET_S = 300, 100, 3.0, 10.0
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.sticks_ts = self.loiter_ts = None
+            self._mode, self._loiter_at, self._sw, self._sw_at = "", None, None, None
+            self._clear_moves()
+
+    def _clear_moves(self):
+        self._lo, self._hi = [None] * 4, [None] * 4
+
+    def moves(self) -> list:
+        with self.lock:
+            return [0 if lo is None else hi - lo for lo, hi in zip(self._lo, self._hi)]
+
+    def rc(self, channels: list, now: float, disarmed: bool, receiver_ok: bool, switch_ch: int = 5, gcs_mode_at: float = None):
+        with self.lock:
+            if not receiver_ok or len(channels) < 4 or not all(800 <= c <= 2200 for c in channels[:4]):
+                self._clear_moves()              # a lost transmitter also "moves" the channels
+                self._sw = self._sw_at = None
+                return
+            if not disarmed:
+                return
+            for i in range(4):
+                c = channels[i]
+                self._lo[i] = c if self._lo[i] is None else min(self._lo[i], c)
+                self._hi[i] = c if self._hi[i] is None else max(self._hi[i], c)
+            if self.sticks_ts is None and all(m >= self.MIN_MOVE for m in self.moves()):
+                self.sticks_ts = now_timestamp_str()
+            v = channels[switch_ch - 1] if 5 <= switch_ch <= len(channels) else 0
+            if 800 <= v <= 2200:
+                if self._sw is not None and abs(v - self._sw) >= self.SWITCH_MOVE:
+                    self._sw_at = now
+                    self._check_loiter(now, gcs_mode_at)
+                self._sw = v
+
+    def mode(self, mode: str, now: float, disarmed: bool, gcs_mode_at: float = None):
+        with self.lock:
+            if disarmed and mode == "LOITER" and self._mode not in ("", "LOITER"):
+                self._loiter_at = now
+                self._check_loiter(now, gcs_mode_at)
+            self._mode = mode
+
+    def _check_loiter(self, now: float, gcs_mode_at):
+        """The mode report normally follows the switch. RC data is sent less often, so it may also come just before."""
+        if self.loiter_ts or self._loiter_at is None or self._sw_at is None:
+            return
+        by_gcs = gcs_mode_at is not None and now - gcs_mode_at < self.GCS_QUIET_S
+        if -1.5 <= self._loiter_at - self._sw_at <= self.REPORT_S and not by_gcs:
+            self.loiter_ts = now_timestamp_str()
+
+
+def compass_word(lat1: float, lon1: float, lat2: float, lon2: float) -> str:
+    """Direction from point 1 to point 2 in words."""
+    b = math.degrees(math.atan2((lon2 - lon1) * math.cos(math.radians(lat1)), lat2 - lat1)) % 360.0
+    return ("NORTH", "NORTH-EAST", "EAST", "SOUTH-EAST", "SOUTH", "SOUTH-WEST", "WEST", "NORTH-WEST")[int((b + 22.5) // 45) % 8]
 
 
 def is_pilot_label(label: str) -> bool:
@@ -360,9 +429,9 @@ def evaluate_single_flight(
     if rc_failsafe_active:
         blocks.append("Radio failsafe is active")
     if not is_timestamp_today(conf_state.sticks_ts, today_str):
-        warns.append("Pilot stick test not confirmed today")
+        warns.append("Pilot stick test not seen today")
     if not is_timestamp_today(conf_state.loiter_ts, today_str):
-        warns.append("Loiter switch test not confirmed today")
+        warns.append("Loiter switch test not seen today")
 
     # GPS / prearm / battery
     if (gps_fix or "").upper() not in GOOD_GPS_FIXES:

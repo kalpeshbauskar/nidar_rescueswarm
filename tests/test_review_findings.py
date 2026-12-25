@@ -52,7 +52,7 @@ def _box(_parent, title, text, *a, **k):
 for _n in ("warning", "critical", "question", "information"):
     setattr(QMessageBox, _n, staticmethod(_box))
 SingleFlightPage._rf_real_ask = SingleFlightPage._ask_fly_anyway
-SingleFlightPage._ask_fly_anyway = lambda self, did, what, warns: _box(
+SingleFlightPage._ask_fly_anyway = lambda self, did, what, warns, moved=False: _box(
     self, f"{what} WARNINGS", "\n".join(f"- {w}" for w in warns)) == QMessageBox.Yes
 
 
@@ -116,10 +116,18 @@ class Rig:
         if self.real:
             self.backup()
             pump(0.6)
-            self.page._on_confirm_sticks()
-            self.page._on_confirm_loiter()
+            self.pilot_tests()
         ok = pump(8, lambda: self.page._is_lock_open_for(1)[0])
         assert ok, f"lock never opened: {self.page._is_lock_open_for(1)[1]}"
+
+    def pilot_tests(self):
+        t = self.hub.pilot_tests[1]
+        for _ in range(3):
+            self.d.pilot_tests()
+            if pump(6, lambda: t.sticks_ts and t.loiter_ts):
+                break
+        assert t.sticks_ts and t.loiter_ts, (t.moves(), t.sticks_ts, t.loiter_ts)
+        pump(0.4)
 
     def missing(self):
         return "\n".join(self.page._is_lock_open_for(1)[1])
@@ -441,7 +449,7 @@ def _param_lock(name, bad, word):
     try:
         r.backup()
         pump(0.6)
-        r.page._on_confirm_sticks(); r.page._on_confirm_loiter()
+        r.pilot_tests()
         pump(2.5)
         assert word in r.missing(), f"{name}={bad} accepted: {r.missing()!r}"
     finally:

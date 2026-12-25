@@ -161,7 +161,7 @@ def run_group(name):
         return QMessageBox.Yes
     for n in ("warning", "critical", "question", "information"):
         setattr(QMessageBox, n, staticmethod(box))
-    SingleFlightPage._ask_fly_anyway = lambda self, did, what, warns: boxes.append((what, "\n".join(warns))) or True
+    SingleFlightPage._ask_fly_anyway = lambda self, did, what, warns, moved=False: boxes.append((what, "\n".join(warns))) or True
     sfl.play_alarm_sound_async = lambda *a, **k: (True, "")
 
     real = name == "real"
@@ -252,8 +252,16 @@ def run_group(name):
             ss = hub.service_snapshot(1)
             ok, path, _ = sl.save_param_backup(1, ss["params"], expected_count=ss["param_total_count"])
             assert ok, path
-            page._on_confirm_sticks()
-            page._on_confirm_loiter()
+            for v in (1300, 1700, 1500):                       # the pilot moves all sticks, then the mode switch
+                pilot.ch[:4] = [v] * 4
+                pump(1.2)
+            pilot.ch[2] = 1000
+            pilot.ch[4] = pilot.ALT_HOLD
+            assert pump(6, lambda: tel()["mode"] == "ALT_HOLD"), tel()["mode"]
+            pump(1.2)
+            pilot.ch[4] = pilot.LOITER
+            assert pump(6, lambda: hub.pilot_tests[1].loiter_ts and hub.pilot_tests[1].sticks_ts), hub.pilot_tests[1].moves()
+            say("PASS stick and Loiter switch tests seen by themselves (RC data from ArduCopter)")
             assert pump(90, lambda: page._checks_for(1) == ([], [])), page._checks_for(1)
             say(f"PASS full real-drone lock opens: backup of {len(ss['params'])} parameters, 60 s link")
             takeoff()
