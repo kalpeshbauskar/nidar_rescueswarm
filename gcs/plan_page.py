@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 from gcs import theme
+from gcs.mission_record import warning_text
 from gcs import logic
 import nidar_core as nc
 
@@ -1074,6 +1075,10 @@ class PlanPage(QWidget):
                 theme.style(self.lbl_upload[2], tone="blocked")
                 return
             rally_pt = self.d2_rally
+        if self.hub is not None and self.hub.record.active() and QMessageBox.warning(
+                self, f"MANUAL INTERVENTION — DRONE {did}", warning_text(did, "REPLANNING") + "\n\nUpload anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         self._uploading[did] = True
         self._update_upload_buttons()
         self.prog_upload[did].setValue(0)

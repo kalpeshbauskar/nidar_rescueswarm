@@ -18,11 +18,18 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from gcs import mission_record as mr
 from gcs import theme
 import control_centre as cc
 
 
-def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, first_takeoff_wall):
+def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, first_takeoff_wall, extra: dict = None):
+    """extra: areas {drone: ha}, search_pct {drone: %} and events (rows of MissionRecord)."""
+    extra = extra or {}
+    areas, pcts, events = extra.get("areas") or {}, extra.get("search_pct") or {}, extra.get("events") or []
+    known = [(areas[d], pcts[d]) for d in (1, 2) if areas.get(d) and pcts.get(d) is not None]
+    planned = sum(a for a in areas.values() if a)
+    searched_pct = round(sum(a * p for a, p in known) / planned, 1) if known else None
     # G2: Wall clock ONLY for mission timer and reports (matches ts_utc / onboard time.time())
     now = time.time()
     d1_kits, d1_entries = cc.reconcile_kits(1, s1, surv_rows, kit_events)
@@ -43,6 +50,8 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
             "max_alt_m": round(snap["max_alt_m"], 1) if snap["max_alt_m"] is not None else None,
             "plan_ok": snap["plan_ok"],
             "bays_closed": snap["bays_closed"],
+            "area_ha": round(areas[did], 2) if areas.get(did) else None,
+            "searched_pct": round(pcts[did], 1) if pcts.get(did) is not None else None,
             "min_battery_pct": snap["min_battery_pct"],
             "kits_dropped": kits_by_drone[did],
             "survivors_listed": sum(1 for r in surv_rows if r["drone_id"] == did),
@@ -58,6 +67,13 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
         "drones": [ds1, ds2],
         "survivors": surv_rows,
         "kits_delivered": all_kits,
+        "planned_area_ha": round(planned, 2) if planned else None,
+        "searched_pct": searched_pct,
+        "manual_interventions": sum(1 for e in events if e["kind"] == mr.MANUAL),
+        "failsafe_events": sum(1 for e in events if e["kind"] == mr.FAILSAFE),
+        "abort_events": sum(1 for e in events if e["kind"] == mr.ABORT),
+        "link_losses": sum(1 for e in events if e["kind"] == mr.LINK_LOST),
+        "events": events,
     }
 
     lines = [
@@ -66,6 +82,10 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
         f"Total time (first take-off to last finish): {cc.fmt_hms(total_s)}",
         f"15 min bonus: {'YES' if report['within_15m_bonus'] else 'NO'} | "
         f"30 min limit: {'OK' if report['within_30m_limit'] else 'EXCEEDED'}",
+        f"Area searched: {cc.fmt_num(searched_pct, '.0f', '%')} of {cc.fmt_num(report['planned_area_ha'], '.2f', ' ha')} "
+        "(from the search waypoints reached)",
+        f"Manual interventions: {report['manual_interventions']} | Failsafes: {report['failsafe_events']} | "
+        f"Aborts / recalls: {report['abort_events']} | Link losses: {report['link_losses']}",
         "",
         "--- PER-DRONE SUMMARY ---",
     ]
@@ -75,6 +95,7 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
             f"{ds['drone']}: status={ds['status'] or '--'}, flight={ft_str}, "
             f"max_alt={cc.fmt_num(ds['max_alt_m'], '.1f', ' m')}, "
             f"min_batt={cc.fmt_num(ds['min_battery_pct'], 'd', '%')}, "
+            f"area={cc.fmt_num(ds['area_ha'], '.2f', ' ha')}, searched={cc.fmt_num(ds['searched_pct'], '.0f', '%')}, "
             f"survivors={ds['survivors_listed']}, kits={ds['kits_dropped']}"
         )
     lines += ["", f"--- SURVIVORS ({len(surv_rows)}) ---"]
@@ -85,7 +106,13 @@ def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, fir
     for k in all_kits:
         ktag = f"D{k['drone_id']} kit #{k['kit_num']}" if k.get("kit_num") is not None else f"D{k['drone_id']} kit"
         lines.append(f"  {ktag} -> {k['label']} ({k['time_text']})")
+    lines += ["", f"--- MANUAL INTERVENTIONS, FAILSAFES, ABORTS, LINK LOSSES ({len(events)}) ---"]
+    lines += [f"  {e['ts_utc']}  {_who(e['drone'])}  {e['kind']}: {e['what']}" for e in events]
     return report, "\n".join(lines) + "\n"
+
+
+def _who(did) -> str:
+    return f"D{did}" if did else "D1+D2"
 
 
 class ReportPage(QWidget):
@@ -98,6 +125,7 @@ class ReportPage(QWidget):
         self.saved_path = None
         self._auto_saved = False
         self._last_snapshot = None
+        self._shown_events = []
         self._build_ui()
 
     def _build_ui(self):
@@ -129,7 +157,7 @@ class ReportPage(QWidget):
         theme.style(d_hdr, tone="info")
         root.addWidget(d_hdr)
         self.drone_table = self._make_table(
-            ["DRONE", "STATUS", "FLIGHT TIME", "MAX ALT", "MIN BATT", "PLAN OK", "BAYS CLOSED", "SURVIVORS", "KITS"]
+            ["DRONE", "STATUS", "FLIGHT TIME", "MAX ALT", "MIN BATT", "PLAN OK", "BAYS CLOSED", "AREA", "SEARCHED", "SURVIVORS", "KITS"]
         )
         self.drone_table.setRowCount(2)
         self.drone_table.setFixedHeight(120)
@@ -156,6 +184,13 @@ class ReportPage(QWidget):
         mid.addLayout(kc, stretch=46)
         root.addLayout(mid, stretch=1)
 
+        eh = QLabel("MANUAL INTERVENTIONS, FAILSAFES, ABORTS AND LINK LOSSES")
+        theme.style(eh, tone="info")
+        root.addWidget(eh)
+        self.event_table = self._make_table(["TIME (UTC)", "DRONE", "TYPE", "WHAT"])
+        self.event_table.setMinimumHeight(120)
+        root.addWidget(self.event_table, stretch=1)
+
     @staticmethod
     def _make_table(headers: list) -> QTableWidget:
         tbl = QTableWidget(0, len(headers))
@@ -175,9 +210,9 @@ class ReportPage(QWidget):
         theme.style(self.lbl_saved, tone="muted")
 
     def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
-                   first_takeoff_wall, mission_started_wall=None, mission_stopped_wall=None):
-        self._last_snapshot = (s1, s2, surv_rows, kit_events, first_takeoff_wall)
-        report, _text = build_report_data(s1, s2, surv_rows, kit_events, first_takeoff_wall)
+                   first_takeoff_wall, mission_started_wall=None, mission_stopped_wall=None, extra: dict = None):
+        self._last_snapshot = (s1, s2, surv_rows, kit_events, first_takeoff_wall, extra)
+        report, _text = build_report_data(*self._last_snapshot)
         if mission_started_wall is not None:
             end_w = mission_stopped_wall if mission_stopped_wall is not None else time.time()
             m_el = max(0.0, end_w - mission_started_wall)
@@ -214,6 +249,8 @@ class ReportPage(QWidget):
                 cc.fmt_num(ds["min_battery_pct"], "d", "%"),
                 "--" if ds["plan_ok"] is None else ("YES" if ds["plan_ok"] else "NO"),
                 "--" if ds["bays_closed"] is None else ("YES" if ds["bays_closed"] else "NO"),
+                cc.fmt_num(ds["area_ha"], ".2f", " ha"),
+                cc.fmt_num(ds["searched_pct"], ".0f", "%"),
                 str(ds["survivors_listed"]),
                 str(ds["kits_dropped"]),
             ]
@@ -256,6 +293,18 @@ class ReportPage(QWidget):
                     it.setForeground(QColor(theme.CHECK))
                 self.kit_table.setItem(row, c, it)
 
+        self.lbl_summary.setText(self.lbl_summary.text() + f"   |   SEARCHED: {cc.fmt_num(report['searched_pct'], '.0f', '%')}"
+                                 f"   |   MANUAL: {report['manual_interventions']}")
+        if self.event_table.rowCount() != len(report["events"]) or report["events"] != self._shown_events:
+            self._shown_events = report["events"]
+            self.event_table.setRowCount(len(report["events"]))
+            for row, e in enumerate(report["events"]):
+                for c, v in enumerate((e["ts_utc"][11:19], _who(e["drone"]), e["kind"], e["what"])):
+                    it = QTableWidgetItem(v)
+                    if c == 2:
+                        it.setForeground(QColor(theme.BLOCKED if e["kind"] == mr.MANUAL else theme.CHECK))
+                    self.event_table.setItem(row, c, it)
+
         # Auto-save once both drones finish (actually landed/disarmed) after flying
         d1_fin = s1.get("mission_status") in ("LANDED", "ABORTED, LANDED") or (
             s1.get("had_flight") and s1.get("armed") is False and s1.get("finished_at") is not None
@@ -276,8 +325,7 @@ class ReportPage(QWidget):
     def save_now(self):
         if self._last_snapshot is None:
             return None
-        s1, s2, surv_rows, kit_events, first_takeoff_mono = self._last_snapshot
-        report, text = build_report_data(s1, s2, surv_rows, kit_events, first_takeoff_mono)
+        report, text = build_report_data(*self._last_snapshot)
         path = self.logger.save_final_report(report, text)
         self.saved_path = path
         self.lbl_saved.setText(f"Saved: {path}")

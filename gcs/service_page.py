@@ -34,6 +34,7 @@ from PyQt5.QtWidgets import (
 )
 
 from gcs import theme
+from gcs.mission_record import warning_text
 from gcs import error_help
 from gcs import service_logic as sl
 from gcs import single_flight_logic as sfl
@@ -553,6 +554,7 @@ class ServicePage(QWidget):
         return dlg.exec_() == QDialog.Accepted
 
     def _ensure_write_allowed(self, did: int = None) -> bool:
+        first_check = did is None         # pages check again, with the drone, after their own question
         did = did or self.selected_did
         s1, s2 = self.hub.service_snapshot(1), self.hub.service_snapshot(2)
         lk = sl.compute_service_lock_state(s1, s2, self._mission_locked, did)
@@ -562,6 +564,11 @@ class ServicePage(QWidget):
         if lk["page_locked"]:
             QMessageBox.warning(self, "Locked", f"SERVICE page is LOCKED ({lk['lock_reason']}).")
             return False
+        if first_check and self.hub.record.active():
+            if QMessageBox.warning(self, f"MANUAL INTERVENTION — {self._drone_name(did)}",
+                                   warning_text(did, "a SERVICE command") + "\n\nContinue?",
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
         # Item 2: BACKUP FIRST requires ALL parameters (received == param_total_count, fresh)
         if not self._session_backup_done[did]:
             snap = s1 if did == 1 else s2

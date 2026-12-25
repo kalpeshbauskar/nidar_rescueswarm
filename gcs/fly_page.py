@@ -201,7 +201,13 @@ class FlyPage(QWidget):
         self._show_idle_launch_text()
         self.lbl_launch_step.setWordWrap(True)
         theme.style(self.lbl_launch_step, "badge", "muted")
-        root.addWidget(self.lbl_launch_step)
+        step_row = QHBoxLayout()
+        step_row.addWidget(self.lbl_launch_step, 1)
+        self.lbl_manual = QLabel("MANUAL INTERVENTIONS: 0")
+        self.lbl_manual.setToolTip("Rule 8.16: -50 points each. Only LAND, RETURN HOME and ABORT are free.")
+        theme.style(self.lbl_manual, "badge", "ready")
+        step_row.addWidget(self.lbl_manual)
+        root.addLayout(step_row)
 
         # D4: Red proximity warning banner (shown only when < 15 m horiz AND < 4 m vert)
         self.lbl_proximity = QLabel("")
@@ -436,6 +442,12 @@ class FlyPage(QWidget):
         self._on_launch_status_ui(summary, "OK" if ok else "ERR")
         self.launch_finished.emit(ok, summary)
 
+    def search_pct(self, s1: dict, s2: dict) -> dict:
+        """{drone: percent of its own search route flown, or None without a plan}."""
+        return {did: (self.plans[did].progress_pct(snap["current_wp"], snap["mission_status"],
+                                                   max_seq=snap.get("max_wp_seq")) if self.plans.get(did) else None)
+                for did, snap in ((1, s1), (2, s2))}
+
     def refresh_ui(self, s1: dict, s2: dict, surv_rows: list, kit_events: list,
                    first_takeoff_wall, failsafe_by_drone: dict = None):
         armed_any = bool(s1.get("armed") or s2.get("armed"))
@@ -483,14 +495,10 @@ class FlyPage(QWidget):
             self.lbl_proximity.setVisible(False)
 
         # G5: Real flown search percentage (uses max_wp_seq, never jumps to 100% on ABORT)
-        progs = []
-        for did, snap in ((1, s1), (2, s2)):
-            pl = self.plans.get(did)
-            if pl:
-                pr = pl.progress_pct(snap["current_wp"], snap["mission_status"],
-                                     max_seq=snap.get("max_wp_seq"))
-                if pr is not None:
-                    progs.append(pr)
+        progs = [p for p in self.search_pct(s1, s2).values() if p is not None]
+        n_man = self.hub.record.manual_count()
+        self.lbl_manual.setText(f"MANUAL INTERVENTIONS: {n_man}")
+        theme.style(self.lbl_manual, "badge", "blocked" if n_man else "ready")
         self.kpi_search.setText(f"SEARCH: {sum(progs)/len(progs):.0f}%" if progs else "SEARCH: --")
         self.kpi_surv.setText(f"SURVIVORS: {len(surv_rows)}")
         if d1_k is None and d2_k is None:

@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 )
 
 from gcs import theme
+from gcs.mission_record import warning_text
 from gcs import error_help
 from gcs import flight_logic as fl
 from gcs import logic
@@ -646,6 +647,8 @@ class SingleFlightPage(QWidget):
         )                                    # warnings are shown in the checklist and asked once, at START
         if blocks:
             return QMessageBox.warning(self, f"Mission Blocked — DRONE {did}", "\n".join(f"- {b}" for b in blocks))
+        if not self._ask_manual(did, "WAYPOINT CHANGE"):
+            return
         items = sfl.build_small_mission_items(home[0], home[1], wps, alt_m, spd_ms)
         self._sm_sent[did] = None
         epoch = ss["conn_epoch"]
@@ -684,6 +687,7 @@ class SingleFlightPage(QWidget):
 
     def _run_small_mission_seq(self, did: int, target_alt: float):
         run = self.hub.begin_run(did, "SMALL MISSION")
+        self.hub.record.start_single(did)
         try:
             sent = self._sm_sent[did]
             why = self._sm_block_reason(did)
@@ -715,6 +719,8 @@ class SingleFlightPage(QWidget):
                 return self._fail(did, run, f"AUTO failed ({why})")
             self.action_status.emit(did, "Small Mission: AUTO started!", "#34d399")
         finally:
+            if not self.hub.drones[did].armed:
+                self.hub.record.end_single(did)         # it never started
             self.hub.end_run(did, run)
 
     def _on_test_sound(self):
@@ -822,16 +828,23 @@ class SingleFlightPage(QWidget):
     def _control_state_for(self, did: int) -> str:
         return self.hub.ctrl[did].label()
 
-    def _confirm_if_pilot(self, did: int, action_label: str) -> bool:
+    def _confirm_if_pilot(self, did: int, action_label: str, extra: str = "") -> bool:
         # Only ask when the drone reports it NOW. On a lost link the command must not wait for a question.
         if self.hub.drones[did].is_link_ok() and sfl.is_pilot_label(self._control_state_for(did)):
             ans = QMessageBox.warning(
                 self, f"PILOT HAS CONTROL — DRONE {did}",
-                f"PILOT HAS CONTROL on DRONE {did}.\nSending {action_label} will take control away from the pilot.\n\nProceed?",
+                f"PILOT HAS CONTROL on DRONE {did}.\nSending {action_label} will take control away from the pilot.\n\n{extra}Proceed?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
             return ans == QMessageBox.Yes
         return True
+
+    def _ask_manual(self, did: int, action: str) -> bool:
+        """During a mission: warn before the GCS sends something that costs points. Never used for LAND, RTL or ABORT."""
+        if not self.hub.record.active():
+            return True
+        return QMessageBox.warning(self, f"MANUAL INTERVENTION — DRONE {did}", warning_text(did, action) + "\n\nSend it anyway?",
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def _may_start(self, did: int, what: str) -> bool:
         """Blockers, control and running actions first, then ONE question that lists all warnings."""
@@ -1044,7 +1057,12 @@ class SingleFlightPage(QWidget):
 
     def _on_hold_clicked(self, did: int = None):
         did = did or self.selected_did        # the bar on top of every page names the drone
-        if not self._confirm_if_pilot(did, "HOLD (GUIDED)"):
+        on_ground = self.hub.air_state(did) == "GROUND"          # then nothing is sent
+        if self.hub.drones[did].is_link_ok() and sfl.is_pilot_label(self._control_state_for(did)):
+            counts = self.hub.record.active() and not on_ground
+            if not self._confirm_if_pilot(did, "HOLD (GUIDED)", warning_text(did, "HOLD") + "\n\n" if counts else ""):
+                return
+        elif not on_ground and not self._ask_manual(did, "HOLD"):
             return
         self.hub.stop_mode_command(did, "HOLD pressed")
         run = self.hub.begin_run(did, "HOLD")
@@ -1056,6 +1074,7 @@ class SingleFlightPage(QWidget):
                 if self.hub.air_state(did) == "GROUND":
                     return self.action_status.emit(did, "HOLD not sent: drone is on the ground (earlier action stopped)", "#fbbf24")
                 self.action_status.emit(did, "HOLD: setting GUIDED...", "#a78bfa")
+                self.hub.record.manual(did, "PATH CORRECTION", "HOLD pressed")
                 ok, why = self._set_mode(did, 4, "GUIDED", run)
                 if not ok:
                     return self.action_status.emit(did, f"HOLD NOT CONFIRMED ({why}). {bad}", "#f87171")

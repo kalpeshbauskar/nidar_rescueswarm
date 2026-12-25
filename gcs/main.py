@@ -81,6 +81,8 @@ class GcsMainWindow(QMainWindow):
         self.setup_started_monotonic = None
         self._mission_locked = False
         self._needs_kit_reload = False
+        self.planned_area = {}             # hectares per drone, from PLAN
+        self._saved_events = 0
 
         ports = {1: args.drone1, 2: args.drone2}
         self.logger = cc.SessionLogger(
@@ -296,7 +298,8 @@ class GcsMainWindow(QMainWindow):
         self.setup_started_monotonic = time.monotonic()
         self._post_event("SETUP", f"5-minute setup timer started ({os.path.basename(path)})")
 
-    def _on_plans_updated(self, plans: dict, _infos: dict, settings):
+    def _on_plans_updated(self, plans: dict, infos: dict, settings):
+        self.planned_area = {d: i.get("area_ha") for d, i in (infos or {}).items()}
         self.check_page.set_plan_targets(settings.alt1, settings.alt2, settings.speed)
         self.fly_page.set_plans(plans)
         self.hub.set_expected_plans(plans)
@@ -312,11 +315,13 @@ class GcsMainWindow(QMainWindow):
             "mission_started_wall": self.mission_started_wall,
             "first_takeoff_wall": self.first_takeoff_wall,
             "mission_stopped_wall": self.mission_stopped_wall,
+            "events": self.hub.record.rows(),
         })
 
     def _on_mission_started(self):
         # G6: Clear all lists/timers/report state from any previous flight
         self.hub.reset_for_new_flight()
+        self.hub.record.start_fleet()
         self.first_takeoff_wall = None
         self.first_takeoff_monotonic = None
         self.mission_started_wall = time.time()
@@ -458,6 +463,14 @@ class GcsMainWindow(QMainWindow):
                     if self._active_failsafe is None or self._active_failsafe["key"] != ev_fs["key"]:
                         self._active_failsafe = ev_fs
                         sfl.play_alarm_sound_async()
+            own_fs = ev_fs if prox is None else fl.classify_failsafe_banner(      # PROX must not hide the drone's own failsafe
+                did=x, real_mode=sx.get("mode") or "--", armed=bool(sx.get("armed")),
+                statustexts_mono=ssx.get("statustexts_mono") or [], proximity_alert=None)
+            for ev in (ev_fs, own_fs):
+                if ev is not None:
+                    self.hub.record.failsafe(ev)
+        if prox is None:
+            self.hub.record.failsafe({"key": "PROX"}, on=False)
         if self._active_failsafe is not None:
             af = self._active_failsafe
             who = "D1 & D2" if af["drone_id"] == 0 else f"DRONE {af['drone_id']}"
@@ -473,7 +486,13 @@ class GcsMainWindow(QMainWindow):
             s1, s2, surv_rows, kit_events, self.first_takeoff_wall,
             mission_started_wall=self.mission_started_wall,
             mission_stopped_wall=self.mission_stopped_wall,
+            extra={"areas": self.planned_area, "search_pct": self.fly_page.search_pct(s1, s2),
+                   "events": self.hub.record.rows()},
         )
+        n_ev = len(self.hub.record.rows())
+        if n_ev != self._saved_events and self.mission_started_wall is not None and self.mission_stopped_wall is None:
+            self._saved_events = n_ev
+            self._save_timer()                  # a restarted GCS must not show 0 again
 
         # Req 10: Restore saved mission timer ONLY if a drone is still armed & same flight
         any_armed = bool(s1.get("armed")) or bool(s2.get("armed"))
@@ -483,6 +502,7 @@ class GcsMainWindow(QMainWindow):
             if saved:
                 self.mission_started_wall = saved.get("mission_started_wall")
                 self.first_takeoff_wall = saved.get("first_takeoff_wall")
+                self.hub.record.start_fleet(saved.get("events") or [])
                 self.lbl_setup_timer.setVisible(False)
 
         # Update Header Mission Timer (E1-E5, Change 8)
@@ -546,6 +566,8 @@ class GcsMainWindow(QMainWindow):
                 self.check_page.set_needs_kit_reload(True)
                 self.fly_page.set_needs_kit_reload(True)
                 self._post_event("LOCK", "Both drones landed — PLAN unlocked; START locked until KITS RELOADED")
+        if self.hub.record.fleet and not (self._mission_locked or any_armed or self.launcher.running):
+            self.hub.record.end_fleet()
 
     def _sign(self, lbl: QLabel, text: str, tone: str):
         theme.style(lbl, "badge", tone)

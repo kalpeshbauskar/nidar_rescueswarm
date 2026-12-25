@@ -20,6 +20,7 @@ if REPO_ROOT not in sys.path:
 
 import control_centre as cc
 from gcs import error_help
+from gcs.mission_record import MissionRecord
 from gcs import logic
 from gcs import rtk
 from gcs import single_flight_logic as sfl
@@ -214,6 +215,7 @@ class SharedDroneHub:
 
         # Who controls each drone, and the one action running per drone
         self.ctrl = {1: sfl.ControlTracker(), 2: sfl.ControlTracker()}
+        self.record = MissionRecord(logger, event_cb)      # manual interventions and safety events
         self.pilot_tests = {1: sfl.PilotTests(), 2: sfl.PilotTests()}
         self.run_locks = {1: threading.RLock(), 2: threading.RLock()}
         self._runs = {1: None, 2: None}
@@ -618,6 +620,7 @@ class SharedDroneHub:
 
                 if was_link_ok and not drone.is_link_ok(now):
                     was_link_ok = False
+                    self.record.link(did, False, now)
                     self.event_cb(f"D{did}_ALERT", "NO LINK (heartbeat timeout > 2 s). Check drone power, HM30 units and antennas")
                     self.logger.log_message(f"D{did}_LINK", "NO LINK (> 2 s without heartbeat)", drone_id=did)
                 # Auto-reconnect on serial/TCP if nothing at all arrives for > 8 s
@@ -877,6 +880,7 @@ class SharedDroneHub:
                         conn.target_component = 1
                         mode_now = drone.mode
                     self.ctrl[did].heartbeat(mode_now, new_armed, now)
+                    self.record.heartbeat(did, mode_now, new_armed, self.ctrl[did].label(), now)
                     self.pilot_tests[did].mode(mode_now, now, not new_armed, self.ctrl[did].commanded_at)
                     if disarmed_now:
                         self._on_drone_disarmed(did)
@@ -886,6 +890,7 @@ class SharedDroneHub:
                         cst.wrong_sysid = None
                     if not was_ok:
                         was_link_ok = True
+                        self.record.link(did, True, now)
                         self.event_cb(f"D{did}", f"LINK OK (sysid {src_sys})")
                         self.logger.log_message(f"D{did}_LINK", f"LINK OK (sysid {src_sys})", drone_id=did)
                     with self._conn_lock:
@@ -1398,6 +1403,7 @@ class SharedDroneHub:
         conn = self.conns.get(did)
         if conn is None or not self.drones[did].is_link_ok():
             return False, None, "NO LINK"
+        self.record.manual(did, "SETTING CHANGE", f"{name}={value}")
         with self._service_lock[did]:
             ptype = self.service_data[did]["param_types"].get(name, 9)
             start_seq = self.service_data[did]["param_rx_seq"].get(name, 0)
@@ -1463,6 +1469,7 @@ class SharedDroneHub:
                 return False, None, "CANCELLED"
             if not self.send_command_long(did, cmd_id, p1, p2, p3, p4, p5, p6, p7, target_comp=target_comp):
                 return False, None, "SEND ERR"
+        self.record.command_sent(did, cmd_id, p1, p2)
         res = self.wait_ack(did, cmd_id, timeout)
         if res is None:
             self.logger.log_command(f"SVC_CMD_{cmd_id}", did, "NO_REPLY", "")
@@ -1777,6 +1784,7 @@ class SharedDroneHub:
         """A PERSON pressed LAND or RETURN HOME: send at once, even on a dead-looking link, and repeat."""
         tok = self._new_mode_token(did, target, source)
         threading.Thread(target=self._repeat_mode, args=(did, tok, target), daemon=True, name=f"{target}{did}").start()
+        self.record.abort(did, source)
 
     def _repeat_mode(self, did: int, tok: int, target: str, cmd_id: int = 176, until_refused: bool = False) -> str:
         """Repeat until the drone REPORTS the mode, somebody else changes the mode, or a newer command."""
@@ -2288,6 +2296,7 @@ class SharedDroneHub:
             rlat, rlon, ralt = rally_point
             rally_items = [(M.MAV_FRAME_GLOBAL_RELATIVE_ALT, 5100, [0, 0, 0, 0], rlat, rlon, float(ralt))]
 
+        self.record.manual(did, "REPLANNING", f"{len(route) - 1} items uploaded")
         try:
             self._upload_kind(conn, did, fence, 1, progress_cb, 5, 18, M, timeout)
             self._verify_kind(conn, did, fence, 1, progress_cb, 23, 18, timeout)
@@ -2429,6 +2438,7 @@ class SharedDroneHub:
                 return False, f"FAILED: Drone {did} is armed. Disarm first."
         from pymavlink import mavutil
         M = mavutil.mavlink
+        self.record.manual(did, "WAYPOINT CHANGE", f"{len(items) - 1} items uploaded")
         try:
             self._upload_kind(conn, did, items, 0, progress_cb, 0, 50, M, 20.0)
             self._verify_kind(conn, did, items, 0, progress_cb, 50, 50, 20.0)
@@ -2500,6 +2510,7 @@ class SharedDroneHub:
             self._abort_token[did] = tok
             threading.Thread(target=self._abort_drone_worker, args=(did, tok), daemon=True,
                              name=f"AbortD{did}").start()
+        self.record.abort(0, "ABORT ALL / RETURN HOME pressed")
 
     def _d2_low_near_pad(self) -> bool:
         """Decision 2: True if D2 is armed, <= 15 m alt, and within 10 m of its pad."""
