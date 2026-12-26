@@ -3,8 +3,14 @@
 Always reconciles kits from repeated status (k=), DELIVERED survivors, and live KIT events
 via control_centre.reconcile_kits(). Missed drop times display 'time not received'.
 """
+import json
+import os
+import subprocess
+import sys
+import threading
 import time
 
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
     QFrame,
@@ -23,6 +29,9 @@ from gcs import mission_record as mr
 from gcs import motor_test as mt
 from gcs import theme
 import control_centre as cc
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AUTO_WAIT_S = 5.0       # after the last landing, so that the last log lines are in the files
 
 
 def build_report_data(s1: dict, s2: dict, surv_rows: list, kit_events: list, first_takeoff_wall, extra: dict = None):
@@ -125,7 +134,8 @@ def _who(did) -> str:
 
 
 class ReportPage(QWidget):
-    """Read-only live + final report page with automatic save when both drones finish."""
+    """Live + final report page. It saves by itself after every landing, when no drone is armed."""
+    pdf_done = pyqtSignal(bool, str)
 
     def __init__(self, logger: cc.SessionLogger, event_cb=None, parent=None):
         super().__init__(parent)
@@ -134,6 +144,9 @@ class ReportPage(QWidget):
         self.saved_path = None
         self._auto_saved = False
         self._last_snapshot = None
+        self._seen_flights, self._landed_at = None, None     # flights already reported; when a new one ended
+        self._pdf_busy, self._pdf_again = False, None
+        self.pdf_done.connect(self._on_pdf_done)
         self._shown_events = []
         self._shown_motors = []
         self._shown_flights = []
@@ -357,6 +370,8 @@ class ReportPage(QWidget):
                         it.setForeground(QColor(theme.CHECK))
                     self.motor_table.setItem(row, c, it)
 
+        self._auto_report((extra or {}).get("flights") or [])
+
         # Auto-save once both drones finish (actually landed/disarmed) after flying
         d1_fin = s1.get("mission_status") in ("LANDED", "ABORTED, LANDED") or (
             s1.get("had_flight") and s1.get("armed") is False and s1.get("finished_at") is not None
@@ -374,14 +389,80 @@ class ReportPage(QWidget):
             self._auto_saved = True
             self.save_now()
 
-    def save_now(self):
+    def _auto_report(self, flights: list):
+        """One drone is enough: report after a landing, but never while a drone is armed."""
+        ended = {f["file"] for f in flights if f["ended"]}
+        if self._seen_flights is None:
+            self._seen_flights = ended              # flights from before this GCS was started
+        new = {f["file"] for f in flights if f["ended"] and f["took_off"]} - self._seen_flights
+        self._seen_flights |= ended
+        now = time.monotonic()
+        if new:
+            self._landed_at = now
+        if any(not f["ended"] for f in flights):
+            return
+        if self._landed_at is not None and now - self._landed_at >= AUTO_WAIT_S:
+            self._landed_at = None
+            self.save_now(auto=True)
+
+    def save_now(self, _checked=False, auto=False):
         if self._last_snapshot is None:
             return None
         report, text = build_report_data(*self._last_snapshot)
-        path = self.logger.save_final_report(report, text)
+        try:
+            path = self.logger.save_final_report(report, text)
+        except OSError as e:
+            self._show_saved(f"REPORT NOT SAVED: {e}", "blocked")
+            return None
         self.saved_path = path
-        self.lbl_saved.setText(f"Saved: {path}")
-        theme.style(self.lbl_saved, tone="ready")
+        self._show_saved("Making the PDF...", "info", str(path))
         if self.event_cb:
             self.event_cb("REPORT", f"Final report saved to {path}")
+        self._make_pdf(auto)
         return path
+
+    def _show_saved(self, text: str, tone: str, tip: str = ""):
+        self.lbl_saved.setText(text)
+        self.lbl_saved.setToolTip(tip or text)
+        theme.style(self.lbl_saved, tone=tone)
+
+    def _make_pdf(self, auto: bool):
+        """In its own low-priority process: it can never slow down the radio, the video or the pages."""
+        if self._pdf_busy:
+            self._pdf_again = auto if self._pdf_again is None else (self._pdf_again and auto)
+            return
+        self._pdf_busy = True
+        cmd = ["nice", "-n", "15", sys.executable, "-m", "gcs.flight_report", os.path.abspath(str(self.logger.dir))]
+        if auto:
+            cmd.append("--keep-sim")                # simulator runs do not fill the Downloads folder
+
+        def work():
+            try:
+                res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180)
+                out = json.loads((res.stdout.strip().splitlines() or ["{}"])[-1])
+                if out.get("error"):
+                    ok, msg = False, "NO PDF: this GCS session has no flight (no arming was recorded)"
+                elif not out.get("path"):
+                    ok, msg = False, "PDF FAILED: " + ((res.stderr.strip().splitlines() or ["no answer"])[-1])
+                elif out.get("copy_error"):
+                    ok, msg = False, f"PDF is only in {out['path']} (not copied to Downloads: {out['copy_error']})"
+                else:
+                    ok, msg = True, f"PDF of {out['day']} saved in {out['path']}"
+            except Exception as e:                  # shown to the operator, never raised in the GCS
+                ok, msg = False, f"PDF FAILED: {e}"
+            try:
+                self.pdf_done.emit(ok, msg)
+            except RuntimeError:
+                pass                                # the window was closed meanwhile
+        threading.Thread(target=work, daemon=True, name="FlightReportPDF").start()
+
+    def _on_pdf_done(self, ok: bool, msg: str):
+        self._pdf_busy = False
+        folder, name = os.path.split(msg.partition(" saved in ")[2])
+        short = f"PDF SAVED in {os.path.basename(folder)}: {name}" if ok else msg[:90]
+        self._show_saved(short, "ready" if ok else "check", msg)     # the whole path is in the tooltip
+        if self.event_cb:
+            self.event_cb("REPORT", msg)
+        if self._pdf_again is not None:
+            again, self._pdf_again = self._pdf_again, None
+            self._make_pdf(again)

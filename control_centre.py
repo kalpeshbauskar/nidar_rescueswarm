@@ -455,6 +455,7 @@ class SessionLogger:
                 return
             self._last_tel_write[drone_id] = now
             rec = {"ts_utc": utc_iso(), "drone_id": drone_id, **snapshot}
+            rec.pop("trail", None)      # the map trail, repeated in every line, was 86 % of the file
             self._tel_count += 1
             self._write_line("_f_tel", "telemetry.jsonl", rec, flush_now=(self._tel_count % 10 == 0))
 
@@ -488,6 +489,7 @@ class SessionLogger:
 
     def save_final_report(self, report_dict: dict, report_text: str):
         with self.lock:
+            self._f_tel.flush()         # the PDF is made from the log files
             with open(self.dir / "final_report.json", "w", encoding="utf-8") as fh:
                 json.dump(report_dict, fh, indent=2)
             with open(self.dir / "final_report.txt", "w", encoding="utf-8") as fh:

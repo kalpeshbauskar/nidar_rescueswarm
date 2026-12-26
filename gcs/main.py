@@ -480,6 +480,9 @@ class GcsMainWindow(QMainWindow):
             acc_t = f" {rs['base_acc_m']:.1f}m" if rs["base_acc_m"] is not None else ""
             self.lbl_rtk_hdr.setText(f"RTK: SURVEY{acc_t}")
             theme.style(self.lbl_rtk_hdr, "badge", "check")
+        elif rst == "NO DATA YET":
+            self.lbl_rtk_hdr.setText("RTK: NO DATA YET")
+            theme.style(self.lbl_rtk_hdr, "badge", "check")
         else:
             self.lbl_rtk_hdr.setText("RTK: NO BASE")
             theme.style(self.lbl_rtk_hdr, "badge", "muted")

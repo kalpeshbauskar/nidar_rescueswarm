@@ -5,6 +5,7 @@ NO BASE normal operation, 57600 baud SIYI HM30 ABORT latency proof, & screenshot
 Uses ONLY fake F9P byte streams and fake UDP drones — NEVER opens any real serial port.
 """
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -109,6 +110,12 @@ def test_rtcm_crc_and_fragmentation():
     # Verify UBX configuration builders produce valid UBX checksums
     pkts = rtk.build_f9p_rtcm_rates_ubx() + [rtk.build_f9p_survey_in_ubx(60, 2.0), rtk.build_f9p_fixed_ubx(LAT0, LON0, 584.0)]
     assert all(p[:2] == b"\xB5\x62" and len(p) >= 8 for p in pkts)
+    # CFG-TMODE3 is 40 bytes: fixedPosAcc @20, svinMinDur @24, svinAccLimit @28 (u-blox; same as PX4 ubx.h)
+    sv, fx = pkts[-2][6:-2], pkts[-1][6:-2]
+    assert len(sv) == len(fx) == 40, (len(sv), len(fx))
+    assert struct.unpack_from("<H", sv, 2)[0] == 1 and struct.unpack_from("<III", sv, 20) == (0, 60, 20000)
+    assert struct.unpack_from("<Hiii", fx, 2) == (0x0102, round(LAT0 * 1e7), round(LON0 * 1e7), 58400)
+    assert struct.unpack_from("<III", fx, 20) == (500, 0, 0)
     print("  PASS: CRC-24Q, bad-frame drop, <=180B reassembly, & UBX packets", flush=True)
 
 
@@ -197,22 +204,34 @@ def test_fake_f9p_unplug_reconnect_and_screenshots(app):
     # 2. Inject fake F9P stream (mocked serial object, never opens real port)
     rtcm_payload = rtk.make_rtcm3_frame(1005, b"\x11\x22\x33\x44") + rtk.make_rtcm3_frame(1074, b"\x55" * 240)
     bad_frame = bytearray(rtcm_payload[:10]); bad_frame[-1] ^= 0xFF
-    stream_state = {"unplugged": False, "written": bytearray()}
+    stream_state = {"unplugged": False, "written": bytearray(), "valid": False, "reply": b"", "opened": 0}
 
     class _FakeF9P:
+        def __init__(self):
+            stream_state["opened"] += 1
         def write(self, b):
             stream_state["written"].extend(b)
+            if b[2:4] == b"\x06\x71":                # like a real base: refuse a wrong length
+                stream_state["reply"] += rtk.ubx_packet(5, 1 if len(b) == 48 else 0, b"\x06\x71")
         def read(self, _n):
             if stream_state["unplugged"]:
                 raise OSError("Simulated USB unplug")
             time.sleep(0.1)
-            return bytes(bad_frame) + rtcm_payload
+            out, stream_state["reply"] = stream_state["reply"], b""
+            v = stream_state["valid"]
+            svin = struct.pack("<B3xII3i4bIIBB2x", 0, 0, 61 if v else 20, 0, 0, 0, 0, 0, 0, 0, 14000 if v else 53000, 20, v, not v)
+            return out + bytes(bad_frame) + rtk.ubx_packet(0x01, 0x3B, svin) + rtcm_payload
         def close(self):
             pass
 
     win.rtk_manager._stream_factory = lambda _p, _b: _FakeF9P()
-    win.rtk_manager.set_base_telemetry(sats=18, acc_m=0.8)
     win.rtk_manager.connect("/dev/fakeF9P", 115200, "SURVEY-IN", 60, 2.0)
+    pump(app, 1.0)
+    rs = win.rtk_manager.snapshot()          # data arrives, but the survey is not finished
+    assert rs["status"] == "SURVEYING" and rs["frames_ok"] > 0 and abs(rs["base_acc_m"] - 5.3) < 0.01, rs
+    assert not rs["refused"], "the base refused our survey command"
+    assert "survey" in win.connect_page.lbl_rtk_stats.text().lower()
+    stream_state["valid"] = True
     t0 = time.monotonic()
     while time.monotonic() - t0 < 3.0 and win.rtk_manager.snapshot()["status"] != "READY":
         pump(app, 0.05)
@@ -242,11 +261,31 @@ def test_fake_f9p_unplug_reconnect_and_screenshots(app):
     assert win.rtk_manager.snapshot()["status"] == "CORRECTIONS LOST"
     assert "CORRECTIONS LOST" in win.lbl_rtk_hdr.text()
 
-    stream_state["unplugged"] = False
+    stream_state["unplugged"] = stream_state["valid"] = False       # plugged in again: the survey starts again
+    pump(app, 2.0)
+    assert win.rtk_manager.snapshot()["status"] == "SURVEYING", win.rtk_manager.snapshot()
+    stream_state["valid"] = True
     t0 = time.monotonic()
     while time.monotonic() - t0 < 4.0 and win.rtk_manager.snapshot()["status"] != "READY":
         pump(app, 0.1)
     assert win.rtk_manager.snapshot()["status"] == "READY"
+
+    # 4. FIXED: empty or wrong coordinates are refused; READY only when corrections really arrive
+    cp, n = win.connect_page, stream_state["opened"]
+    win.rtk_manager.disconnect()
+    cp.cmb_rtk_mode.setCurrentText("FIXED")
+    for lat, lon, alt in (("", "", ""), ("17.3", "", "600"), ("abc", "78.1", "600"), ("0", "0", "0"), ("95", "78.1", "600")):
+        cp.ed_fix_lat.setText(lat); cp.ed_fix_lon.setText(lon); cp.ed_fix_alt.setText(alt)
+        cp._on_rtk_connect()
+        cp.refresh_ui()
+        assert stream_state["opened"] == n and not win.rtk_manager.snapshot()["connected_requested"], (lat, lon, alt)
+        assert "NOT CONNECTED" in cp.lbl_rtk_stats.text(), cp.lbl_rtk_stats.text()
+    silent = type("Silent", (), {"write": lambda s, b: None, "read": lambda s, k: time.sleep(0.05) or b"", "close": lambda s: None})
+    win.rtk_manager._stream_factory = lambda _p, _b: silent()
+    cp.ed_fix_lat.setText("17.3"); cp.ed_fix_lon.setText("78.1"); cp.ed_fix_alt.setText("600")
+    cp._on_rtk_connect()
+    pump(app, 0.6)
+    assert win.rtk_manager.snapshot()["status"] == "NO DATA YET", win.rtk_manager.snapshot()
 
     win.close()
     d1.stop(); d2.stop()

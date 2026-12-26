@@ -279,6 +279,7 @@ class ConnectPage(QWidget):
         super().__init__(parent)
         self.hub = hub
         self.rtk = rtk_manager
+        self._rtk_problem = ""
         self.ports_config_path = ports_config_path or logic.PORTS_CONFIG_PATH
         self._probe_fn = probe_fn or logic.probe_serial_ports
         self._probing = False
@@ -496,12 +497,20 @@ class ConnectPage(QWidget):
         port = self.cmb_rtk_port.currentText().strip()
         baud = int(self.cmb_rtk_baud.currentData() or 115200)
         mode = self.cmb_rtk_mode.currentText()
-        lat = float(self.ed_fix_lat.text() or 0.0) if self.ed_fix_lat.text().strip() else 0.0
-        lon = float(self.ed_fix_lon.text() or 0.0) if self.ed_fix_lon.text().strip() else 0.0
-        alt = float(self.ed_fix_alt.text() or 0.0) if self.ed_fix_alt.text().strip() else 0.0
+        self._rtk_problem, lat, lon, alt = "", 0.0, 0.0, 0.0
+        if mode == "FIXED":
+            try:
+                lat, lon, alt = (float(e.text()) for e in (self.ed_fix_lat, self.ed_fix_lon, self.ed_fix_alt))
+                good = abs(lat) <= 90.0 and abs(lon) <= 180.0 and abs(alt) < 9000.0 and (abs(lat) > 1e-4 or abs(lon) > 1e-4)
+            except ValueError:
+                good = False
+            if not good:
+                self._rtk_problem = "NOT CONNECTED: FIXED needs the exact latitude, longitude and height of the base antenna. Use SURVEY-IN if you do not know them."
+                return
         self.rtk.connect(port, baud, mode, self.sp_svin_dur.value(), self.sp_svin_acc.value(), (lat, lon, alt))
 
     def _on_rtk_disconnect(self):
+        self._rtk_problem = ""
         if self.rtk is not None:
             self.rtk.disconnect()
 
@@ -532,4 +541,8 @@ class ConnectPage(QWidget):
             self.lbl_rtk_stats.setText(
                 f"Status: {st} | Mode: {rs['mode']} | Sats: {sats} | Acc: {acc} | "
                 f"Age: {age} | Rate: {rs['bytes_per_sec']:.0f} B/s | Bad CRC dropped: {rs['bad_crc_count']}"
+                + (f" | Survey: {rs['survey_s']} s" if rs["survey_s"] is not None else "")
+                + (" | THE BASE REFUSED OUR SETTINGS: is it a ZED-F9P?" if rs["refused"] else "")
             )
+            if self._rtk_problem:
+                self.lbl_rtk_stats.setText(self._rtk_problem)

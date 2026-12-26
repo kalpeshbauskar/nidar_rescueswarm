@@ -162,13 +162,38 @@ def build_f9p_rtcm_rates_ubx() -> list:
     return pkts
 
 
+# CFG-TMODE3, 40 bytes: version, reserved, flags, lat/lon/alt, 3 high-precision parts, reserved,
+# fixedPosAcc, svinMinDur, svinAccLimit, 8 reserved. A wrong length is refused by the base.
+TMODE3 = "<BBHiiibbbBIII8x"
+
+
+def extract_ubx_messages(buf: bytes) -> tuple:
+    """(list of (class, id, payload) with a good checksum, bytes to keep for the next call)."""
+    out, i = [], 0
+    while True:
+        i = buf.find(b"\xB5\x62", i)
+        if i < 0:
+            return out, buf[-1:] if buf[-1:] == b"\xB5" else b""
+        if len(buf) - i < 6:
+            return out, buf[i:]
+        n = struct.unpack_from("<H", buf, i + 4)[0]
+        if n > 1024:
+            i += 2
+            continue
+        if len(buf) - i < n + 8:
+            return out, buf[i:]
+        pkt = buf[i:i + n + 8]
+        if ubx_packet(pkt[2], pkt[3], pkt[6:-2]) == pkt:
+            out.append((pkt[2], pkt[3], pkt[6:-2]))
+            i += n + 8
+        else:
+            i += 2
+
+
 def build_f9p_survey_in_ubx(min_dur_s: int = 60, acc_limit_m: float = 2.0) -> bytes:
     """UBX CFG-TMODE3 (0x06 0x71) Survey-In mode."""
     acc_01mm = max(1, int(round(acc_limit_m * 10000.0)))
-    # version=0, reserved=0, flags=1 (Survey-In), ecef/llh=0, svinMinDur, svinAccLimit
-    payload = struct.pack("<BBHiii bbbB II II".replace(" ", ""),
-                          0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
-                          int(min_dur_s), acc_01mm, 0, 0)
+    payload = struct.pack(TMODE3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, int(min_dur_s), acc_01mm)
     return ubx_packet(0x06, 0x71, payload)
 
 
@@ -180,9 +205,7 @@ def build_f9p_fixed_ubx(lat_deg: float, lon_deg: float, alt_m: float,
     alt_cm = int(round(alt_m * 100.0))
     acc_01mm = max(1, int(round(acc_m * 10000.0)))
     # flags = 2 (Fixed) | 0x100 (LLA mode) = 0x0102
-    payload = struct.pack("<BBHiii bbbB II II".replace(" ", ""),
-                          0, 0, 0x0102, lat_1e7, lon_1e7, alt_cm,
-                          0, 0, 0, 0, 0, acc_01mm, 0, 0)
+    payload = struct.pack(TMODE3, 0, 0, 0x0102, lat_1e7, lon_1e7, alt_cm, 0, 0, 0, 0, acc_01mm, 0, 0)
     return ubx_packet(0x06, 0x71, payload)
 
 
@@ -212,6 +235,10 @@ class RtkBaseManager:
         self.status = "NO BASE"         # NO BASE | SURVEYING | READY | CORRECTIONS LOST
         self.base_sats = None
         self.base_acc_m = None
+        self.survey_valid = False       # the base itself says that its survey is finished (NAV-SVIN)
+        self.survey_s = None
+        self.refused = False            # the base refused our mode command
+        self._ubx_buf = b""
         self.last_corr_mono = None
         self.bytes_per_sec = 0.0
         self.frames_ok = 0
@@ -231,7 +258,7 @@ class RtkBaseManager:
             self.survey_acc_m = float(survey_acc_m)
             self.fixed_llh = tuple(fixed_llh)
             self.connected_requested = True
-            self.status = "SURVEYING" if mode == "SURVEY-IN" else "READY"
+            self.status = "SURVEYING" if mode == "SURVEY-IN" else "NO DATA YET"
             self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True, name="RtkBase")
         self._thread.start()
@@ -259,6 +286,27 @@ class RtkBaseManager:
             elif ready is False and self.connected_requested and self.mode == "SURVEY-IN":
                 self.status = "SURVEYING"
 
+    def _new_stream(self):
+        """Opened (again): the survey starts again and nothing the base said before counts."""
+        with self._lock:
+            self.survey_valid, self.survey_s, self.refused, self._ubx_buf = False, None, False, b""
+            self.base_acc_m = None
+            if self.connected_requested:
+                self.status = "SURVEYING" if self.mode == "SURVEY-IN" else "NO DATA YET"
+
+    def _read_ubx(self, raw: bytes):
+        """Call with the lock held."""
+        msgs, self._ubx_buf = extract_ubx_messages(self._ubx_buf + bytes(raw))
+        for cls_id, msg_id, p in msgs:
+            if (cls_id, msg_id) == (0x01, 0x3B) and len(p) >= 40 and self.mode == "SURVEY-IN":
+                self.survey_s = struct.unpack_from("<I", p, 8)[0]
+                self.base_acc_m = struct.unpack_from("<I", p, 28)[0] / 10000.0
+                self.survey_valid = p[36] == 1 and p[37] == 0
+                if not self.survey_valid and self.status == "READY":
+                    self.status = "SURVEYING"
+            elif cls_id == 0x05 and p[:2] == b"\x06\x71":
+                self.refused = msg_id == 0
+
     def process_incoming_bytes(self, raw: bytes, buf: bytearray = None) -> bytearray:
         """Feed raw stream bytes: check CRC-24Q, drop bad frames, forward valid to hub."""
         if buf is None:
@@ -268,14 +316,14 @@ class RtkBaseManager:
         now = time.monotonic()
         with self._lock:
             self.bad_crc_count += bad
+            self._read_ubx(raw)
             for fr in frames:
                 self.frames_ok += 1
                 self.last_corr_mono = now
                 self._byte_window.append((now, len(fr)))
-                if self.mode == "FIXED" or self.status in ("SURVEYING", "CORRECTIONS LOST"):
-                    # Mark READY once valid RTCM arrives (or keep SURVEYING if acc > target)
-                    if self.mode == "FIXED" or (self.base_acc_m is None or self.base_acc_m <= self.survey_acc_m):
-                        self.status = "READY"
+                # Corrections before the survey is finished have no base position: not READY yet
+                if not self.refused and (self.mode == "FIXED" or self.survey_valid):
+                    self.status = "READY"
             # Prune 2 s rolling window for bytes/s
             while self._byte_window and (now - self._byte_window[0][0]) > 2.0:
                 self._byte_window.popleft()
@@ -322,6 +370,8 @@ class RtkBaseManager:
                 "status": st if self.connected_requested else "NO BASE",
                 "base_sats": self.base_sats,
                 "base_acc_m": self.base_acc_m,
+                "survey_s": self.survey_s,
+                "refused": self.refused,
                 "corr_age_s": age,
                 "bytes_per_sec": bps,
                 "frames_ok": self.frames_ok,
@@ -343,6 +393,7 @@ class RtkBaseManager:
             stream = None
             try:
                 stream = self._open_stream()
+                self._new_stream()
                 # Configure ZED-F9P RTCM rates and mode
                 for pkt in build_f9p_rtcm_rates_ubx():
                     stream.write(pkt)

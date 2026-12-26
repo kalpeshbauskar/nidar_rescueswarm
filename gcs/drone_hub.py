@@ -1306,7 +1306,7 @@ class SharedDroneHub:
                         self._ack_cond[did].notify_all()
 
                 if changed:
-                    self.logger.log_telemetry(did, drone.snapshot())
+                    self.logger.log_telemetry(did, {**drone.snapshot(), **self._health_row(did, now)})
 
             with self._conn_lock:
                 if self.conns.get(did) is conn:
@@ -1644,6 +1644,29 @@ class SharedDroneHub:
             fh.write(buf)
         self.logger.log_command("LOG_DOWNLOAD", did, "OK", f"id={log_id} bytes={len(buf)}")
         return True, f"Saved {len(buf)} bytes to {dest_path}"
+
+    def _health_row(self, did: int, now: float) -> dict:
+        """Health values for the telemetry log and the PDF report. A value older than 3 s is None, never an old number."""
+        from gcs import flight_logic as fl
+        cst, drone = self.check_states[did], self.drones[did]
+        with cst.lock:
+            motors = fl.find_motor_channels(cst.params) or [1, 2, 3, 4]
+        with drone.lock:
+            roll, pitch = drone.roll_deg, drone.pitch_deg
+        with self._service_lock[did]:
+            sd = self.service_data[did]
+            new = lambda kind: now - sd["msg_ts"].get(kind, -1e9) <= 3.0
+            vib = sd["vibration"] if new("vibration") else None
+            servo, rc = sd["servo_outputs"], sd["rc_channels"]
+            return {
+                "roll_deg": roll, "pitch_deg": pitch, "yaw_rate_dps": sd["yaw_rate_dps"], "throttle_pct": sd["throttle_pct"],
+                "vib": list(vib[:3]) if vib else None, "clips": list(vib[3:6]) if vib else None,
+                "ekf": [sd["ekf_vel_var"], sd["ekf_pos_var"], sd["ekf_compass_var"]] if new("ekf") else None,
+                "motors": [servo[c - 1] for c in motors if c <= len(servo)] if new("servo") else None,
+                "rc": list(rc[:8]) if new("rc") else None,
+                "hdop": sd["hdop"], "gps2_sats": sd["gps2_sats"], "mah_used": sd["mah_used"],
+                "wind_ms": sd["wind_speed_ms"] if new("wind") else None,
+            }
 
     def service_snapshot(self, did: int) -> dict:
         d = self.drones[did].snapshot()
